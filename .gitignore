@@ -1,0 +1,21 @@
+# Dependencies & coverage
+node_modules/
+coverage/
+.nyc_output/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+
+# Logs & local environment
+*.log
+.env
+.env.*
+
+# Local multi-agent orchestration runtime state (machine-specific paths, logs, snapshots)
+.agents/env.local.json
+.agents/logs/
+.agents/snapshots/
+.claude/
+tmp/
