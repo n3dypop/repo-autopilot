@@ -1,0 +1,43 @@
+{
+  "title": "Layer 1 OpenAI adversarial audit result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "overall_risk", "verdict", "findings", "verified_safe_areas"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "Overall assessment of the PR in 2-6 sentences."
+    },
+    "overall_risk": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "critical"]
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "comment", "request_changes"]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "category", "file", "line", "title", "detail", "suggested_fix"],
+        "properties": {
+          "id": { "type": "string", "description": "Stable identifier such as F1, F2, ..." },
+          "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+          "category": { "type": "string" },
+          "file": { "type": "string", "description": "Repository-relative path." },
+          "line": { "type": ["integer", "null"], "description": "Line in the new file version, or null when not applicable." },
+          "title": { "type": "string" },
+          "detail": { "type": "string", "description": "Concrete failure scenario: inputs/state -> wrong behavior." },
+          "suggested_fix": { "type": "string" }
+        }
+      }
+    },
+    "verified_safe_areas": {
+      "type": "array",
+      "description": "Areas the auditor actively checked and found safe.",
+      "items": { "type": "string" }
+    }
+  }
+}

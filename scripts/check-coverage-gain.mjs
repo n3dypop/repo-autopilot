@@ -1,0 +1,309 @@
+#!/usr/bin/env node
+// Layer 2 — deterministic mechanical gate verifier (zero dependencies, Node.js 22 ESM).
+//
+//   Gate 1  --mode files-only       every changed/added/untracked/renamed path matches test_file_regex,
+//                                   at least one change, and no file was deleted.
+//   Gate 3  --mode consecutive-test touched test files pass N (default 2) consecutive runs.
+//           (Gate 2 — child typecheck + full suite — is run directly by the workflow.)
+//   Gate 4  --mode coverage-gain    re-verifies Gate 1, then strict net line-coverage gain on the
+//                                   target source files with zero regressions; writes the Draft PR body.
+//
+// Exit code 0 only when the gate passes; 1 on gate failure or error.
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { execFileSync, spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import {
+  parsePorcelainPaths,
+  verifyTestOnlyChanges,
+  checkCoverageNetGain,
+  parseCoverageReport,
+  SUPPORTED_RUNTIMES,
+} from './lib/coverage-parser.mjs';
+import { sanitizeText } from './run-layer1-audit.mjs';
+
+export const MODES = Object.freeze(['files-only', 'consecutive-test', 'coverage-gain']);
+export const DEFAULT_CONSECUTIVE_RUNS = 2;
+export const PR_MARKER = '<!-- ai-nightly-tests -->';
+
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// ---------------------------------------------------------------------------
+// Gate 1: test-files-only
+// ---------------------------------------------------------------------------
+
+/** Parse `git status --porcelain` (v1) lines into `{ x, y, path, origPath }` entries. */
+export function parsePorcelainEntries(text) {
+  const entries = [];
+  for (const line of String(text ?? '').replace(/\r\n?/g, '\n').split('\n')) {
+    if (line.length < 4) continue;
+    const paths = parsePorcelainPaths(line);
+    const x = line[0];
+    const y = line[1];
+    entries.push(paths.length === 2 ? { x, y, origPath: paths[0], path: paths[1] } : { x, y, origPath: null, path: paths[0] });
+  }
+  return entries;
+}
+
+/**
+ * Gate 1. Every path (both sides of renames, untracked files included) must match the test regex,
+ * there must be at least one change, and no file may be deleted (deleting tests weakens the suite).
+ * @returns {{ ok: boolean, reason: string, violations: string[], deleted: string[], testFiles: string[], paths: string[] }}
+ */
+export function checkFilesOnly(porcelainText, testFileRegex) {
+  const entries = parsePorcelainEntries(porcelainText);
+  const paths = parsePorcelainPaths(porcelainText);
+  const base = verifyTestOnlyChanges(paths, testFileRegex);
+  const deleted = entries.filter((e) => e.x === 'D' || e.y === 'D').map((e) => e.path);
+  const live = new Set(entries.filter((e) => e.x !== 'D' && e.y !== 'D').map((e) => e.path));
+  const testFiles = base.matchedTestFiles.filter((p) => live.has(p));
+  const problems = [];
+  if (!base.ok) problems.push(base.reason);
+  if (deleted.length) problems.push(`${deleted.length} file(s) deleted (Layer 2 may only add or extend tests): ${deleted.join(', ')}`);
+  if (base.ok && !deleted.length && testFiles.length === 0) problems.push('No added or modified test files');
+  const ok = problems.length === 0;
+  return { ok, reason: ok ? base.reason : problems.join('; '), violations: base.violations, deleted, testFiles, paths };
+}
+
+// ---------------------------------------------------------------------------
+// Gate 3: consecutive runs
+// ---------------------------------------------------------------------------
+
+const runPassed = (r) => r === true || (isPlainObject(r) && r.ok !== false && (r.exitCode === undefined || r.exitCode === 0) && (r.status === undefined || r.status === 0));
+
+/**
+ * Call `runFn(runNumber)` `runs` times in sequence; stop at the first failing (or throwing) run.
+ * A run passes when `runFn` returns `true` or an object without `ok: false` / non-zero `exitCode`/`status`.
+ */
+export async function runConsecutiveChecks(runFn, runs = DEFAULT_CONSECUTIVE_RUNS) {
+  if (typeof runFn !== 'function') throw new TypeError('runFn must be a function');
+  if (!Number.isInteger(runs) || runs < 1) throw new TypeError('runs must be a positive integer');
+  const results = [];
+  for (let i = 1; i <= runs; i++) {
+    let r;
+    try {
+      r = await runFn(i);
+    } catch (err) {
+      results.push({ run: i, ok: false, error: err?.message ?? String(err) });
+      return { ok: false, failedRun: i, runs: results, reason: `run ${i}/${runs} threw: ${err?.message ?? err}` };
+    }
+    const ok = runPassed(r);
+    results.push({ run: i, ok, ...(isPlainObject(r) ? { exitCode: r.exitCode ?? r.status ?? null } : {}) });
+    if (!ok) return { ok: false, failedRun: i, runs: results, reason: `run ${i}/${runs} failed` };
+  }
+  return { ok: true, failedRun: null, runs: results, reason: `all ${runs} consecutive run(s) passed` };
+}
+
+/** POSIX single-quote a shell argument (file paths are untrusted: they come from AI-authored changes). */
+export const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+/**
+ * Expand a single-test command template for one file. Supports `{file}`, `<file>`, `{dir}`
+ * (`.`-relative package dir, for `go test ./{dir}`), and `{files}` (all files at once).
+ * Without a placeholder the quoted file is appended.
+ */
+export function expandTestCommand(template, files) {
+  const tpl = String(template ?? '').trim();
+  if (!tpl) throw new Error('test command template is empty');
+  const list = Array.isArray(files) ? files : [files];
+  if (tpl.includes('{files}')) return [tpl.replaceAll('{files}', list.map(shellQuote).join(' '))];
+  return list.map((f) => {
+    const dir = path.posix.dirname(f);
+    if (/\{file\}|<file>|\{dir\}/.test(tpl)) {
+      return tpl.replaceAll('{file}', shellQuote(f)).replaceAll('<file>', shellQuote(f)).replaceAll('{dir}', shellQuote(dir === '.' ? '' : dir));
+    }
+    return `${tpl} ${shellQuote(f)}`;
+  });
+}
+
+function defaultExec(command, { cwd, logger }) {
+  logger.log?.(`$ ${command}`);
+  const r = spawnSync(command, { cwd, shell: true, stdio: 'inherit' });
+  return { exitCode: r.status ?? 1, error: r.error?.message };
+}
+
+/**
+ * Gate 3: run every touched test file `runs` consecutive times. Any failing command fails the run.
+ * @param {{ cmdTemplate: string, files: string[], runs?: number, cwd?: string, execImpl?: Function, logger?: object }} opts
+ */
+export async function verifyConsecutiveTestRuns({ cmdTemplate, files, runs = DEFAULT_CONSECUTIVE_RUNS, cwd = process.cwd(), execImpl = defaultExec, logger = console }) {
+  const list = (files ?? []).filter((f) => typeof f === 'string' && f.trim());
+  if (list.length === 0) return { ok: false, failedRun: null, runs: [], reason: 'no test files to run' };
+  const commands = expandTestCommand(cmdTemplate, list);
+  const result = await runConsecutiveChecks(async (run) => {
+    for (const command of commands) {
+      const r = await execImpl(command, { cwd, run, logger });
+      if (!runPassed(r)) return { ok: false, exitCode: r?.exitCode ?? r?.status ?? 1, command };
+    }
+    return { ok: true, exitCode: 0 };
+  }, runs);
+  return { ...result, commands };
+}
+
+// ---------------------------------------------------------------------------
+// Gate 4: strict net coverage gain + PR body
+// ---------------------------------------------------------------------------
+
+const fmtPct = (v) => (typeof v === 'number' ? `${v.toFixed(2)}%` : 'n/a');
+const fmtDelta = (v) => (typeof v === 'number' ? `${v > 0 ? '+' : ''}${v.toFixed(2)}` : 'n/a');
+const code = (s) => `\`${String(s ?? '').replace(/[`\r\n]/g, '')}\``;
+
+/** Render the Draft PR body (Markdown) for a passing (or failing, for logs) Gate 4 result. */
+export function formatPrBody({ selection, gain, testFiles = [], runtime = 'node', runId = null, consecutiveRuns = DEFAULT_CONSECUTIVE_RUNS }) {
+  const targets = Array.isArray(selection?.targets) ? selection.targets : [];
+  const bySource = new Map(targets.map((t) => [t.source_file, t]));
+  const lines = [PR_MARKER, '## 🤖 AI Nightly Tests', ''];
+  lines.push('Automated test-only change from repo-autopilot Layer 2. All four mechanical gates passed before this Draft PR was opened.', '');
+  if (selection?.selection_summary) lines.push('### Selection', '', sanitizeText(selection.selection_summary), '');
+  lines.push('### Coverage (lines)', '', '| Target | Before | After | Δ pct | Δ lines |', '|---|---:|---:|---:|---:|');
+  for (const r of gain?.targets ?? []) {
+    const before = r.base?.linesPct ?? (r.missing ? null : 0);
+    lines.push(`| ${code(r.path)}${r.gained ? ' ✅' : ''} | ${fmtPct(before)} | ${fmtPct(r.after?.linesPct)} | ${fmtDelta(r.deltaPct)} | ${typeof r.deltaCoveredLines === 'number' ? fmtDelta(r.deltaCoveredLines).replace('.00', '') : 'n/a'} |`);
+  }
+  if (gain?.total) lines.push(`| **Total** | ${fmtPct(gain.total.base)} | ${fmtPct(gain.total.after)} | ${fmtDelta(Math.round((gain.total.after - gain.total.base) * 100) / 100)} | |`);
+  lines.push('', '### Tested scenarios');
+  for (const r of gain?.targets ?? []) {
+    const t = bySource.get(r.path);
+    lines.push('', `**${code(r.path)}**${t?.proposed_test_file ? ` → ${code(t.proposed_test_file)}` : ''}`);
+    if (t?.risk_rationale) lines.push('', `_${sanitizeText(t.risk_rationale, { inline: true })}_`);
+    const scen = Array.isArray(t?.scenarios_to_test) ? t.scenarios_to_test : [];
+    lines.push('', ...(scen.length ? scen.map((s) => `- ${sanitizeText(s, { inline: true })}`) : ['- _No scenarios listed._']));
+  }
+  lines.push('', '### Test files changed', '', ...(testFiles.length ? testFiles.map((f) => `- ${code(f)}`) : ['- _none_']));
+  lines.push(
+    '',
+    '### Mechanical gates',
+    '',
+    '- [x] Gate ① Only files matching `test_file_regex` were added/modified (no deletions)',
+    '- [x] Gate ② Typecheck + full test suite pass',
+    `- [x] Gate ③ Touched test files pass ${consecutiveRuns} consecutive runs`,
+    '- [x] Gate ④ Strict net line-coverage gain on target file(s), zero regressions',
+    '',
+    '> Review the assertions before marking ready: gates prove the tests are deterministic and add coverage, not that they assert the right behaviour.',
+    '',
+    '---',
+    `<sub>repo-autopilot Layer 2 · runtime ${sanitizeText(runtime, { inline: true })}${runId ? ` · run ${sanitizeText(runId, { inline: true })}` : ''}</sub>`,
+  );
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Gate 4: Gate 1 re-check + strict net coverage gain on the selected targets.
+ * @returns {{ ok: boolean, reason: string, filesOnly: object, gain: object|null, prBody: string|null }}
+ */
+export function checkCoverageGainGate({ porcelainText, testFileRegex, before, after, selection, runtime = 'node', workspaceRoot = '', goModulePath = '', runId = null }) {
+  const filesOnly = checkFilesOnly(porcelainText, testFileRegex);
+  if (!filesOnly.ok) return { ok: false, reason: `Gate 1 re-check failed: ${filesOnly.reason}`, filesOnly, gain: null, prBody: null };
+  const targets = (Array.isArray(selection?.targets) ? selection.targets : []).map((t) => t?.source_file).filter(Boolean);
+  if (targets.length === 0) return { ok: false, reason: 'No targets in targets.json', filesOnly, gain: null, prBody: null };
+  const opts = { runtime, workspaceRoot, goModulePath };
+  const gain = checkCoverageNetGain(parseCoverageReport(before, runtime, opts), parseCoverageReport(after, runtime, opts), targets, opts);
+  const prBody = gain.ok ? formatPrBody({ selection, gain, testFiles: filesOnly.testFiles, runtime, runId }) : null;
+  return { ok: gain.ok, reason: gain.reason, filesOnly, gain, prBody };
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+async function writeOut(filePath, text) {
+  if (!filePath) return;
+  await mkdir(path.dirname(path.resolve(filePath)), { recursive: true });
+  await writeFile(filePath, text, 'utf8');
+}
+
+function gitPorcelain(cwd) {
+  return execFileSync('git', ['status', '--porcelain', '-uall'], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+
+async function readFilesList(values) {
+  const files = [...(values.files ?? [])];
+  if (values['files-from']) {
+    files.push(...(await readFile(values['files-from'], 'utf8')).split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  }
+  return files;
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
+  const { logger = console, porcelainImpl = gitPorcelain, execImpl = defaultExec } = deps;
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      mode: { type: 'string' },
+      'test-file-regex': { type: 'string' },
+      'porcelain-file': { type: 'string' },
+      'files-out': { type: 'string' },
+      cmd: { type: 'string' },
+      files: { type: 'string', multiple: true },
+      'files-from': { type: 'string' },
+      runs: { type: 'string', default: String(DEFAULT_CONSECUTIVE_RUNS) },
+      before: { type: 'string', default: '/tmp/ai-work/coverage-before.json' },
+      after: { type: 'string', default: '/tmp/ai-work/coverage-after.json' },
+      targets: { type: 'string', default: '/tmp/ai-work/targets.json' },
+      runtime: { type: 'string', default: 'node' },
+      'workspace-root': { type: 'string' },
+      'go-module': { type: 'string' },
+      'pr-body-out': { type: 'string', default: '/tmp/ai-work/layer2-pr-body.md' },
+      'result-out': { type: 'string' },
+      'run-id': { type: 'string' },
+      cwd: { type: 'string' },
+    },
+    strict: true,
+  });
+  if (!MODES.includes(values.mode)) throw new Error(`--mode must be one of ${MODES.join('|')} (got ${JSON.stringify(values.mode ?? null)})`);
+  const cwd = values.cwd ?? process.cwd();
+  const porcelain = async () => (values['porcelain-file'] ? readFile(values['porcelain-file'], 'utf8') : porcelainImpl(cwd));
+  const requireRegex = () => {
+    if (!values['test-file-regex']) throw new Error('--test-file-regex is required');
+    return values['test-file-regex'];
+  };
+
+  let result;
+  if (values.mode === 'files-only') {
+    result = checkFilesOnly(await porcelain(), requireRegex());
+    if (result.ok) await writeOut(values['files-out'], result.testFiles.length ? `${result.testFiles.join('\n')}\n` : '');
+    logger.log(`layer2 gate 1 (files-only): ${result.ok ? 'PASS' : 'FAIL'} — ${result.reason}`);
+  } else if (values.mode === 'consecutive-test') {
+    if (!values.cmd) throw new Error('--cmd is required for --mode consecutive-test');
+    const runs = Number(values.runs);
+    if (!Number.isInteger(runs) || runs < 1) throw new Error('--runs must be a positive integer');
+    result = await verifyConsecutiveTestRuns({ cmdTemplate: values.cmd, files: await readFilesList(values), runs, cwd, execImpl, logger });
+    logger.log(`layer2 gate 3 (consecutive-test x${runs}): ${result.ok ? 'PASS' : 'FAIL'} — ${result.reason}`);
+  } else {
+    if (!SUPPORTED_RUNTIMES.includes(values.runtime)) throw new Error(`--runtime must be one of ${SUPPORTED_RUNTIMES.join('|')}`);
+    const selection = JSON.parse(await readFile(values.targets, 'utf8'));
+    result = checkCoverageGainGate({
+      porcelainText: await porcelain(),
+      testFileRegex: requireRegex(),
+      before: await readFile(values.before, 'utf8'),
+      after: await readFile(values.after, 'utf8'),
+      selection,
+      runtime: values.runtime,
+      workspaceRoot: values['workspace-root'] ?? env.GITHUB_WORKSPACE ?? '',
+      goModulePath: values['go-module'] ?? '',
+      runId: values['run-id'] ?? env.GITHUB_RUN_ID ?? null,
+    });
+    if (result.ok) {
+      await writeOut(values['pr-body-out'], result.prBody);
+      await writeOut(values['files-out'], `${result.filesOnly.testFiles.join('\n')}\n`);
+    }
+    logger.log(`layer2 gate 4 (coverage-gain): ${result.ok ? 'PASS' : 'FAIL'} — ${result.reason}`);
+  }
+  await writeOut(values['result-out'], `${JSON.stringify({ mode: values.mode, ...result }, null, 2)}\n`);
+  return result;
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  try {
+    const result = await main();
+    if (!result.ok) {
+      console.error(`::error::layer2 gate failed: ${result.reason}`);
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error(`::error::layer2 gate error: ${err?.message ?? err}`);
+    process.exitCode = 1;
+  }
+}

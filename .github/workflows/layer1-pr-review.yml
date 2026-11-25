@@ -1,0 +1,201 @@
+# repo-autopilot — Layer 1: Dual-AI PR review (reusable workflow).
+#
+# Claude (read-only exploration of the child repo) -> OpenAI (adversarial edge-case & security
+# audit) -> one upserted PR comment carrying `<!-- ai-dual-review -->`.
+# The `deep-audit` PR label upgrades both models per config/tiers.json.
+#
+# Called from child repos via templates/child-workflows/ai-qa-events.yml (`pull_request` only;
+# never the privileged target-branch PR trigger). The engine is cloned to /tmp/repo-autopilot and
+# all scratch files live in /tmp/ai-work — nothing is written inside $GITHUB_WORKSPACE.
+
+name: Layer 1 - AI Dual PR Review
+
+on:
+  workflow_call:
+    inputs:
+      repo_tier:
+        description: 'Repository tier (S | A | B) as defined in repo-autopilot config/tiers.json'
+        required: true
+        type: string
+      runtime:
+        description: 'Child repository runtime (node | python | go)'
+        required: true
+        type: string
+      fail_on_critical:
+        description: 'Fail the job when the OpenAI audit reports a critical finding'
+        required: false
+        type: boolean
+        default: false
+      autopilot_ref:
+        description: 'Branch or tag of repo-autopilot to clone into /tmp/repo-autopilot'
+        required: false
+        type: string
+        default: main
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+      OPENAI_API_KEY:
+        required: true
+      COST_WEBHOOK_URL:
+        required: false
+      AUTOPILOT_PAT:
+        required: false
+
+# A called workflow may only keep or reduce the caller's grant (contents: read, pull-requests: write).
+# PR comments are written through the Issues comments API, which `pull-requests: write` covers.
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: layer1-pr-review-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  pr-review:
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      REPO_TIER: ${{ inputs.repo_tier }}
+      RUNTIME: ${{ inputs.runtime }}
+      FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      DEEP_AUDIT_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'deep-audit') || github.event.label.name == 'deep-audit' }}
+    steps:
+      - name: Check pull request context
+        id: ctx
+        run: |
+          set -euo pipefail
+          case "$REPO_TIER" in
+            S|A|B) ;;
+            *) echo "::error::repo_tier must be S, A or B"; exit 1 ;;
+          esac
+          if [ -z "${PR_NUMBER:-}" ]; then
+            echo "::notice::Layer 1 runs only for pull_request events; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout child repository
+        if: steps.ctx.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        if: steps.ctx.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Clone repo-autopilot engine
+        if: steps.ctx.outputs.skip != 'true'
+        env:
+          AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
+          AUTOPILOT_REF: ${{ inputs.autopilot_ref }}
+          AUTOPILOT_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/repo-autopilot
+          if [ -n "${AUTOPILOT_PAT:-}" ]; then
+            AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
+            echo "::add-mask::${AUTH_B64}"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth 1 --branch "$AUTOPILOT_REF" "https://github.com/${AUTOPILOT_OWNER}/repo-autopilot.git" /tmp/repo-autopilot
+          else
+            git clone --depth 1 --branch "$AUTOPILOT_REF" "https://github.com/${AUTOPILOT_OWNER}/repo-autopilot.git" /tmp/repo-autopilot
+          fi
+
+      - name: Prepare diff, deep-audit flag and tier config
+        id: cfg
+        if: steps.ctx.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ai-work
+          git diff --no-color "${BASE_SHA}...${HEAD_SHA}" > /tmp/ai-work/pr.diff
+          DEEP_AUDIT=false
+          if [ "$DEEP_AUDIT_LABEL" = "true" ]; then DEEP_AUDIT=true; fi
+          export DEEP_AUDIT
+          echo "deep_audit=${DEEP_AUDIT}" >> "$GITHUB_OUTPUT"
+          node --input-type=module -e "
+            import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
+            const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer1', { deepAudit: process.env.DEEP_AUDIT === 'true' });
+            console.log('enabled=' + cfg.enabled);
+            console.log('claude_model=' + cfg.claude.model);
+            console.log('claude_max_turns=' + cfg.claude.maxTurns);
+            console.log('claude_max_budget_usd=' + cfg.claude.maxBudgetUsd);
+          " >> "$GITHUB_OUTPUT"
+          {
+            cat /tmp/repo-autopilot/prompts/layer1-claude-explore.md
+            printf '\n\n## Run Context\n\n- Repository: %s\n- Pull request: #%s\n- Runtime: %s\n- Tier: %s (deep-audit: %s)\n- PR diff file: /tmp/ai-work/pr.diff\n' \
+              "$GITHUB_REPOSITORY" "$PR_NUMBER" "$RUNTIME" "$REPO_TIER" "$DEEP_AUDIT"
+          } > /tmp/ai-work/claude-prompt.md
+
+      - name: Install Claude Code CLI
+        if: steps.ctx.outputs.skip != 'true' && steps.cfg.outputs.enabled == 'true'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Claude read-only exploration
+        if: steps.ctx.outputs.skip != 'true' && steps.cfg.outputs.enabled == 'true'
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
+          CLAUDE_MAX_TURNS: ${{ steps.cfg.outputs.claude_max_turns }}
+          CLAUDE_MAX_BUDGET_USD: ${{ steps.cfg.outputs.claude_max_budget_usd }}
+        run: |
+          set -euo pipefail
+          claude -p \
+            --permission-mode dontAsk \
+            --no-session-persistence \
+            --output-format json \
+            --json-schema "$(cat /tmp/repo-autopilot/schemas/layer1-claude-review.schema.json)" \
+            --model "$CLAUDE_MODEL" \
+            --max-turns "$CLAUDE_MAX_TURNS" \
+            --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
+            --add-dir /tmp/ai-work \
+            --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)" \
+            < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
+
+      - name: OpenAI adversarial audit and PR comment
+        if: steps.ctx.outputs.skip != 'true' && steps.cfg.outputs.enabled == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEEP_AUDIT: ${{ steps.cfg.outputs.deep_audit }}
+          CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --tier "$REPO_TIER"
+            --diff-file /tmp/ai-work/pr.diff
+            --claude-json /tmp/ai-work/claude-raw.json
+            --claude-md "${GITHUB_WORKSPACE}/CLAUDE.md"
+            --claude-model "$CLAUDE_MODEL"
+            --repo "$GITHUB_REPOSITORY"
+            --pr-number "$PR_NUMBER"
+            --openai-usage-out /tmp/ai-work/openai-usage.json
+            --comment-out /tmp/ai-work/layer1-comment.md
+          )
+          if [ "$DEEP_AUDIT" = "true" ]; then ARGS+=(--deep-audit); fi
+          if [ "$FAIL_ON_CRITICAL" = "true" ]; then ARGS+=(--fail-on-critical); fi
+          node /tmp/repo-autopilot/scripts/run-layer1-audit.mjs "${ARGS[@]}"
+
+      - name: Record AI cost
+        if: always() && steps.ctx.outputs.skip != 'true'
+        env:
+          COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+          CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
+        run: |
+          if [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]; then
+            node /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs \
+              --layer layer1 \
+              --tier "$REPO_TIER" \
+              --claude-model "${CLAUDE_MODEL:-sonnet}" \
+              --claude-json /tmp/ai-work/claude-raw.json \
+              --openai-usage-json /tmp/ai-work/openai-usage.json
+          fi

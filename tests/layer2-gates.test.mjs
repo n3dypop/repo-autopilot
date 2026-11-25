@@ -1,0 +1,446 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { validateStrictJsonSchema, validateWorkflowYaml, parseYamlTree } from '../scripts/validate-repo.mjs';
+import {
+  extractAutopilotConfigFromClaudeMd,
+  resolveChildConfig,
+  buildClaudeAllowedTools,
+  shouldSkipForOpenNightlyPrs,
+  selectCoverageTargets,
+  parseChurnLog,
+  proposeTestFile,
+  RUNTIME_DEFAULTS,
+  SCHEMA_NAME,
+} from '../scripts/select-coverage-targets.mjs';
+import {
+  checkFilesOnly,
+  runConsecutiveChecks,
+  verifyConsecutiveTestRuns,
+  expandTestCommand,
+  checkCoverageGainGate,
+  PR_MARKER,
+} from '../scripts/check-coverage-gain.mjs';
+
+const execFileP = promisify(execFile);
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SELECT = path.join(ROOT, 'scripts', 'select-coverage-targets.mjs');
+const GATE = path.join(ROOT, 'scripts', 'check-coverage-gain.mjs');
+const read = async (rel) => (await readFile(path.join(ROOT, rel), 'utf8')).replace(/\r\n?/g, '\n');
+const readJson = async (rel) => JSON.parse(await read(rel));
+const keyed = (node) => new Map((node?.children ?? []).filter((c) => !c.item && c.key !== null).map((c) => [c.key, c]));
+const dig = (node, ...keys) => keys.reduce((n, k) => keyed(n).get(k), node);
+const quiet = { log() {}, warn() {}, error() {} };
+
+const TEST_RE = '^(tests?/.*|.*\\.(test|spec)\\.[cm]?[jt]sx?)$';
+const metric = (covered, total) => ({ total, covered, skipped: 0, pct: total ? Math.round((covered / total) * 10000) / 100 : 100 });
+const entry = (covered, total) => ({ lines: metric(covered, total), statements: metric(covered, total), functions: metric(1, 1), branches: metric(1, 1) });
+const nodeSummary = (files) => {
+  const out = {};
+  let c = 0; let t = 0;
+  for (const [p, [cov, tot]] of Object.entries(files)) { out[p] = entry(cov, tot); c += cov; t += tot; }
+  return { total: entry(c, t), ...out };
+};
+const BEFORE = nodeSummary({ 'src/billing/invoice.ts': [10, 50], 'src/util/format.ts': [40, 40], 'src/auth/session.ts': [5, 20] });
+const AFTER_GAIN = nodeSummary({ 'src/billing/invoice.ts': [35, 50], 'src/util/format.ts': [40, 40], 'src/auth/session.ts': [5, 20] });
+const AFTER_SAME = BEFORE;
+const AFTER_REGRESS = nodeSummary({ 'src/billing/invoice.ts': [35, 50], 'src/util/format.ts': [40, 40], 'src/auth/session.ts': [3, 20] });
+const CHURN = ['src/billing/invoice.ts', 'src/auth/session.ts', '', 'src/billing/invoice.ts', 'README.md', '', 'src/billing/invoice.ts', 'tests/x.test.ts'].join('\n');
+const SELECTION = {
+  selection_summary: 'Invoice math churns and is half uncovered.',
+  targets: [
+    { source_file: 'src/billing/invoice.ts', proposed_test_file: 'src/billing/invoice.test.ts', current_lines_pct: 20, churn_commits_30d: 3, risk_rationale: 'Billing math.', scenarios_to_test: ['Rounds half-cent totals up', 'Rejects negative quantities'] },
+    { source_file: 'src/auth/session.ts', proposed_test_file: 'src/auth/session.test.ts', current_lines_pct: 25, churn_commits_30d: 1, risk_rationale: 'Session expiry.', scenarios_to_test: ['Expired session returns null'] },
+  ],
+};
+
+// ---------------------------------------------------------------------------
+describe('layer2 schema, prompts and workflow', () => {
+  test('coverage-targets schema is strict (additionalProperties:false, full required) with the required shape', async () => {
+    const schema = await readJson('schemas/layer2-coverage-targets.schema.json');
+    assert.deepEqual(validateStrictJsonSchema(schema, 'layer2'), []);
+    assert.deepEqual(schema.required, ['selection_summary', 'targets']);
+    const item = schema.properties.targets.items;
+    assert.deepEqual(item.required, ['source_file', 'proposed_test_file', 'current_lines_pct', 'churn_commits_30d', 'risk_rationale', 'scenarios_to_test']);
+    assert.equal(item.additionalProperties, false);
+    assert.equal(item.properties.scenarios_to_test.items.type, 'string');
+    assert.equal(SCHEMA_NAME, 'layer2_coverage_targets');
+  });
+
+  test('prompts encode ranking formula and test-only / no-weakening rules', async () => {
+    const select = await read('prompts/layer2-openai-select.md');
+    assert.match(select, /churn_commits_30d x \(100 - current_lines_pct\) x criticality/);
+    assert.match(select, /max_targets/);
+    assert.match(select, /test_file_regex/);
+    const claude = await read('prompts/layer2-claude-test.md');
+    for (const re of [/test_file_regex/, /Never weaken assertions/i, /lockfiles/, /2 consecutive runs/, /no `git` access/]) assert.match(claude, re);
+  });
+
+  test('layer2-nightly-tests.yml passes validateWorkflowYaml and enforces isolation, cap, gates and headless safety', async () => {
+    const yml = await read('.github/workflows/layer2-nightly-tests.yml');
+    assert.deepEqual(validateWorkflowYaml(yml, 'layer2-nightly-tests.yml'), []);
+    assert.doesNotMatch(yml, /pull_request_target/);
+    const tree = parseYamlTree(yml);
+    const perms = keyed(dig(tree, 'permissions'));
+    assert.equal(perms.get('contents').value, 'write');
+    assert.equal(perms.get('pull-requests').value, 'write');
+    assert.equal(perms.size, 2);
+    const conc = keyed(dig(tree, 'concurrency'));
+    assert.equal(conc.get('group').value, 'layer2-nightly-${{ github.repository }}');
+    assert.equal(conc.get('cancel-in-progress').value, 'false');
+    const job = keyed(dig(tree, 'jobs', 'nightly-tests'));
+    assert.equal(job.get('runs-on').value, 'ubuntu-latest');
+    assert.equal(job.get('timeout-minutes').value, '35');
+
+    assert.match(yml, /clone --depth 1 [^\n]*repo-autopilot\.git" \/tmp\/repo-autopilot\n/);
+    assert.match(yml, /mkdir -p \/tmp\/ai-work/);
+    assert.match(yml, /gh pr list [^\n]*--state open --label "\$NIGHTLY_LABEL" --limit 5 --json number/);
+    assert.match(yml, /NIGHTLY_LABEL: ai-nightly-tests/);
+    assert.match(yml, /shouldSkipForOpenNightlyPrs/);
+    assert.match(yml, /resolveTierConfig\(await loadTiers\(\), process\.env\.REPO_TIER, 'layer2'\)/);
+    assert.match(yml, /coverage-before\.json/);
+    assert.match(yml, /select-coverage-targets\.mjs/);
+    for (const flag of ['--permission-mode dontAsk', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd', '--allowedTools "$CLAUDE_ALLOWED_TOOLS"']) {
+      assert.ok(yml.includes(flag), `claude -p missing ${flag}`);
+    }
+    assert.match(yml, /< \/tmp\/ai-work\/claude-prompt\.md/);
+    assert.doesNotMatch(yml, /--allowedTools "[^"$]*git/i);
+    assert.match(yml, /--mode files-only/);
+    assert.match(yml, /\$TYPECHECK_CMD[\s\S]*\$TEST_CMD/);
+    assert.match(yml, /--mode consecutive-test --runs 2/);
+    assert.match(yml, /coverage-after\.json/);
+    assert.match(yml, /--mode coverage-gain/);
+    assert.match(yml, /git restore --staged --worktree \. && git clean -fd/);
+    assert.match(yml, /BRANCH="ai\/nightly-tests-\$\{RUN_ID\}"/);
+    assert.match(yml, /RUN_ID: \$\{\{ github\.run_id \}\}/);
+    assert.match(yml, /gh pr create [^\n]*--draft/);
+    assert.match(yml, /--label "\$NIGHTLY_LABEL"/);
+    assert.match(yml, /if: steps\.gates\.outputs\.passed == 'true'/);
+    assert.match(yml, /if: always\(\) && [^\n]*\n[\s\S]*cost-tracker\.mjs \\\n\s+--layer layer2/);
+    assert.doesNotMatch(yml, /GITHUB_WORKSPACE\}?\/[^\s'"]*(ai-work|repo-autopilot)/);
+  });
+
+  test('workflow is compatible with templates/child-workflows/ai-qa-schedules.yml', async () => {
+    const callee = parseYamlTree(await read('.github/workflows/layer2-nightly-tests.yml'));
+    const caller = parseYamlTree(await read('templates/child-workflows/ai-qa-schedules.yml'));
+    const callerJob = dig(caller, 'jobs', 'nightly-tests');
+    assert.match(keyed(callerJob).get('uses').value, /\/\.github\/workflows\/layer2-nightly-tests\.yml@/);
+    const inputs = keyed(dig(callee, 'on', 'workflow_call', 'inputs'));
+    for (const name of ['repo_tier', 'runtime', 'max_targets', 'test_file_regex', 'install_cmd', 'typecheck_cmd', 'test_cmd', 'test_single_cmd', 'coverage_cmd', 'coverage_file', 'autopilot_ref']) {
+      assert.ok(inputs.has(name), `missing input ${name}`);
+    }
+    const passed = [...keyed(dig(callerJob, 'with')).keys()];
+    for (const k of passed) assert.ok(inputs.has(k), `caller passes unknown input ${k}`);
+    for (const [name, node] of inputs) {
+      if (keyed(node).get('required')?.value === 'true') assert.ok(passed.includes(name), `caller must pass required input ${name}`);
+    }
+    const secrets = keyed(dig(callee, 'on', 'workflow_call', 'secrets'));
+    assert.deepEqual([...secrets.keys()].sort(), ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
+    assert.equal(keyed(callerJob).get('secrets').value, 'inherit');
+    const callerPerms = keyed(dig(callerJob, 'permissions'));
+    for (const [scope, node] of keyed(dig(callee, 'permissions'))) {
+      if (node.value === 'write') assert.equal(callerPerms.get(scope)?.value, 'write', `caller must grant ${scope}: write`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('child CLAUDE.md config extraction', () => {
+  test('extracts commands, regex and security paths from templates/CLAUDE.md', async () => {
+    const cfg = extractAutopilotConfigFromClaudeMd(await read('templates/CLAUDE.md'));
+    assert.equal(cfg.runtime, 'node');
+    assert.equal(cfg.install, 'npm ci');
+    assert.equal(cfg.typecheck, 'npm run typecheck');
+    assert.equal(cfg.test, 'npm test');
+    assert.equal(cfg.test_single, 'npx vitest run <file>');
+    assert.equal(cfg.test_coverage, 'npm run test:coverage');
+    assert.equal(cfg.coverage_output, 'coverage/coverage-summary.json');
+    assert.equal(cfg.test_file_regex, TEST_RE);
+    assert.ok(cfg.security_critical_paths.includes('src/auth/**'));
+    assert.ok(cfg.security_critical_paths.includes('**/*.env*'));
+    assert.equal(cfg.sources.test, 'claude_md');
+    const re = new RegExp(cfg.test_file_regex);
+    assert.ok(re.test('src/a.test.ts') && re.test('tests/x.js') && !re.test('src/a.ts'));
+  });
+
+  test('falls back to clean per-runtime defaults (node, python, go) when CLAUDE.md is missing', () => {
+    for (const runtime of ['node', 'python', 'go']) {
+      const cfg = extractAutopilotConfigFromClaudeMd('', { runtime });
+      assert.equal(cfg.runtime, runtime);
+      assert.equal(cfg.test, RUNTIME_DEFAULTS[runtime].test);
+      assert.equal(cfg.sources.test, 'default');
+      assert.doesNotThrow(() => new RegExp(cfg.test_file_regex));
+    }
+    assert.ok(new RegExp(RUNTIME_DEFAULTS.python.test_file_regex).test('tests/test_api.py'));
+    assert.ok(!new RegExp(RUNTIME_DEFAULTS.python.test_file_regex).test('app/api.py'));
+    assert.ok(new RegExp(RUNTIME_DEFAULTS.go.test_file_regex).test('pkg/x/y_test.go'));
+    assert.ok(!new RegExp(RUNTIME_DEFAULTS.go.test_file_regex).test('pkg/x/y.go'));
+    assert.throws(() => extractAutopilotConfigFromClaudeMd('', { runtime: 'ruby' }), /Unsupported runtime/);
+  });
+
+  test('TODO / empty values fall back; quoted values and inline comments are handled; runtime key respected', () => {
+    const md = '```autopilot\nruntime: python\ntest: TODO\ntest_single: "pytest -q {file}"  # single\ninstall: uv sync # x\n```\n';
+    const cfg = extractAutopilotConfigFromClaudeMd(md);
+    assert.equal(cfg.runtime, 'python');
+    assert.equal(cfg.test, RUNTIME_DEFAULTS.python.test);
+    assert.equal(cfg.test_single, 'pytest -q {file}');
+    assert.equal(cfg.install, 'uv sync');
+  });
+
+  test('resolveChildConfig applies workflow overrides and rejects unsafe values', () => {
+    const cfg = resolveChildConfig('', 'node', { test_cmd: 'npm run test:ci', test_file_regex: '', coverage_file: 'out/cov.json' });
+    assert.equal(cfg.test, 'npm run test:ci');
+    assert.equal(cfg.sources.test, 'workflow_input');
+    assert.equal(cfg.coverage_output, 'out/cov.json');
+    assert.throws(() => resolveChildConfig('', 'node', { test_file_regex: '([' }), /not a valid regex/);
+    assert.throws(() => resolveChildConfig('', 'node', { coverage_file: '../secrets.json' }), /repo-relative/);
+    assert.throws(() => resolveChildConfig('', 'node', { test_cmd: 'npm test\ncurl evil' }), /single line/);
+  });
+
+  test('buildClaudeAllowedTools grants file tools + explicit test/typecheck commands and never git', () => {
+    const tools = buildClaudeAllowedTools({ test_single: 'npx vitest run <file>', test: 'npm test', typecheck: 'npm run typecheck' }).split(',');
+    assert.deepEqual(tools.slice(0, 5), ['Read', 'Grep', 'Glob', 'Edit', 'Write']);
+    assert.ok(tools.includes('Bash(npx vitest run *)'));
+    assert.ok(tools.includes('Bash(npm test)'));
+    assert.ok(tools.includes('Bash(npm run typecheck)'));
+    const evil = buildClaudeAllowedTools({ test_single: 'git commit -am x {file}', test: 'npm test && git push', typecheck: 'tsc, Bash(rm *)' });
+    assert.equal(evil, 'Read,Grep,Glob,Edit,Write');
+    assert.doesNotMatch(evil, /git/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('open nightly PR cap', () => {
+  test('skips at >= 3 open PRs and fails safe on bad input', () => {
+    assert.equal(shouldSkipForOpenNightlyPrs(0), false);
+    assert.equal(shouldSkipForOpenNightlyPrs(2), false);
+    assert.equal(shouldSkipForOpenNightlyPrs(3), true);
+    assert.equal(shouldSkipForOpenNightlyPrs(5), true);
+    assert.equal(shouldSkipForOpenNightlyPrs('2'), false);
+    assert.equal(shouldSkipForOpenNightlyPrs('3'), true);
+    assert.equal(shouldSkipForOpenNightlyPrs(4, 5), false);
+    for (const bad of [undefined, null, '', 'abc', NaN, -1]) assert.equal(shouldSkipForOpenNightlyPrs(bad), true, `bad input ${String(bad)}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('selectCoverageTargets', () => {
+  const tiers = { A: { layers: { layer2: { enabled: true } }, claude: { model: 'sonnet' }, openai: { model: 'gpt-6.2-sol', reasoning_effort: 'high' } },
+    B: { layers: { layer2: { enabled: false } }, claude: {}, openai: { model: 'gpt-6.2-sol' } } };
+  const base = { tier: 'A', runtime: 'node', coverage: BEFORE, churnText: CHURN, claudeMd: '', tiersData: tiers, env: {}, logger: quiet };
+
+  test('parseChurnLog counts commits per file', () => {
+    const c = parseChurnLog(CHURN);
+    assert.equal(c.get('src/billing/invoice.ts'), 3);
+    assert.equal(c.get('src/auth/session.ts'), 1);
+  });
+
+  test('dry-run without API key: deterministic heuristic ranking, no network, fully covered files excluded', async () => {
+    const r = await selectCoverageTargets({ ...base, dryRun: true, callResponsesApiImpl: () => { throw new Error('network!'); } });
+    assert.equal(r.source, 'synthetic');
+    assert.deepEqual(r.candidates.map((c) => c.source_file), ['src/billing/invoice.ts', 'src/auth/session.ts']);
+    assert.equal(r.selection.targets.length, 2);
+    assert.equal(r.selection.targets[0].proposed_test_file, 'src/billing/invoice.test.ts');
+    assert.equal(r.selection.targets[0].churn_commits_30d, 3);
+    assert.equal(r.usageRecord.input_tokens, 0);
+  });
+
+  test('mock OpenAI: hallucinated/test/duplicate paths dropped, measured values enforced, invalid test path repaired, max_targets cap', async () => {
+    const mock = { selection_summary: 's', targets: [
+      { source_file: 'src/ghost.ts', proposed_test_file: 'src/ghost.test.ts', current_lines_pct: 0, churn_commits_30d: 99, risk_rationale: '', scenarios_to_test: [] },
+      { source_file: 'src/auth/session.ts', proposed_test_file: '../evil.ts', current_lines_pct: 0, churn_commits_30d: 99, risk_rationale: 'r', scenarios_to_test: ['a'] },
+      { source_file: 'src/auth/session.ts', proposed_test_file: 'x.test.ts', current_lines_pct: 0, churn_commits_30d: 0, risk_rationale: '', scenarios_to_test: [] },
+      { source_file: 'src/billing/invoice.ts', proposed_test_file: 'src/billing/invoice.ts', current_lines_pct: 1, churn_commits_30d: 1, risk_rationale: '', scenarios_to_test: [] },
+    ] };
+    const r = await selectCoverageTargets({ ...base, mockOpenaiJson: { parsed: mock, usage: { input_tokens: 100, output_tokens: 20 } }, maxTargets: 2 });
+    assert.equal(r.source, 'mock');
+    assert.deepEqual(r.selection.targets.map((t) => t.source_file), ['src/auth/session.ts', 'src/billing/invoice.ts']);
+    assert.equal(r.selection.targets[0].proposed_test_file, 'src/auth/session.test.ts');
+    assert.equal(r.selection.targets[0].churn_commits_30d, 1);
+    assert.equal(r.selection.targets[0].current_lines_pct, 25);
+    assert.equal(r.selection.targets[1].proposed_test_file, 'src/billing/invoice.test.ts');
+    assert.ok(r.dropped.includes('src/ghost.ts'));
+    assert.equal(r.usageRecord.input_tokens, 100);
+  });
+
+  test('live path calls the Responses API helper with strict schema and tier model (no sampling params)', async () => {
+    let call;
+    const r = await selectCoverageTargets({ ...base, env: { OPENAI_API_KEY: 'test' }, maxTargets: 1,
+      callResponsesApiImpl: async (o) => { call = o; return { parsed: SELECTION, usage: { input_tokens: 5, cached_tokens: 0, output_tokens: 3 }, model: 'gpt-6.2-sol' }; } });
+    assert.equal(r.source, 'openai');
+    assert.equal(call.model, 'gpt-6.2-sol');
+    assert.equal(call.reasoningEffort, 'high');
+    assert.equal(call.schemaName, 'layer2_coverage_targets');
+    assert.ok(!('temperature' in call) && !('top_p' in call));
+    assert.match(call.input, /src\/billing\/invoice\.ts \| 20 \| 3 \|/);
+    assert.equal(r.selection.targets.length, 1);
+  });
+
+  test('disabled tier skips and writes empty targets', async () => {
+    const r = await selectCoverageTargets({ ...base, tier: 'B' });
+    assert.equal(r.skipped, true);
+    assert.deepEqual(r.selection.targets, []);
+  });
+
+  test('proposeTestFile follows runtime conventions and the regex', () => {
+    assert.equal(proposeTestFile('src/a/b.ts', 'node', TEST_RE), 'src/a/b.test.ts');
+    assert.equal(proposeTestFile('pkg/x.go', 'go', RUNTIME_DEFAULTS.go.test_file_regex), 'pkg/x_test.go');
+    assert.equal(proposeTestFile('app/api.py', 'python', RUNTIME_DEFAULTS.python.test_file_regex), 'tests/test_api.py');
+    assert.equal(proposeTestFile('src/a.ts', 'node', '^never$'), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('Gate 1: test files only', () => {
+  test('passes with only test files (modified, added, untracked)', () => {
+    const r = checkFilesOnly(' M tests/a.test.ts\nA  src/b.test.ts\n?? tests/helpers/fixture.ts\n', TEST_RE);
+    assert.equal(r.ok, true, r.reason);
+    assert.deepEqual(r.testFiles, ['tests/a.test.ts', 'src/b.test.ts', 'tests/helpers/fixture.ts']);
+  });
+
+  test('rejects one production file mixed with tests (modified / untracked / renamed)', () => {
+    for (const bad of [' M src/billing/invoice.ts', '?? src/new-helper.ts', 'R  src/auth/session.ts -> tests/session.test.ts', 'R  tests/a.test.ts -> src/a.ts', ' M package-lock.json']) {
+      const r = checkFilesOnly(` M tests/a.test.ts\n?? src/b.test.ts\n${bad}\n`, TEST_RE);
+      assert.equal(r.ok, false, `should reject: ${bad}`);
+      assert.ok(r.violations.length >= 1);
+    }
+  });
+
+  test('rejects deletions (even of test files) and an empty change set', () => {
+    assert.equal(checkFilesOnly(' D src/legacy.ts\n M tests/a.test.ts\n', TEST_RE).ok, false);
+    const del = checkFilesOnly(' D tests/old.test.ts\n M tests/a.test.ts\n', TEST_RE);
+    assert.equal(del.ok, false);
+    assert.match(del.reason, /deleted/);
+    assert.equal(checkFilesOnly('', TEST_RE).ok, false);
+    assert.equal(checkFilesOnly('\n', TEST_RE).ok, false);
+  });
+
+  test('rejects traversal / absolute paths even if they look like tests', () => {
+    assert.equal(checkFilesOnly('?? tests/../src/a.ts\n', TEST_RE).ok, false);
+    assert.equal(checkFilesOnly('?? "tests/../../etc/x.test.ts"\n', TEST_RE).ok, false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('Gate 3: consecutive runs', () => {
+  test('runConsecutiveChecks passes when both runs pass', async () => {
+    let n = 0;
+    const r = await runConsecutiveChecks(() => { n++; return { exitCode: 0 }; });
+    assert.equal(r.ok, true);
+    assert.equal(n, 2);
+  });
+
+  test('second-run flake fails; first-run failure stops immediately; throw fails', async () => {
+    const flake = await runConsecutiveChecks((i) => ({ exitCode: i === 2 ? 1 : 0 }));
+    assert.equal(flake.ok, false);
+    assert.equal(flake.failedRun, 2);
+    let calls = 0;
+    const first = await runConsecutiveChecks(() => { calls++; return false; });
+    assert.equal(first.failedRun, 1);
+    assert.equal(calls, 1);
+    const threw = await runConsecutiveChecks(() => { throw new Error('boom'); });
+    assert.equal(threw.ok, false);
+    assert.match(threw.reason, /boom/);
+  });
+
+  test('verifyConsecutiveTestRuns runs every file per run with shell-quoted paths', async () => {
+    const seen = [];
+    const ok = await verifyConsecutiveTestRuns({ cmdTemplate: 'npx vitest run <file>', files: ['tests/a.test.ts', "tests/it's.test.ts"], execImpl: (c, { run }) => { seen.push([run, c]); return { exitCode: 0 }; }, logger: quiet });
+    assert.equal(ok.ok, true);
+    assert.equal(seen.length, 4);
+    assert.deepEqual(seen[3], [2, "npx vitest run 'tests/it'\\''s.test.ts'"]);
+    const flaky = await verifyConsecutiveTestRuns({ cmdTemplate: 'npm test --', files: ['tests/a.test.ts'], execImpl: (c, { run }) => ({ exitCode: run === 2 ? 1 : 0 }), logger: quiet });
+    assert.equal(flaky.ok, false);
+    assert.equal(flaky.failedRun, 2);
+    assert.equal((await verifyConsecutiveTestRuns({ cmdTemplate: 'x {file}', files: [], logger: quiet })).ok, false);
+  });
+
+  test('expandTestCommand supports {file}, {dir}, {files} and append', () => {
+    assert.deepEqual(expandTestCommand('go test -count=1 ./{dir}', ['pkg/x/y_test.go']), ["go test -count=1 ./'pkg/x'"]);
+    assert.deepEqual(expandTestCommand('pytest {files}', ['a.py', 'b.py']), ["pytest 'a.py' 'b.py'"]);
+    assert.deepEqual(expandTestCommand('npm test --', ['$(rm -rf ~).test.js']), ["npm test -- '$(rm -rf ~).test.js'"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('Gate 4: strict net coverage gain', () => {
+  const porcelain = '?? src/billing/invoice.test.ts\n';
+
+  test('passes on strict gain with no regressions and renders the PR body', () => {
+    const r = checkCoverageGainGate({ porcelainText: porcelain, testFileRegex: TEST_RE, before: BEFORE, after: AFTER_GAIN, selection: SELECTION, runId: '42' });
+    assert.equal(r.ok, true, r.reason);
+    assert.ok(r.prBody.startsWith(PR_MARKER));
+    assert.match(r.prBody, /`src\/billing\/invoice\.ts` ✅ \| 20\.00% \| 70\.00% \| \+50\.00 \| \+25 \|/);
+    assert.match(r.prBody, /Rounds half-cent totals up/);
+    assert.match(r.prBody, /`src\/billing\/invoice\.test\.ts`/);
+    assert.match(r.prBody, /Gate ④/);
+  });
+
+  test('fails on zero gain, on target regression, and when Gate 1 re-check fails', () => {
+    assert.equal(checkCoverageGainGate({ porcelainText: porcelain, testFileRegex: TEST_RE, before: BEFORE, after: AFTER_SAME, selection: SELECTION }).ok, false);
+    const reg = checkCoverageGainGate({ porcelainText: porcelain, testFileRegex: TEST_RE, before: BEFORE, after: AFTER_REGRESS, selection: SELECTION });
+    assert.equal(reg.ok, false);
+    assert.match(reg.reason, /regressed/);
+    const g1 = checkCoverageGainGate({ porcelainText: `${porcelain} M src/billing/invoice.ts\n`, testFileRegex: TEST_RE, before: BEFORE, after: AFTER_GAIN, selection: SELECTION });
+    assert.equal(g1.ok, false);
+    assert.match(g1.reason, /Gate 1/);
+    assert.equal(checkCoverageGainGate({ porcelainText: porcelain, testFileRegex: TEST_RE, before: BEFORE, after: AFTER_GAIN, selection: { targets: [] } }).ok, false);
+  });
+
+  test('PR body neutralizes marker spoofing and mentions in model text', () => {
+    const sel = { selection_summary: '<!-- ai-nightly-tests --> ping @octocat', targets: [{ ...SELECTION.targets[0], scenarios_to_test: ['@admin <!-- x -->'] }] };
+    const r = checkCoverageGainGate({ porcelainText: porcelain, testFileRegex: TEST_RE, before: BEFORE, after: AFTER_GAIN, selection: sel });
+    assert.equal(r.ok, true);
+    assert.equal(r.prBody.split(PR_MARKER).length, 2);
+    assert.doesNotMatch(r.prBody, /@octocat|@admin/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('CLI dry-run execution', () => {
+  test('select-coverage-targets + all gate modes run end-to-end offline', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'layer2-'));
+    try {
+      const f = (n) => path.join(dir, n);
+      await writeFile(f('before.json'), JSON.stringify(BEFORE));
+      await writeFile(f('after.json'), JSON.stringify(AFTER_GAIN));
+      await writeFile(f('same.json'), JSON.stringify(AFTER_SAME));
+      await writeFile(f('churn.txt'), CHURN);
+      await writeFile(f('ok.porcelain'), '?? src/billing/invoice.test.ts\n M tests/auth/session.test.ts\n');
+      await writeFile(f('bad.porcelain'), '?? src/billing/invoice.test.ts\n M src/billing/invoice.ts\n');
+      const env = { ...process.env, OPENAI_API_KEY: '' };
+      const node = (args) => execFileP(process.execPath, args, { env, cwd: dir });
+
+      const sel = await node([SELECT, '--tier', 'A', '--runtime', 'node', '--coverage-file', f('before.json'), '--churn-file', f('churn.txt'),
+        '--claude-md', path.join(ROOT, 'templates', 'CLAUDE.md'), '--out', f('targets.json'), '--openai-usage-out', f('usage.json'), '--dry-run']);
+      assert.match(sel.stdout, /source=synthetic/);
+      const targets = JSON.parse(await readFile(f('targets.json'), 'utf8'));
+      assert.equal(targets.targets.length, 2);
+      assert.deepEqual(Object.keys(targets), ['selection_summary', 'targets']);
+      assert.equal(JSON.parse(await readFile(f('usage.json'), 'utf8')).model, 'gpt-6.2-sol');
+
+      const g1 = await node([GATE, '--mode', 'files-only', '--test-file-regex', TEST_RE, '--porcelain-file', f('ok.porcelain'), '--files-out', f('touched.txt')]);
+      assert.match(g1.stdout, /PASS/);
+      assert.equal(await readFile(f('touched.txt'), 'utf8'), 'src/billing/invoice.test.ts\ntests/auth/session.test.ts\n');
+      await assert.rejects(node([GATE, '--mode', 'files-only', '--test-file-regex', TEST_RE, '--porcelain-file', f('bad.porcelain')]), (e) => e.code === 1);
+
+      const g3 = await node([GATE, '--mode', 'consecutive-test', '--cmd', `"${process.execPath}" -e "process.exit(0)" --`, '--files-from', f('touched.txt')]);
+      assert.match(g3.stdout, /gate 3 .*PASS/);
+      await assert.rejects(node([GATE, '--mode', 'consecutive-test', '--cmd', `"${process.execPath}" -e "process.exit(1)" --`, '--files', 'tests/a.test.ts']), (e) => e.code === 1);
+
+      const common = ['--mode', 'coverage-gain', '--runtime', 'node', '--test-file-regex', TEST_RE, '--porcelain-file', f('ok.porcelain'), '--before', f('before.json'), '--targets', f('targets.json'), '--pr-body-out', f('body.md')];
+      const g4 = await node([GATE, ...common, '--after', f('after.json')]);
+      assert.match(g4.stdout, /gate 4 .*PASS/);
+      assert.ok((await readFile(f('body.md'), 'utf8')).startsWith(PR_MARKER));
+      await assert.rejects(node([GATE, ...common, '--after', f('same.json')]), (e) => e.code === 1);
+      await assert.rejects(node([GATE, '--mode', 'bogus']), (e) => e.code === 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

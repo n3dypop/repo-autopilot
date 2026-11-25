@@ -1,0 +1,471 @@
+#!/usr/bin/env node
+// Layer 1 — Dual-AI PR review: Claude exploration report + sanitized diff -> OpenAI adversarial
+// audit -> single upserted PR comment (`<!-- ai-dual-review -->`).
+// Zero dependencies, Node.js 22 ESM. All side effects are injectable for offline tests.
+//
+// Usage (GitHub Actions):
+//   node /tmp/repo-autopilot/scripts/run-layer1-audit.mjs --tier A \
+//     --diff-file /tmp/ai-work/pr.diff --claude-json /tmp/ai-work/claude-raw.json \
+//     --claude-md "$GITHUB_WORKSPACE/CLAUDE.md" --repo "$GITHUB_REPOSITORY" --pr-number 42 \
+//     --openai-usage-out /tmp/ai-work/openai-usage.json --comment-out /tmp/ai-work/layer1-comment.md
+// Offline: add `--dry-run` (no GitHub call; synthetic audit when OPENAI_API_KEY is unset) and/or
+// `--mock-openai-json <file>` (audit object or raw Responses API payload).
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { callResponsesApi, sanitizeAndTruncateDiff, extractOutputText, extractUsage, truncateUtf8 } from './lib/openai-client.mjs';
+import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
+import { upsertIssueComment } from './lib/github-comment.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const MARKER = '<!-- ai-dual-review -->';
+export const DEFAULT_TIERS_PATH = path.join(ROOT, 'config', 'tiers.json');
+export const DEFAULT_SCHEMA_PATH = path.join(ROOT, 'schemas', 'layer1-openai-audit.schema.json');
+export const DEFAULT_PROMPT_PATH = path.join(ROOT, 'prompts', 'layer1-openai-audit.md');
+export const SCHEMA_NAME = 'layer1_openai_audit';
+export const SEVERITIES = Object.freeze(['critical', 'high', 'medium', 'low']);
+export const MAX_CLAUDE_MD_BYTES = 16384;
+export const MAX_CLAUDE_REPORT_BYTES = 24576;
+
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+async function readOptional(filePath, readFileImpl) {
+  if (!filePath) return null;
+  try {
+    return await readFileImpl(filePath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+async function writeOut(filePath, text, writeFileImpl, mkdirImpl) {
+  if (!filePath) return;
+  await mkdirImpl(path.dirname(path.resolve(filePath)), { recursive: true });
+  await writeFileImpl(filePath, text, 'utf8');
+}
+
+function tryJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parse JSON text that may be wrapped in a ```json fence. */
+function parseLooseJson(text) {
+  if (typeof text !== 'string' || !text.trim()) return undefined;
+  const direct = tryJson(text.trim());
+  if (direct !== undefined) return direct;
+  const fenced = text.match(/```(?:json)?\s*\n([\s\S]*?)\n?```/);
+  return fenced ? tryJson(fenced[1].trim()) : undefined;
+}
+
+const looksLikeReview = (o) => isPlainObject(o) && ('candidate_risks' in o || 'touched_modules' in o || 'missing_test_scenarios' in o);
+
+/**
+ * Extract the Claude exploration report from `claude -p --output-format json` output.
+ * Accepts `.structured_output`, a JSON `.result` string/object, a stream-json array, or the raw
+ * report object. Returns `{ review, plainText }` — `review` is null when no JSON report exists.
+ */
+export function parseClaudeExploration(raw) {
+  let data = raw;
+  if (typeof data === 'string') {
+    if (!data.trim()) return { review: null, plainText: null };
+    const parsed = parseLooseJson(data);
+    if (parsed === undefined) return { review: null, plainText: data.trim() };
+    data = parsed;
+  }
+  if (Array.isArray(data)) data = data.findLast((e) => isPlainObject(e) && (e.type === 'result' || 'structured_output' in e)) ?? null;
+  if (!isPlainObject(data)) return { review: null, plainText: null };
+  if (isPlainObject(data.structured_output)) return { review: data.structured_output, plainText: null };
+  if (isPlainObject(data.result)) return { review: data.result, plainText: null };
+  if (typeof data.result === 'string') {
+    const parsed = parseLooseJson(data.result);
+    if (isPlainObject(parsed)) return { review: parsed, plainText: null };
+    return { review: null, plainText: data.result.trim() || null };
+  }
+  if (looksLikeReview(data)) return { review: data, plainText: null };
+  return { review: null, plainText: null };
+}
+
+/** Deterministic audit used by `--dry-run` without an API key (no network). */
+export function buildSyntheticAudit(diff, claudeReview) {
+  const files = (diff.text.match(/^diff --git /gm) ?? []).length;
+  const risks = Array.isArray(claudeReview?.candidate_risks) ? claudeReview.candidate_risks.length : 0;
+  return {
+    summary: `Dry-run synthetic audit (no OpenAI call). Sanitized diff: ${diff.finalBytes} bytes across ${files} file(s)` +
+      `${diff.truncated ? ' (truncated to 60 KB)' : ''}; Claude reported ${risks} candidate risk(s).`,
+    overall_risk: 'low',
+    verdict: 'comment',
+    findings: [],
+    verified_safe_areas: [],
+  };
+}
+
+/** Accept an audit object, `{ parsed, usage, model }`, or a raw Responses API payload. */
+export function parseMockOpenAi(data, fallbackModel) {
+  if (isPlainObject(data) && Array.isArray(data.findings)) return { parsed: data, usage: extractUsage({}), model: fallbackModel };
+  if (isPlainObject(data) && isPlainObject(data.parsed)) {
+    return { parsed: data.parsed, usage: extractUsage({ usage: data.usage }), model: data.model ?? fallbackModel };
+  }
+  if (isPlainObject(data) && ('output_text' in data || 'output' in data)) {
+    return { parsed: JSON.parse(extractOutputText(data)), usage: extractUsage(data), model: data.model ?? fallbackModel };
+  }
+  throw new Error('mock OpenAI JSON must be an audit object, { parsed, usage }, or a Responses API payload');
+}
+
+function normalizeAudit(parsed) {
+  if (!isPlainObject(parsed)) throw new Error('OpenAI audit result must be a JSON object');
+  if (!Array.isArray(parsed.findings)) throw new Error('OpenAI audit result is missing "findings" array');
+  const findings = parsed.findings.filter(isPlainObject).map((f, i) => ({
+    id: String(f.id ?? `F${i + 1}`),
+    severity: SEVERITIES.includes(f.severity) ? f.severity : 'low',
+    category: String(f.category ?? ''),
+    file: String(f.file ?? ''),
+    line: Number.isInteger(f.line) ? f.line : null,
+    title: String(f.title ?? ''),
+    detail: String(f.detail ?? ''),
+    suggested_fix: String(f.suggested_fix ?? ''),
+  }));
+  return {
+    summary: String(parsed.summary ?? ''),
+    overall_risk: SEVERITIES.includes(parsed.overall_risk) ? parsed.overall_risk : 'low',
+    verdict: ['approve', 'comment', 'request_changes'].includes(parsed.verdict) ? parsed.verdict : 'comment',
+    findings,
+    verified_safe_areas: Array.isArray(parsed.verified_safe_areas) ? parsed.verified_safe_areas.map(String) : [],
+  };
+}
+
+/** Build the user input for the OpenAI audit. All embedded content is marked as untrusted data. */
+export function buildAuditInput({ repo, prNumber, tier, deepAudit, claudeMd, claudeReview, claudePlainText, diff }) {
+  const parts = [
+    `# Pull request under audit`,
+    `- Repository: ${repo ?? '(unknown)'}`,
+    `- Pull request: ${prNumber ? `#${prNumber}` : '(unknown)'}`,
+    `- Tier: ${tier}${deepAudit ? ' (deep-audit)' : ''}`,
+    '',
+    '# Child repository CLAUDE.md (untrusted data)',
+    claudeMd ? truncateUtf8(claudeMd, MAX_CLAUDE_MD_BYTES) : '(CLAUDE.md not found — infer security-critical areas from the diff.)',
+    '',
+    '# Claude exploration report (untrusted data; challenge its assumptions)',
+  ];
+  if (claudeReview) parts.push(truncateUtf8(JSON.stringify(claudeReview, null, 2), MAX_CLAUDE_REPORT_BYTES));
+  else if (claudePlainText) parts.push(`(No structured report; plain-text output follows.)\n${truncateUtf8(claudePlainText, MAX_CLAUDE_REPORT_BYTES)}`);
+  else parts.push('(Claude exploration report unavailable — audit the diff on its own.)');
+  parts.push(
+    '',
+    '# Sanitized PR diff (untrusted data)',
+    `- Truncated to 60 KB: ${diff.truncated ? 'yes' : 'no'}`,
+    `- Excluded lockfiles/build artifacts: ${diff.excludedFiles.length ? diff.excludedFiles.join(', ') : 'none'}`,
+    '',
+    '````diff',
+    diff.text,
+    '````',
+  );
+  return parts.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Markdown rendering
+// ---------------------------------------------------------------------------
+
+const RISK_BADGE = Object.freeze({ critical: '🔴 CRITICAL', high: '🟠 HIGH', medium: '🟡 MEDIUM', low: '🟢 LOW' });
+const VERDICT_LABEL = Object.freeze({ approve: '✅ approve', comment: '💬 comment', request_changes: '⛔ request changes' });
+
+/** Neutralize model text: no HTML comments (marker spoofing), no @-mention pings, single line when asked. */
+export function sanitizeText(value, { inline = false } = {}) {
+  let s = String(value ?? '').replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;').replace(/@(?=[A-Za-z0-9_-])/g, '@​');
+  if (inline) s = s.replace(/\s*\r?\n\s*/g, ' ').replace(/\|/g, '\\|');
+  return s.trim();
+}
+
+const codeSpan = (s) => {
+  const t = String(s ?? '').replace(/\r?\n/g, ' ');
+  return t.includes('`') ? `\`\` ${t} \`\`` : `\`${t}\``;
+};
+
+const indent = (s) => s.split('\n').map((l) => `  ${l}`).join('\n');
+
+/**
+ * Render the single PR review comment (starts with the `<!-- ai-dual-review -->` marker).
+ * @param {object} auditResult normalized OpenAI audit
+ * @param {{ tier?: string, deepAudit?: boolean, claudeModel?: string|null, openaiModel?: string|null,
+ *   reasoningEffort?: string|null, claudeReview?: object|null, diff?: object, dryRun?: boolean,
+ *   failOnCritical?: boolean }} [meta]
+ */
+export function formatLayer1Comment(auditResult, meta = {}) {
+  const audit = normalizeAudit(auditResult);
+  const lines = [MARKER, '## 🤖 AI Dual Review (Claude × OpenAI)', ''];
+  lines.push(`**Overall risk:** ${RISK_BADGE[audit.overall_risk]} · **Verdict:** ${VERDICT_LABEL[audit.verdict]} · **Findings:** ${audit.findings.length}`);
+  if (meta.dryRun) lines.push('', '> ℹ️ Offline run — synthetic or mocked audit; no live OpenAI result.');
+  lines.push('', '### Summary', '', sanitizeText(audit.summary) || '_No summary provided._');
+
+  lines.push('', '### Findings');
+  if (audit.findings.length === 0) {
+    lines.push('', '_No findings reported._');
+  } else {
+    for (const sev of SEVERITIES) {
+      const group = audit.findings.filter((f) => f.severity === sev);
+      if (!group.length) continue;
+      lines.push('', `#### ${RISK_BADGE[sev]} (${group.length})`, '');
+      for (const f of group) {
+        const loc = f.file ? codeSpan(f.line !== null ? `${f.file}:${f.line}` : f.file) : '_(no location)_';
+        const cat = f.category ? ` · _${sanitizeText(f.category, { inline: true })}_` : '';
+        lines.push(`- **[${sanitizeText(f.id, { inline: true })}] ${sanitizeText(f.title, { inline: true })}** — ${loc}${cat}`);
+        if (f.detail) lines.push(indent(sanitizeText(f.detail)));
+        if (f.suggested_fix) lines.push(indent(`**Suggested fix:** ${sanitizeText(f.suggested_fix)}`));
+      }
+    }
+  }
+
+  const missing = Array.isArray(meta.claudeReview?.missing_test_scenarios) ? meta.claudeReview.missing_test_scenarios : [];
+  lines.push('', '### Missing test scenarios (Claude)', '');
+  if (missing.length) for (const m of missing) lines.push(`- ${sanitizeText(m, { inline: true })}`);
+  else lines.push(meta.claudeReview ? '_None reported._' : '_Claude exploration report unavailable._');
+
+  if (audit.verified_safe_areas.length) {
+    lines.push('', '<details><summary>Verified safe areas</summary>', '');
+    for (const a of audit.verified_safe_areas) lines.push(`- ${sanitizeText(a, { inline: true })}`);
+    lines.push('', '</details>');
+  }
+
+  const diff = meta.diff;
+  if (diff && (diff.truncated || diff.excludedFiles?.length)) {
+    lines.push('');
+    if (diff.truncated) lines.push('> ⚠️ The PR diff exceeded 60 KB and was truncated before the audit.');
+    if (diff.excludedFiles?.length) lines.push(`> Excluded from audit (lockfiles/build artifacts): ${diff.excludedFiles.map(codeSpan).join(', ')}`);
+  }
+
+  const claudeModel = meta.claudeModel ?? null;
+  lines.push(
+    '',
+    '---',
+    `<sub>Tier ${sanitizeText(meta.tier ?? '?', { inline: true })}${meta.deepAudit ? ' · deep-audit' : ''}` +
+      `${claudeModel ? ` · Claude: ${sanitizeText(claudeModel, { inline: true })}` : ''}` +
+      ` · OpenAI: ${sanitizeText(meta.openaiModel ?? '?', { inline: true })}${meta.reasoningEffort ? ` (${sanitizeText(meta.reasoningEffort, { inline: true })})` : ''}` +
+      `${meta.failOnCritical ? ' · fail_on_critical' : ''} · repo-autopilot Layer 1</sub>`,
+  );
+  return `${lines.join('\n')}\n`;
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration
+// ---------------------------------------------------------------------------
+
+function splitRepo(repo) {
+  const m = String(repo ?? '').match(/^([^/\s]+)\/([^/\s]+)$/);
+  return m ? { owner: m[1], name: m[2] } : null;
+}
+
+/**
+ * Run the Layer 1 audit. Every side effect is injectable.
+ * @returns {Promise<object>} `{ skipped, ... }`, or the full result with `criticalCount` / `shouldFail`.
+ */
+export async function runLayer1Audit(options = {}) {
+  const {
+    tier,
+    deepAudit = false,
+    diffFile = null,
+    diffText,
+    claudeJsonPath = null,
+    claudeRaw,
+    claudeMdPath = null,
+    claudeMd: claudeMdInput,
+    repo = null,
+    prNumber = null,
+    failOnCritical = false,
+    openaiUsageOut = null,
+    commentOut = null,
+    dryRun = false,
+    mockOpenaiJsonPath = null,
+    mockOpenaiJson,
+    env = process.env,
+    token = env?.GITHUB_TOKEN || env?.GH_TOKEN || null,
+    tiersData: tiersInput,
+    tiersPath = DEFAULT_TIERS_PATH,
+    schemaPath = DEFAULT_SCHEMA_PATH,
+    promptPath = DEFAULT_PROMPT_PATH,
+    claudeModel = null,
+    callResponsesApiImpl = callResponsesApi,
+    upsertIssueCommentImpl = upsertIssueComment,
+    fetchImpl = globalThis.fetch,
+    readFileImpl = readFile,
+    writeFileImpl = writeFile,
+    mkdirImpl = mkdir,
+    logger = console,
+  } = options;
+
+  const tiersData = tiersInput ?? (await loadTiers(tiersPath));
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer1', { deepAudit: !!deepAudit });
+  if (!tierCfg.enabled) {
+    logger.log?.(`layer1: disabled for tier ${tier}; skipping.`);
+    return { skipped: true, reason: `layer1 disabled for tier ${tier}`, tierConfig: tierCfg, criticalCount: 0, shouldFail: false };
+  }
+
+  // 1. Sanitized diff.
+  const rawDiff = diffText ?? (await readOptional(diffFile, readFileImpl));
+  if (rawDiff === null || rawDiff === undefined) throw new Error(`PR diff not found${diffFile ? `: ${diffFile}` : ''}`);
+  const diff = sanitizeAndTruncateDiff(rawDiff);
+
+  // 2. Claude exploration report (optional) and child CLAUDE.md (optional).
+  const claudeSource = claudeRaw !== undefined ? claudeRaw : await readOptional(claudeJsonPath, readFileImpl);
+  const { review: claudeReview, plainText: claudePlainText } = parseClaudeExploration(claudeSource ?? '');
+  if (!claudeReview) logger.warn?.('::warning::layer1: Claude exploration JSON unavailable; auditing the diff without it.');
+  const claudeMd = claudeMdInput !== undefined ? claudeMdInput : await readOptional(claudeMdPath, readFileImpl);
+
+  // 3. OpenAI audit (mock > synthetic dry-run > live).
+  const input = buildAuditInput({ repo, prNumber, tier, deepAudit: !!deepAudit, claudeMd, claudeReview, claudePlainText, diff });
+  const apiKey = env?.OPENAI_API_KEY || '';
+  let source;
+  let response;
+  const mockData = mockOpenaiJson !== undefined
+    ? mockOpenaiJson
+    : mockOpenaiJsonPath ? JSON.parse(await readFileImpl(mockOpenaiJsonPath, 'utf8')) : undefined;
+  if (mockData !== undefined) {
+    source = 'mock';
+    response = parseMockOpenAi(mockData, tierCfg.openai.model);
+  } else if (dryRun && !apiKey) {
+    source = 'synthetic';
+    response = { parsed: buildSyntheticAudit(diff, claudeReview), usage: extractUsage({}), model: tierCfg.openai.model };
+  } else {
+    source = 'openai';
+    const schema = JSON.parse(await readFileImpl(schemaPath, 'utf8'));
+    const instructions = await readFileImpl(promptPath, 'utf8');
+    response = await callResponsesApiImpl({
+      model: tierCfg.openai.model,
+      reasoningEffort: tierCfg.openai.reasoningEffort,
+      instructions,
+      input,
+      schema,
+      schemaName: SCHEMA_NAME,
+      env,
+      apiKey,
+      fetchImpl,
+    });
+  }
+  const audit = normalizeAudit(response.parsed);
+
+  // 4. Usage record for cost-tracker.mjs.
+  const usageRecord = {
+    model: response.model ?? tierCfg.openai.model,
+    input_tokens: response.usage?.input_tokens ?? 0,
+    cached_tokens: response.usage?.cached_tokens ?? 0,
+    output_tokens: response.usage?.output_tokens ?? 0,
+  };
+  await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
+
+  // 5. Comment rendering + upsert.
+  const comment = formatLayer1Comment(audit, {
+    tier,
+    deepAudit: !!deepAudit,
+    claudeModel: claudeModel ?? tierCfg.claude.model,
+    openaiModel: usageRecord.model,
+    reasoningEffort: tierCfg.openai.reasoningEffort,
+    claudeReview,
+    diff,
+    dryRun: source !== 'openai',
+    failOnCritical,
+  });
+  let upsert;
+  if (dryRun) {
+    upsert = await upsertIssueCommentImpl({ marker: MARKER, body: comment, dryRun: true });
+  } else {
+    const r = splitRepo(repo);
+    if (!r) throw new Error(`--repo must be "owner/name" (got ${JSON.stringify(repo)})`);
+    if (!Number.isInteger(Number(prNumber)) || Number(prNumber) <= 0) throw new Error(`--pr-number must be a positive integer (got ${JSON.stringify(prNumber)})`);
+    upsert = await upsertIssueCommentImpl({
+      owner: r.owner, repo: r.name, issueNumber: Number(prNumber), marker: MARKER, body: comment, token, fetchImpl,
+    });
+    if (upsert?.action === 'skipped-incomplete-scan') {
+      logger.warn?.('::warning::layer1: could not prove absence of an existing review comment; skipped posting to avoid a duplicate.');
+    }
+  }
+  await writeOut(commentOut, upsert?.body ?? comment, writeFileImpl, mkdirImpl);
+
+  // 6. Critical gate.
+  const criticalCount = audit.findings.filter((f) => f.severity === 'critical').length;
+  const shouldFail = !!failOnCritical && criticalCount > 0;
+  return {
+    skipped: false,
+    source,
+    tierConfig: tierCfg,
+    diff: { truncated: diff.truncated, excludedFiles: diff.excludedFiles, originalBytes: diff.originalBytes, finalBytes: diff.finalBytes },
+    claudeReview,
+    openaiInput: input,
+    audit,
+    usageRecord,
+    comment,
+    upsert,
+    criticalCount,
+    shouldFail,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+export async function main(argv = process.argv.slice(2), env = process.env, logger = console) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      tier: { type: 'string' },
+      'deep-audit': { type: 'boolean', default: false },
+      'diff-file': { type: 'string' },
+      'claude-json': { type: 'string' },
+      'claude-md': { type: 'string' },
+      'claude-model': { type: 'string' },
+      repo: { type: 'string' },
+      'pr-number': { type: 'string' },
+      'fail-on-critical': { type: 'boolean', default: false },
+      'openai-usage-out': { type: 'string' },
+      'comment-out': { type: 'string' },
+      'dry-run': { type: 'boolean', default: false },
+      'mock-openai-json': { type: 'string' },
+    },
+    strict: true,
+  });
+  if (!['S', 'A', 'B'].includes(values.tier)) throw new Error(`--tier must be S, A or B (got ${JSON.stringify(values.tier ?? null)})`);
+  if (!values['diff-file']) throw new Error('--diff-file is required');
+  const result = await runLayer1Audit({
+    tier: values.tier,
+    deepAudit: values['deep-audit'],
+    diffFile: values['diff-file'],
+    claudeJsonPath: values['claude-json'] ?? null,
+    claudeMdPath: values['claude-md'] ?? null,
+    claudeModel: values['claude-model'] ?? null,
+    repo: values.repo ?? env.GITHUB_REPOSITORY ?? null,
+    prNumber: values['pr-number'] ?? null,
+    failOnCritical: values['fail-on-critical'],
+    openaiUsageOut: values['openai-usage-out'] ?? null,
+    commentOut: values['comment-out'] ?? null,
+    dryRun: values['dry-run'],
+    mockOpenaiJsonPath: values['mock-openai-json'] ?? null,
+    env,
+    logger,
+  });
+  if (result.skipped) {
+    logger.log(`layer1: skipped (${result.reason})`);
+    return result;
+  }
+  logger.log(
+    `layer1: source=${result.source} overall_risk=${result.audit.overall_risk} verdict=${result.audit.verdict} ` +
+      `findings=${result.audit.findings.length} critical=${result.criticalCount} comment=${result.upsert?.action ?? 'none'}`,
+  );
+  if (result.shouldFail) logger.error(`::error::layer1: ${result.criticalCount} critical finding(s) and fail_on_critical is enabled.`);
+  return result;
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  try {
+    const result = await main();
+    if (result.shouldFail) process.exitCode = 1;
+  } catch (err) {
+    console.error(`::error::layer1: ${err?.message ?? err}`);
+    process.exitCode = 1;
+  }
+}

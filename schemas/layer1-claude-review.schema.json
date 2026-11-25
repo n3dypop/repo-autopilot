@@ -1,0 +1,54 @@
+{
+  "title": "Layer 1 Claude read-only exploration report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "summary",
+    "touched_modules",
+    "call_chain_notes",
+    "security_surface_touched",
+    "candidate_risks",
+    "missing_test_scenarios"
+  ],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "What the PR changes and why, in 2-6 sentences."
+    },
+    "touched_modules": {
+      "type": "array",
+      "description": "Repository-relative modules / directories affected by the PR.",
+      "items": { "type": "string" }
+    },
+    "call_chain_notes": {
+      "type": "array",
+      "description": "Callers, callees, invariants and existing tests traced for the changed code.",
+      "items": { "type": "string" }
+    },
+    "security_surface_touched": {
+      "type": "boolean",
+      "description": "True when the PR touches security_critical_paths, authn/authz, secrets, input parsing, or other security surface."
+    },
+    "candidate_risks": {
+      "type": "array",
+      "description": "Hypotheses for the adversarial auditor to confirm or refute.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "severity", "category", "description"],
+        "properties": {
+          "file": { "type": "string" },
+          "line": { "type": ["integer", "null"] },
+          "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+          "category": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "missing_test_scenarios": {
+      "type": "array",
+      "description": "Concrete test scenarios the PR should add but does not.",
+      "items": { "type": "string" }
+    }
+  }
+}

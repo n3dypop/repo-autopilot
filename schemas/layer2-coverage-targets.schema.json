@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Layer 2 coverage target selection",
+  "description": "OpenAI Structured Outputs schema: production files ranked by churn x low coverage x criticality for Claude to cover with new tests.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["selection_summary", "targets"],
+  "properties": {
+    "selection_summary": {
+      "type": "string",
+      "description": "One-paragraph rationale for the overall selection and ranking."
+    },
+    "targets": {
+      "type": "array",
+      "description": "Selected targets, highest priority first. At most max_targets entries.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_file", "proposed_test_file", "current_lines_pct", "churn_commits_30d", "risk_rationale", "scenarios_to_test"],
+        "properties": {
+          "source_file": {
+            "type": "string",
+            "description": "Repo-relative POSIX path of the production file, copied verbatim from the candidate list."
+          },
+          "proposed_test_file": {
+            "type": "string",
+            "description": "Repo-relative POSIX path of the test file to create or extend; must match test_file_regex."
+          },
+          "current_lines_pct": {
+            "type": "number",
+            "description": "Current line coverage percentage of source_file (0-100), copied from the candidate list."
+          },
+          "churn_commits_30d": {
+            "type": "integer",
+            "description": "Number of commits touching source_file in the last 30 days, copied from the candidate list."
+          },
+          "risk_rationale": {
+            "type": "string",
+            "description": "Why this file matters: churn, coverage gap, and business/security criticality."
+          },
+          "scenarios_to_test": {
+            "type": "array",
+            "description": "Concrete, deterministic behaviours/edge cases the new tests should exercise.",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}
