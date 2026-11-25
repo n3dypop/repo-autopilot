@@ -410,15 +410,67 @@ function shellTokens(cmd) {
   return [...collapsed.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
 }
 
-/** Check every `git clone` of repo-autopilot in a run script targets exactly /tmp/repo-autopilot. */
+// A token that names the repo-autopilot engine: its repo name, or an ENGINE_* / AUTOPILOT_* shell variable
+// (the reusable workflows resolve the engine repo/ref from `job.workflow_repository` / `job.workflow_sha`).
+const ENGINE_TOKEN_RE = /repo-autopilot|\$\{?(?:ENGINE|AUTOPILOT)_[A-Z0-9_]*\}?/;
+// git global options that consume the following token.
+const GIT_GLOBAL_OPTS_WITH_ARG = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
+const GIT_ENGINE_SUBCOMMANDS = new Set(['init', 'remote', 'fetch', 'pull', 'checkout', 'switch', 'reset']);
+
+/** Split `git [global opts] <sub> args...` into `{ dirs, gitDir, sub, args }` (null when no subcommand). */
+function parseGitCommand(tokens, gitIdx) {
+  const dirs = [];
+  let gitDir = null;
+  let i = gitIdx + 1;
+  for (; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === '-C') { dirs.push(tokens[++i] ?? ''); continue; }
+    if (t === '--git-dir' || t === '--work-tree') { gitDir = tokens[++i] ?? ''; continue; }
+    if (/^--(?:git-dir|work-tree)=/.test(t)) { gitDir = t.slice(t.indexOf('=') + 1); continue; }
+    if (GIT_GLOBAL_OPTS_WITH_ARG.has(t)) { i++; continue; }
+    if (t.startsWith('-')) continue;
+    break;
+  }
+  if (i >= tokens.length) return null;
+  return { dirs, gitDir, sub: tokens[i], args: tokens.slice(i + 1) };
+}
+
+const isEngineDest = (dir) => String(dir ?? '').replace(/\/+$/, '') === ENGINE_DEST;
+
+/**
+ * Check every way a run script materializes repo-autopilot lands in exactly /tmp/repo-autopilot:
+ *   - `git clone <engine-url> <dest>`
+ *   - `git init <dir>` + `git -C <dir> remote add|fetch|checkout ...` (pinned-SHA fetch pattern)
+ * Any `-C`/`--git-dir`/`init` directory that names repo-autopilot, and any init/remote/fetch/pull that
+ * references the engine, must use /tmp/repo-autopilot (never $GITHUB_WORKSPACE or a look-alike path).
+ */
 function checkRunScript(script, where, errors) {
   const joined = script.replace(/\\\r?\n[ \t]*/g, ' ');
+  const push = (msg) => { if (!errors.includes(msg)) errors.push(msg); };
   for (const cmd of joined.split(/\n|&&|\|\||;|\|/)) {
     const tokens = shellTokens(cmd);
     const gitIdx = tokens.findIndex((t) => t === 'git' || t.endsWith('/git'));
     if (gitIdx < 0) continue;
+    const git = parseGitCommand(tokens, gitIdx);
+    if (!git) continue;
+    const dirs = [...git.dirs, ...(git.gitDir !== null ? [git.gitDir] : [])];
+    if (git.sub === 'init') {
+      const target = git.args.find((t) => !t.startsWith('-'));
+      if (target !== undefined) dirs.push(target);
+    }
+    if (GIT_ENGINE_SUBCOMMANDS.has(git.sub)) {
+      const touchesEngine = dirs.some((d) => /repo-autopilot/.test(d))
+        || (git.sub !== 'checkout' && git.sub !== 'switch' && git.sub !== 'reset' && git.args.some((t) => ENGINE_TOKEN_RE.test(t)));
+      if (touchesEngine) {
+        const bad = dirs.length === 0 ? null : dirs.find((d) => !isEngineDest(d));
+        if (dirs.length === 0 || bad !== undefined) {
+          push(`${where}: repo-autopilot must be fetched only into ${ENGINE_DEST} (never $GITHUB_WORKSPACE); \`git ${git.sub}\` targets ${bad ? `"${bad}"` : 'the current directory'}`);
+        }
+      }
+      continue;
+    }
+    if (git.sub !== 'clone') continue;
     const cloneIdx = tokens.indexOf('clone', gitIdx + 1);
-    if (cloneIdx < 0) continue;
     const positional = [];
     let endOfOpts = false;
     for (let i = cloneIdx + 1; i < tokens.length; i++) {
@@ -430,10 +482,10 @@ function checkRunScript(script, where, errors) {
       }
       positional.push(t);
     }
-    if (!/repo-autopilot/.test(positional[0] ?? '')) continue;
+    if (!ENGINE_TOKEN_RE.test(positional[0] ?? '')) continue;
     const dest = (positional[1] ?? '').replace(/\/+$/, '');
-    if (dest !== ENGINE_DEST) {
-      errors.push(`${where}: repo-autopilot must be cloned only into ${ENGINE_DEST} (never $GITHUB_WORKSPACE); got ${dest ? `"${dest}"` : 'no destination'}`);
+    if (dest !== ENGINE_DEST || git.dirs.length) {
+      push(`${where}: repo-autopilot must be cloned only into ${ENGINE_DEST} (never $GITHUB_WORKSPACE); got ${dest ? `"${dest}"` : 'no destination'}`);
     }
   }
 }

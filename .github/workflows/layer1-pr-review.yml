@@ -5,8 +5,10 @@
 # The `deep-audit` PR label upgrades both models per config/tiers.json.
 #
 # Called from child repos via templates/child-workflows/ai-qa-events.yml (`pull_request` only;
-# never the privileged target-branch PR trigger). The engine is cloned to /tmp/repo-autopilot and
-# all scratch files live in /tmp/ai-work — nothing is written inside $GITHUB_WORKSPACE.
+# never the privileged target-branch PR trigger). The engine is fetched (pinned to job.workflow_sha) to
+# /tmp/repo-autopilot and all scratch files live in /tmp/ai-work — nothing is written inside
+# $GITHUB_WORKSPACE. Claude gets only a read-only diff copy in /tmp/ai-prompt (never /tmp/ai-work) and
+# runs with --setting-sources user so the PR's own .claude/ settings and hooks are never loaded.
 
 name: Layer 1 - AI Dual PR Review
 
@@ -27,10 +29,10 @@ on:
         type: boolean
         default: false
       autopilot_ref:
-        description: 'Branch or tag of repo-autopilot to clone into /tmp/repo-autopilot'
+        description: 'Optional repo-autopilot branch, tag or commit SHA override. Empty (default) pins the engine to the exact commit of this reusable workflow (job.workflow_sha).'
         required: false
         type: string
-        default: main
+        default: ''
     secrets:
       ANTHROPIC_API_KEY:
         required: true
@@ -97,26 +99,36 @@ jobs:
         if: steps.ctx.outputs.skip != 'true'
         env:
           AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
-          AUTOPILOT_REF: ${{ inputs.autopilot_ref }}
-          AUTOPILOT_OWNER: ${{ github.repository_owner }}
+          # The engine is this reusable workflow's own repository at its exact commit (immutable pin);
+          # `git clone --branch` cannot take a raw SHA, so init + fetch the ref and detach at FETCH_HEAD.
+          ENGINE_REPO: ${{ job.workflow_repository || format('{0}/repo-autopilot', github.repository_owner) }}
+          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || 'main' }}
         run: |
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
+          git init -q /tmp/repo-autopilot
+          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
           if [ -n "${AUTOPILOT_PAT:-}" ]; then
             AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
             echo "::add-mask::${AUTH_B64}"
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth 1 --branch "$AUTOPILOT_REF" "https://github.com/${AUTOPILOT_OWNER}/repo-autopilot.git" /tmp/repo-autopilot
+            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
           else
-            git clone --depth 1 --branch "$AUTOPILOT_REF" "https://github.com/${AUTOPILOT_OWNER}/repo-autopilot.git" /tmp/repo-autopilot
+            git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           fi
+          git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
+          echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
 
       - name: Prepare diff, deep-audit flag and tier config
         id: cfg
         if: steps.ctx.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          mkdir -p /tmp/ai-work
+          rm -rf /tmp/ai-work /tmp/ai-prompt
+          mkdir -p /tmp/ai-work /tmp/ai-prompt
           git diff --no-color "${BASE_SHA}...${HEAD_SHA}" > /tmp/ai-work/pr.diff
+          # Claude only sees a read-only copy of the diff; /tmp/ai-work (audit inputs/outputs) stays outside its dirs.
+          cp -- /tmp/ai-work/pr.diff /tmp/ai-prompt/pr.diff
+          chmod -R a-w /tmp/ai-prompt
           DEEP_AUDIT=false
           if [ "$DEEP_AUDIT_LABEL" = "true" ]; then DEEP_AUDIT=true; fi
           export DEEP_AUDIT
@@ -131,7 +143,7 @@ jobs:
           " >> "$GITHUB_OUTPUT"
           {
             cat /tmp/repo-autopilot/prompts/layer1-claude-explore.md
-            printf '\n\n## Run Context\n\n- Repository: %s\n- Pull request: #%s\n- Runtime: %s\n- Tier: %s (deep-audit: %s)\n- PR diff file: /tmp/ai-work/pr.diff\n' \
+            printf '\n\n## Run Context\n\n- Repository: %s\n- Pull request: #%s\n- Runtime: %s\n- Tier: %s (deep-audit: %s)\n- PR diff file (read-only): /tmp/ai-prompt/pr.diff\n' \
               "$GITHUB_REPOSITORY" "$PR_NUMBER" "$RUNTIME" "$REPO_TIER" "$DEEP_AUDIT"
           } > /tmp/ai-work/claude-prompt.md
 
@@ -149,15 +161,18 @@ jobs:
           CLAUDE_MAX_BUDGET_USD: ${{ steps.cfg.outputs.claude_max_budget_usd }}
         run: |
           set -euo pipefail
+          # --setting-sources user: never load the PR's .claude/settings*.json or project hooks.
           claude -p \
             --permission-mode dontAsk \
+            --setting-sources user \
             --no-session-persistence \
             --output-format json \
             --json-schema "$(cat /tmp/repo-autopilot/schemas/layer1-claude-review.schema.json)" \
             --model "$CLAUDE_MODEL" \
             --max-turns "$CLAUDE_MAX_TURNS" \
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
-            --add-dir /tmp/ai-work \
+            --add-dir /tmp/ai-prompt \
+            --tools "Read,Grep,Glob,Bash" \
             --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 

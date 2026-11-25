@@ -203,13 +203,46 @@ function toRegex(pattern) {
   throw new TypeError('testPatternRegex must be a RegExp or a non-empty regex string');
 }
 
+const C_ESCAPES = { a: 0x07, b: 0x08, t: 0x09, n: 0x0a, v: 0x0b, f: 0x0c, r: 0x0d, '"': 0x22, '\\': 0x5c };
+
+/**
+ * Undo Git's C-style path quoting (core.quotePath): backslash escapes (`\\`, `\"`, `\t`, `\n`, ...)
+ * and 3-digit octal byte escapes (e.g. `\303\251` for "é"), collected as raw bytes and decoded as UTF-8.
+ * @param {string} inner the quoted path without its surrounding double quotes
+ */
+export function unquoteGitPath(inner) {
+  const src = String(inner);
+  const bytes = [];
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === '\\' && i + 1 < src.length) {
+      const oct = src.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(parseInt(oct, 8) & 0xff);
+        i += 3;
+        continue;
+      }
+      const esc = C_ESCAPES[src[i + 1]];
+      if (esc !== undefined) {
+        bytes.push(esc);
+        i += 1;
+        continue;
+      }
+    }
+    // Encode by code point (not code unit) so astral characters survive the byte round trip.
+    const cp = src.codePointAt(i);
+    if (cp > 0xffff) i++;
+    bytes.push(...Buffer.from(String.fromCodePoint(cp), 'utf8'));
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
 /**
  * Extract paths from `git status --porcelain` (v1) output. Both sides of a
  * rename/copy are returned so that moving a production file is caught.
  */
 export function parsePorcelainPaths(text) {
   const out = [];
-  const unq = (s) => (s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1).replace(/\\(["\\])/g, '$1') : s);
+  const unq = (s) => (s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? unquoteGitPath(s.slice(1, -1)) : s);
   for (const line of String(text ?? '').replace(/\r\n?/g, '\n').split('\n')) {
     if (line.length < 4) continue;
     const rest = line.slice(3);
@@ -272,8 +305,11 @@ function lookup(report, target) {
   return hits.length === 1 ? hits[0] : null;
 }
 
-const gained = (b, a) => a.linesPct > b.linesPct || (a.linesPct === b.linesPct && a.coveredLines > b.coveredLines);
-const regressed = (b, a) => a.linesPct < b.linesPct || (a.linesPct === b.linesPct && a.coveredLines < b.coveredLines);
+// Covered-line counts are authoritative: a shrinking denominator (4/10 -> 4/5, 4/10 -> 3/5) raises
+// linesPct without testing anything new. A gain needs strictly more covered lines (and no pct drop);
+// fewer covered lines, or a lower pct, is always a regression.
+const gained = (b, a) => a.coveredLines > b.coveredLines && a.linesPct >= b.linesPct;
+const regressed = (b, a) => a.coveredLines < b.coveredLines || a.linesPct < b.linesPct;
 
 /**
  * Gate 4: at least one target file strictly gains line coverage, no target
@@ -301,7 +337,8 @@ export function checkCoverageNetGain(baselineReport, afterReport, targetFiles, o
     const b = lookup(base, t);
     const a = lookup(after, t);
     if (!a) return { path: t, base: b, after: null, gained: false, regressed: !!b && b.coveredLines > 0, missing: true };
-    const bEff = b ?? { linesPct: 0, coveredLines: 0 }; // not loaded at baseline = 0% covered
+    // Not loaded (or zero measurable lines) at baseline = nothing covered yet.
+    const bEff = b && b.totalLines > 0 ? b : { linesPct: 0, coveredLines: 0 };
     // A target absent (or with nothing covered) at baseline only gains when real lines are now covered;
     // a zero-line file reported as 100% is not a gain.
     const fromNothing = !b || b.coveredLines === 0;

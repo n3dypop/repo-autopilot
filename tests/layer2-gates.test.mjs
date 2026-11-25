@@ -24,6 +24,10 @@ import {
   verifyConsecutiveTestRuns,
   expandTestCommand,
   checkCoverageGainGate,
+  buildTestFileManifest,
+  verifyTestFileManifest,
+  main as gateMain,
+  sha256,
   PR_MARKER,
 } from '../scripts/check-coverage-gain.mjs';
 
@@ -97,7 +101,13 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.equal(job.get('runs-on').value, 'ubuntu-latest');
     assert.equal(job.get('timeout-minutes').value, '35');
 
-    assert.match(yml, /clone --depth 1 [^\n]*repo-autopilot\.git" \/tmp\/repo-autopilot\n/);
+    assert.equal(job.get('if').value, "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'");
+    assert.match(yml, /ENGINE_REPO: \$\{\{ job\.workflow_repository \|\| format\('\{0\}\/repo-autopilot', github\.repository_owner\) \}\}/);
+    assert.match(yml, /ENGINE_REF: \$\{\{ inputs\.autopilot_ref \|\| job\.workflow_sha \|\| 'main' \}\}/);
+    assert.match(yml, /git init -q \/tmp\/repo-autopilot\n/);
+    assert.match(yml, /git -C \/tmp\/repo-autopilot fetch --depth 1 origin "\$ENGINE_REF"/);
+    assert.match(yml, /git -C \/tmp\/repo-autopilot checkout -q --detach FETCH_HEAD/);
+    assert.doesNotMatch(yml.replace(/^\s*#.*$/gm, ''), /clone [^\n]*--branch/);
     assert.match(yml, /mkdir -p \/tmp\/ai-work/);
     assert.match(yml, /gh pr list [^\n]*--state open --label "\$NIGHTLY_LABEL" --limit 5 --json number/);
     assert.match(yml, /NIGHTLY_LABEL: ai-nightly-tests/);
@@ -105,9 +115,11 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.match(yml, /resolveTierConfig\(await loadTiers\(\), process\.env\.REPO_TIER, 'layer2'\)/);
     assert.match(yml, /coverage-before\.json/);
     assert.match(yml, /select-coverage-targets\.mjs/);
-    for (const flag of ['--permission-mode dontAsk', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd', '--allowedTools "$CLAUDE_ALLOWED_TOOLS"']) {
+    for (const flag of ['--permission-mode dontAsk', '--setting-sources user', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd',
+      '--tools "Read,Grep,Glob,Edit,Write,Bash"', '--allowedTools "$CLAUDE_ALLOWED_TOOLS"']) {
       assert.ok(yml.includes(flag), `claude -p missing ${flag}`);
     }
+    assert.doesNotMatch(yml, /--add-dir/, 'Claude must not be given /tmp/ai-work (or any extra dir) in Layer 2');
     assert.match(yml, /< \/tmp\/ai-work\/claude-prompt\.md/);
     assert.doesNotMatch(yml, /--allowedTools "[^"$]*git/i);
     assert.match(yml, /--mode files-only/);
@@ -115,13 +127,20 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.match(yml, /--mode consecutive-test --runs 2/);
     assert.match(yml, /coverage-after\.json/);
     assert.match(yml, /--mode coverage-gain/);
-    assert.match(yml, /git restore --staged --worktree \. && git clean -fd/);
+    assert.match(yml, /--mode files-only [^\n]*--manifest-out "\$MANIFEST"/);
+    assert.match(yml, /--manifest-in "\$MANIFEST"/);
+    assert.match(yml, /rm -f -- "\$COVERAGE_FILE" \/tmp\/ai-work\/coverage-after\.json\n\s+bash -euo pipefail -c "\$COVERAGE_CMD"/);
+    assert.match(yml, /cp -- "\$COVERAGE_FILE" \/tmp\/ai-work\/coverage-after\.json \|\| discard/);
+    assert.doesNotMatch(yml, /git clean -fd\n/);
+    const discards = yml.match(/git restore --staged --worktree \. && git clean -fdx -e node_modules -e \.venv\n\s+if \[ -n "\$\(git status --porcelain -uall\)" \]/g) ?? [];
+    assert.equal(discards.length, 2, 'both discard paths must clean ignored files and verify a clean tree');
     assert.match(yml, /BRANCH="ai\/nightly-tests-\$\{RUN_ID\}"/);
     assert.match(yml, /RUN_ID: \$\{\{ github\.run_id \}\}/);
     assert.match(yml, /gh pr create [^\n]*--draft/);
     assert.match(yml, /--label "\$NIGHTLY_LABEL"/);
     assert.match(yml, /if: steps\.gates\.outputs\.passed == 'true'/);
-    assert.match(yml, /if: always\(\) && [^\n]*\n[\s\S]*cost-tracker\.mjs \\\n\s+--layer layer2/);
+    // The cost step runs unconditionally and writes a summary even when the run was skipped early.
+    assert.match(yml, /- name: Record AI cost\n\s+if: always\(\)\n[\s\S]*GUARD_RUN" != "true"[\s\S]*>> "\$GITHUB_STEP_SUMMARY"[\s\S]*cost-tracker\.mjs \\\n\s+--layer layer2/);
     assert.doesNotMatch(yml, /GITHUB_WORKSPACE\}?\/[^\s'"]*(ai-work|repo-autopilot)/);
   });
 

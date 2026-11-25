@@ -171,14 +171,24 @@ describe('layer1-pr-review.yml', () => {
     assert.match(keyed(job).get('if').value, /!github\.event\.pull_request\.draft/);
     assert.equal(keyed(dig(tree, 'concurrency')).get('cancel-in-progress').value, 'true');
     assert.match(yml, /fetch-depth: 0/);
-    assert.match(yml, /git clone --depth 1 [^\n]*\/repo-autopilot\.git" \/tmp\/repo-autopilot\n/);
+    // Engine pinned to this reusable workflow's own repo + exact commit; raw SHAs need init + fetch.
+    assert.match(yml, /ENGINE_REPO: \$\{\{ job\.workflow_repository \|\| format\('\{0\}\/repo-autopilot', github\.repository_owner\) \}\}/);
+    assert.match(yml, /ENGINE_REF: \$\{\{ inputs\.autopilot_ref \|\| job\.workflow_sha \|\| 'main' \}\}/);
+    assert.match(yml, /git init -q \/tmp\/repo-autopilot\n/);
+    assert.match(yml, /git -C \/tmp\/repo-autopilot fetch --depth 1 origin "\$ENGINE_REF"/);
+    assert.match(yml, /git -C \/tmp\/repo-autopilot checkout -q --detach FETCH_HEAD/);
+    assert.doesNotMatch(yml.replace(/^\s*#.*$/gm, ''), /clone [^\n]*--branch/);
+    assert.equal(keyed(dig(tree, 'on', 'workflow_call', 'inputs', 'autopilot_ref')).get('default').value, "''");
     assert.doesNotMatch(yml, /YOUR_ORG_OR_USER/);
-    assert.match(yml, /AUTOPILOT_OWNER: \$\{\{ github\.repository_owner \}\}/);
-    for (const flag of ['--permission-mode dontAsk', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd',
+    for (const flag of ['--permission-mode dontAsk', '--setting-sources user', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd',
       '--json-schema "$(cat /tmp/repo-autopilot/schemas/layer1-claude-review.schema.json)"',
+      '--add-dir /tmp/ai-prompt', '--tools "Read,Grep,Glob,Bash"',
       '--allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)"', '< /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json']) {
       assert.ok(yml.includes(flag), `missing ${flag}`);
     }
+    // Claude never gets /tmp/ai-work; it sees only a read-only diff copy.
+    assert.doesNotMatch(yml, /--add-dir\s+\/tmp\/ai-work\b/);
+    assert.match(yml, /cp -- \/tmp\/ai-work\/pr\.diff \/tmp\/ai-prompt\/pr\.diff\n\s+chmod -R a-w \/tmp\/ai-prompt/);
     assert.doesNotMatch(yml, /Bash\(git (commit|push|add|checkout|reset)/);
     assert.match(yml, /node \/tmp\/repo-autopilot\/scripts\/run-layer1-audit\.mjs/);
     assert.match(yml, /if: always\(\)[^\n]*\n[\s\S]*?node \/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs[\s\S]*?--layer layer1[\s\S]*?--claude-json \/tmp\/ai-work\/claude-raw\.json[\s\S]*?--openai-usage-json \/tmp\/ai-work\/openai-usage\.json/);

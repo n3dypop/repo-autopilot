@@ -11,6 +11,7 @@
 // Exit code 0 only when the gate passes; 1 on gate failure or error.
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -67,6 +68,58 @@ export function checkFilesOnly(porcelainText, testFileRegex) {
 }
 
 // ---------------------------------------------------------------------------
+// Gate 1 -> Gate 4 binding: SHA-256 manifest of the touched test files
+// ---------------------------------------------------------------------------
+
+export const MANIFEST_VERSION = 1;
+
+/** SHA-256 hex digest of a Buffer/string. */
+export const sha256 = (content) => createHash('sha256').update(content).digest('hex');
+
+/**
+ * Hash every touched test file (repo-relative path resolved under `cwd`).
+ * @param {string[]} files
+ * @param {{ cwd?: string, readImpl?: (absPath: string) => Promise<Buffer|string> }} [opts]
+ * @returns {Promise<{ version: number, files: { path: string, sha256: string }[] }>}
+ */
+export async function buildTestFileManifest(files, { cwd = process.cwd(), readImpl = (p) => readFile(p) } = {}) {
+  const sorted = [...new Set(files)].sort();
+  const entries = [];
+  for (const f of sorted) entries.push({ path: f, sha256: sha256(await readImpl(path.resolve(cwd, f))) });
+  return { version: MANIFEST_VERSION, files: entries };
+}
+
+/**
+ * Verify the current touched-test set and contents are exactly those recorded at Gate 1, so nothing
+ * run during Gates 2-4 (typecheck, test suites, coverage) can swap or rewrite the gated tests.
+ * @param {object} manifest Gate 1 manifest
+ * @param {{ version: number, files: { path: string, sha256: string }[] }} current freshly built manifest
+ * @returns {{ ok: boolean, reason: string, added: string[], removed: string[], changed: string[] }}
+ */
+export function verifyTestFileManifest(manifest, current) {
+  const fail = (reason) => ({ ok: false, reason, added: [], removed: [], changed: [] });
+  if (!isPlainObject(manifest) || manifest.version !== MANIFEST_VERSION || !Array.isArray(manifest.files)) {
+    return fail('Gate 1 manifest is missing or malformed');
+  }
+  const before = new Map();
+  for (const e of manifest.files) {
+    if (!isPlainObject(e) || typeof e.path !== 'string' || !/^[0-9a-f]{64}$/.test(e.sha256 ?? '')) return fail('Gate 1 manifest has a malformed entry');
+    before.set(e.path, e.sha256);
+  }
+  if (before.size === 0) return fail('Gate 1 manifest lists no test files');
+  const after = new Map(current.files.map((e) => [e.path, e.sha256]));
+  const added = [...after.keys()].filter((p) => !before.has(p));
+  const removed = [...before.keys()].filter((p) => !after.has(p));
+  const changed = [...before.keys()].filter((p) => after.has(p) && after.get(p) !== before.get(p));
+  const problems = [];
+  if (added.length) problems.push(`test file(s) added after Gate 1: ${added.join(', ')}`);
+  if (removed.length) problems.push(`test file(s) gone after Gate 1: ${removed.join(', ')}`);
+  if (changed.length) problems.push(`test file content changed after Gate 1 (SHA-256 mismatch): ${changed.join(', ')}`);
+  const ok = problems.length === 0;
+  return { ok, reason: ok ? `All ${before.size} test file(s) unchanged since Gate 1 (SHA-256)` : problems.join('; '), added, removed, changed };
+}
+
+// ---------------------------------------------------------------------------
 // Gate 3: consecutive runs
 // ---------------------------------------------------------------------------
 
@@ -107,11 +160,17 @@ export function expandTestCommand(template, files) {
   const tpl = String(template ?? '').trim();
   if (!tpl) throw new Error('test command template is empty');
   const list = Array.isArray(files) ? files : [files];
-  if (tpl.includes('{files}')) return [tpl.replaceAll('{files}', list.map(shellQuote).join(' '))];
+  // Function replacers: `$&`, `$$`, `$'`, `` $` `` in (untrusted) file names must stay literal.
+  if (tpl.includes('{files}')) {
+    const all = list.map(shellQuote).join(' ');
+    return [tpl.replaceAll('{files}', () => all)];
+  }
   return list.map((f) => {
     const dir = path.posix.dirname(f);
     if (/\{file\}|<file>|\{dir\}/.test(tpl)) {
-      return tpl.replaceAll('{file}', shellQuote(f)).replaceAll('<file>', shellQuote(f)).replaceAll('{dir}', shellQuote(dir === '.' ? '' : dir));
+      const qf = shellQuote(f);
+      const qd = shellQuote(dir === '.' ? '' : dir);
+      return tpl.replaceAll('{file}', () => qf).replaceAll('<file>', () => qf).replaceAll('{dir}', () => qd);
     }
     return `${tpl} ${shellQuote(f)}`;
   });
@@ -226,7 +285,7 @@ async function readFilesList(values) {
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
-  const { logger = console, porcelainImpl = gitPorcelain, execImpl = defaultExec } = deps;
+  const { logger = console, porcelainImpl = gitPorcelain, execImpl = defaultExec, readImpl } = deps;
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -234,6 +293,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       'test-file-regex': { type: 'string' },
       'porcelain-file': { type: 'string' },
       'files-out': { type: 'string' },
+      'manifest-out': { type: 'string' },
+      'manifest-in': { type: 'string' },
       cmd: { type: 'string' },
       files: { type: 'string', multiple: true },
       'files-from': { type: 'string' },
@@ -262,7 +323,13 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   let result;
   if (values.mode === 'files-only') {
     result = checkFilesOnly(await porcelain(), requireRegex());
-    if (result.ok) await writeOut(values['files-out'], result.testFiles.length ? `${result.testFiles.join('\n')}\n` : '');
+    if (result.ok) {
+      await writeOut(values['files-out'], result.testFiles.length ? `${result.testFiles.join('\n')}\n` : '');
+      if (values['manifest-out']) {
+        const manifest = await buildTestFileManifest(result.testFiles, { cwd, ...(readImpl ? { readImpl } : {}) });
+        await writeOut(values['manifest-out'], `${JSON.stringify(manifest, null, 2)}\n`);
+      }
+    }
     logger.log(`layer2 gate 1 (files-only): ${result.ok ? 'PASS' : 'FAIL'} — ${result.reason}`);
   } else if (values.mode === 'consecutive-test') {
     if (!values.cmd) throw new Error('--cmd is required for --mode consecutive-test');
@@ -284,6 +351,18 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       goModulePath: values['go-module'] ?? '',
       runId: values['run-id'] ?? env.GITHUB_RUN_ID ?? null,
     });
+    if (result.ok && values['manifest-in']) {
+      let manifest = null;
+      try {
+        manifest = JSON.parse(await readFile(values['manifest-in'], 'utf8'));
+      } catch {
+        manifest = null;
+      }
+      const current = await buildTestFileManifest(result.filesOnly.testFiles, { cwd, ...(readImpl ? { readImpl } : {}) });
+      const binding = verifyTestFileManifest(manifest, current);
+      result = { ...result, manifest: binding };
+      if (!binding.ok) result = { ...result, ok: false, reason: `Gate 1 binding failed: ${binding.reason}`, prBody: null };
+    }
     if (result.ok) {
       await writeOut(values['pr-body-out'], result.prBody);
       await writeOut(values['files-out'], `${result.filesOnly.testFiles.join('\n')}\n`);

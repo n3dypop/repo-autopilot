@@ -17,6 +17,18 @@ function assertMarker(marker) {
   return marker.trim();
 }
 
+/**
+ * True when `body` carries `marker` as a marker — at the very start of the body (where
+ * `buildMarkedComment` puts it) or alone on its own line — never inside inline prose such as
+ * "Why did <!-- ai-dual-review --> flag this?".
+ */
+export function hasMarker(body, marker) {
+  if (typeof body !== 'string') return false;
+  const m = assertMarker(marker);
+  if (body.trimStart().startsWith(m)) return true;
+  return body.split(/\r\n?|\n/).some((line) => line.trim() === m);
+}
+
 /** Return `markdown` with `marker` as its first line (idempotent), truncated to GitHub's limit. */
 export function buildMarkedComment(marker, markdown) {
   const m = assertMarker(marker);
@@ -118,7 +130,7 @@ export async function upsertIssueComment({
     token,
     maxPages,
     buildUrl: (page) => `${base}/issues/${Number(issueNumber)}/comments?per_page=${PER_PAGE}&page=${page}`,
-    match: (c) => typeof c?.body === 'string' && c.body.includes(m),
+    match: (c) => hasMarker(c?.body, m),
   });
 
   // Never POST a possible duplicate when the marker could sit on an unscanned page.
@@ -155,7 +167,7 @@ export async function findOpenIssueByMarker({
     token,
     maxPages,
     buildUrl: (page) => `${base}/issues?state=open&per_page=${PER_PAGE}&page=${page}${labelParam}`,
-    match: (item) => !item?.pull_request && typeof item?.body === 'string' && item.body.includes(m),
+    match: (item) => !item?.pull_request && hasMarker(item?.body, m),
   });
   if (hit || !truncatedScan) return hit;
   // Absence is unproven: callers would otherwise open a duplicate Issue.

@@ -10,8 +10,8 @@
 |---|---|---|---|
 | `M0` | Phase 0 | Team charter (`AGENTS.md`, `CLAUDE.md`), specification, playbook, and Phase 1–5 plan | `accepted` |
 | `M1` | Phase 1 | Configs, `scripts/lib/*`, child templates, `validate-repo.mjs`, `self-test.yml` | `accepted` |
-| `M2` | Phase 2 | Layer 1 (`layer1-pr-review.yml`) & Layer 2 (`layer2-nightly-tests.yml` + 4 gates) | `in_progress` |
-| `M3` | Phase 3 | Layer 3 (`layer3-weekly-audit.yml`) & Layer 4 (`layer4-label-fix.yml`) | `pending` |
+| `M2` | Phase 2 | Layer 1 (`layer1-pr-review.yml`) & Layer 2 (`layer2-nightly-tests.yml` + 4 gates) | `accepted` |
+| `M3` | Phase 3 | Layer 3 (`layer3-weekly-audit.yml`) & Layer 4 (`layer4-label-fix.yml`) | `in_progress` |
 | `M4` | Phase 4 | Layer 5 (`layer5-product-evolve.yml`) & `monthly-cost-report.yml` | `pending` |
 | `M5` | Phase 5 | `README.md`, `docs/gcp-cost-collector.md`, and full release audit | `pending` |
 
@@ -26,9 +26,12 @@
 | `REQ-002` | 1 | `accepted` | Claude Code | Codex | `ee2f4aaa35b66b366472cc4b4675dcfb1046a833` | `scripts/lib/*.mjs`, `tests/*-client.test.mjs`, `tests/cost-tracker.test.mjs`, `tests/github-comment.test.mjs`, `tests/coverage-parser.test.mjs` | Accepted in `M1` after `REQ-004` hardening (184 tests pass). |
 | `REQ-003` | 1 | `accepted` | Claude Code | Codex | `ee2f4aaa35b66b366472cc4b4675dcfb1046a833` | `templates/**`, `.github/workflows/self-test.yml`, `tests/templates-and-selftest.test.mjs` | Accepted in `M1`. |
 | `REQ-004` | 2 | `accepted` | Codex | Gemini | `31a5e780614ac83b50fddcfd6e5092be6b0a59f9` | `tests/phase1-adversarial.test.mjs` + Phase 1 fixes | Codex milestone audit + 14 adversarial regression tests all passing (184/184 pass). |
-| `REQ-005` | 1 | `in_review` | Claude Code | Codex | `535f120` | `schemas/layer1-*.schema.json`, `prompts/layer1-*.md`, `scripts/run-layer1-audit.mjs`, `.github/workflows/layer1-pr-review.yml`, `tests/layer1-audit.test.mjs` | Layer 1 implemented; 22/22 unit & CLI dry-run tests pass + `validate-repo` OK. Pending `REQ-007` audit. |
-| `REQ-006` | 1 | `in_review` | Claude Code | Codex | `535f120` | `schemas/layer2-coverage-targets.schema.json`, `prompts/layer2-*.md`, `scripts/select-coverage-targets.mjs`, `scripts/check-coverage-gain.mjs`, `.github/workflows/layer2-nightly-tests.yml`, `tests/layer2-gates.test.mjs` | Layer 2 implemented; 28 new tests (234/234 total pass) + `validate-repo` OK. Pending `REQ-007` audit. |
-| `REQ-007` | 1 | `in_progress` | Codex | Gemini | `PHASE2-IMPL-HEAD` | `tests/phase2-adversarial.test.mjs` | Independent Phase 2 adversarial audit across Layer 1 & Layer 2 workflows, schemas, prompts, and gates. |
+| `REQ-005` | 1 | `accepted` | Claude Code | Codex | `535f120` | `schemas/layer1-*.schema.json`, `prompts/layer1-*.md`, `scripts/run-layer1-audit.mjs`, `.github/workflows/layer1-pr-review.yml`, `tests/layer1-audit.test.mjs` | Accepted in `M2` after `REQ-007` hardening. |
+| `REQ-006` | 1 | `accepted` | Claude Code | Codex | `535f120` | `schemas/layer2-coverage-targets.schema.json`, `prompts/layer2-*.md`, `scripts/select-coverage-targets.mjs`, `scripts/check-coverage-gain.mjs`, `.github/workflows/layer2-nightly-tests.yml`, `tests/layer2-gates.test.mjs` | Accepted in `M2` after `REQ-007` hardening. |
+| `REQ-007` | 2 | `accepted` | Codex | Gemini | `0b21146` | `tests/phase2-adversarial.test.mjs` + Phase 2 fixes | Codex milestone audit + SHA-256 manifest, `job.workflow_sha` pinning, `--setting-sources user`, octal porcelain & denominator fixes (240/240 tests pass). |
+| `REQ-008` | 1 | `in_progress` | Claude Code | Codex | `M2-HEAD` | `schemas/layer3-weekly-audit.schema.json`, `prompts/layer3-*.md`, `scripts/run-layer3-audit.mjs`, `.github/workflows/layer3-weekly-audit.yml`, `tests/layer3-audit.test.mjs` | Implement Layer 3 Weekly Audit (Issue dedup + doc-only sync Draft PR). |
+| `REQ-009` | 1 | `draft` | Claude Code | Codex | `TBD` | `schemas/layer4-verify.schema.json`, `prompts/layer4-*.md`, `scripts/run-layer4-verify.mjs`, `.github/workflows/layer4-label-fix.yml`, `tests/layer4-verify.test.mjs` | Implement Layer 4 `ai-fix` minimal patch + OpenAI re-audit + clean rollback on rejection. |
+| `REQ-010` | 1 | `draft` | Codex | Gemini | `TBD` | `tests/phase3-adversarial.test.mjs` | Independent Phase 3 adversarial audit across Layer 3 & Layer 4. |
 
 *(Phase 2–5 requests `REQ-005` through `REQ-015` are defined in [`.agents/PROJECT_PLAN.md`](PROJECT_PLAN.md) and will be promoted into this table upon `M1` completion.)*
 

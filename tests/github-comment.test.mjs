@@ -4,6 +4,7 @@ import {
   buildMarkedComment,
   upsertIssueComment,
   findOpenIssueByMarker,
+  hasMarker,
   MAX_COMMENT_CHARS,
 } from '../scripts/lib/github-comment.mjs';
 
@@ -25,6 +26,17 @@ function mockGitHub(handler) {
 
 const comments = (n, startId = 1, extra = {}) =>
   Array.from({ length: n }, (_, i) => ({ id: startId + i, body: `comment ${startId + i}`, ...extra }));
+
+describe('hasMarker', () => {
+  test('matches the marker at the start of the body or alone on its own line only', () => {
+    assert.equal(hasMarker(`${MARKER}\n## Review`, MARKER), true);
+    assert.equal(hasMarker(`  \n${MARKER}\nx`, MARKER), true);
+    assert.equal(hasMarker(`intro\r\n  ${MARKER}  \r\nx`, MARKER), true);
+    assert.equal(hasMarker(`Why did ${MARKER} flag this?`, MARKER), false);
+    assert.equal(hasMarker(`> quoted ${MARKER}`, MARKER), false);
+    assert.equal(hasMarker(null, MARKER), false);
+  });
+});
 
 describe('buildMarkedComment', () => {
   test('prepends marker once (idempotent)', () => {
@@ -87,7 +99,7 @@ describe('upsertIssueComment', () => {
       if (method === 'GET') {
         const page = Number(url.searchParams.get('page'));
         if (page === 1) return { json: comments(100, 1) };
-        if (page === 2) return { json: [...comments(5, 101), { id: 777, body: `prefix ${MARKER}` }] };
+        if (page === 2) return { json: [...comments(5, 101), { id: 776, body: `prefix ${MARKER} inline` }, { id: 777, body: `\n  ${MARKER}\nprevious` }] };
         return { json: [] };
       }
       if (method === 'PATCH') return { json: { id: 777 } };
@@ -148,7 +160,7 @@ describe('findOpenIssueByMarker', () => {
     const { impl } = mockGitHub((method, url) => {
       const page = Number(url.searchParams.get('page'));
       if (page === 1) return { json: Array.from({ length: 100 }, (_, i) => ({ number: i + 1, body: null })) };
-      return { json: [{ number: 500, body: `x ${AUDIT}` }] };
+      return { json: [{ number: 499, body: `quoted ${AUDIT} inline` }, { number: 500, body: `${AUDIT}\nbody` }] };
     });
     const issue = await findOpenIssueByMarker({ owner: 'o', repo: 'r', marker: AUDIT, token: 't', fetchImpl: impl, apiBaseUrl: API });
     assert.equal(issue.number, 500);
