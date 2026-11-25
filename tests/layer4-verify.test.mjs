@@ -24,6 +24,9 @@ import {
   compareChangeManifests,
   buildNewFileDiff,
   extractProblemFromEvent,
+  findUnreviewedFiles,
+  runPreTestGate,
+  runReportFailure,
   main,
   MARKER,
   SCHEMA_NAME,
@@ -99,7 +102,8 @@ describe('schema, prompts & workflow', () => {
     const tree = parseYamlTree(yml);
     assert.deepEqual([...keyed(dig(tree, 'permissions')).keys()].sort(), ['contents', 'issues', 'pull-requests']);
     assert.match(yml, /group: layer4-fix-\$\{\{ github\.repository \}\}-\$\{\{ github\.event\.issue\.number \|\| github\.event\.pull_request\.number \|\| github\.ref \}\}\n\s+cancel-in-progress: true/);
-    assert.match(yml, /if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+    assert.match(yml, /\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)/);
+    assert.match(yml, /\(github\.event_name == 'workflow_dispatch' \|\| github\.event\.label\.name == 'ai-fix'\) &&/);
     assert.match(yml, /timeout-minutes: 30/);
     assert.match(yml, /runs-on: ubuntu-latest/);
     assert.match(yml, /job\.workflow_repository \|\| format\('\{0\}\/repo-autopilot', github\.repository_owner\)/);
@@ -372,5 +376,70 @@ describe('CLI', () => {
   test('main rejects bad --tier / --phase', async () => {
     await assert.rejects(main(['--phase', 'verify', '--tier', 'Z'], {}, quiet), /--tier/);
     await assert.rejects(main(['--phase', 'nope'], {}, quiet), /--phase/);
+  });
+});
+
+describe('REQ-010 fixes: unreviewed files, enumeration failure, pre-test gate, fallback report', () => {
+  test('findUnreviewedFiles: excluded artifacts and missing live sections are unreviewed', () => {
+    assert.deepEqual(findUnreviewedFiles(['build/report.js'], { text: '', truncated: false, excludedFiles: ['build/report.js'] }), ['build/report.js']);
+    const text = 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n';
+    assert.deepEqual(findUnreviewedFiles(['src/a.js', 'src/b.js'], { text, truncated: false, excludedFiles: [] }), ['src/b.js']);
+    assert.deepEqual(findUnreviewedFiles(['src/a.js', 'src/b.js'], { text, truncated: false, excludedFiles: [] }, { requireSections: false }), []);
+    assert.deepEqual(findUnreviewedFiles(['src/a.js'], { text, truncated: false, excludedFiles: [] }), []);
+  });
+
+  test('evaluateVerdict reports enumeration errors and unreviewed files', () => {
+    const r = evaluateVerdict({ gate: { ok: false, reason: 'x' }, testsPassed: true, verdict: null, enumerationError: 'boom', unreviewedFiles: ['dist/a.js'] });
+    assert.equal(r.approved, false);
+    assert.match(r.reasons[0], /Failed to enumerate changed files via git status: boom/);
+    assert.ok(r.reasons.some((x) => /excluded from OpenAI re-audit.*dist\/a\.js/.test(x)));
+  });
+
+  test('runPreTestGate rejects protected paths and fails closed on git errors', async () => {
+    assert.equal((await runPreTestGate({ claudeMdText: '', porcelainText: ' M .github/workflows/ci.yml\n', logger: quiet })).ok, false);
+    assert.equal((await runPreTestGate({ claudeMdText: CLAUDE_MD, porcelainText: ' M src/auth/login.js\n', logger: quiet })).ok, false);
+    assert.equal((await runPreTestGate({ claudeMdText: '', porcelainText: ' M src/math.js\n', logger: quiet })).ok, true);
+    const err = await runPreTestGate({ claudeMdText: '', execImpl: async () => { throw new Error('no git'); }, logger: quiet });
+    assert.equal(err.ok, false);
+    assert.match(err.reason, /git status: no git/);
+  });
+
+  test('runReportFailure upserts a fail-closed ai-label-fix rejection', async () => {
+    const bodies = [];
+    const res = await runReportFailure({
+      repo: 'example/app', number: 3, reason: 'verify crashed', env: { GH_TOKEN: 'fixture' }, logger: quiet,
+      upsertIssueCommentImpl: async ({ body }) => { bodies.push(body); return { action: 'created', commentId: 1 }; },
+    });
+    assert.equal(bodies.length, 1);
+    assert.ok(hasMarker(bodies[0], MARKER));
+    assert.match(bodies[0], /verify crashed/);
+    assert.equal(res.comment.action, 'created');
+  });
+
+  test('runPrepare reads CLAUDE.md from the trusted claudeMdSource when given', async () => {
+    const trusted = '```autopilot\nsecurity_critical_paths: [src/auth/**]\n```\n';
+    const res = await runPrepare({
+      tier: 'S', runtime: 'node', workspace: '/untrusted', claudeMdSource: '/trusted/CLAUDE.md', overrides: { test_cmd: 'npm test' },
+      readFileImpl: async (p, enc) => {
+        const key = String(p).replace(/\\/g, '/');
+        if (key.endsWith('/trusted/CLAUDE.md')) return trusted;
+        if (key.includes('/untrusted/')) throw new Error('must not read the untrusted workspace CLAUDE.md');
+        return readFile(p, enc ?? 'utf8');
+      },
+      writeFileImpl: async () => {}, mkdirImpl: async () => {},
+    });
+    assert.deepEqual(res.securityPaths, ['src/auth/**']);
+  });
+
+  test('workflow: label guard, pre-test gate before tests, trusted base CLAUDE.md, /tmp denied', async () => {
+    const wf = await readFile(new URL('../.github/workflows/layer4-label-fix.yml', import.meta.url), 'utf8');
+    assert.match(wf, /github\.event_name == 'workflow_dispatch' \|\| github\.event\.label\.name == 'ai-fix'/);
+    assert.match(wf, /git show "origin\/\$\{BASE_REF\}:CLAUDE\.md" > \/tmp\/ai-work\/baseline-CLAUDE\.md/);
+    assert.match(wf, /--claude-md-source \/tmp\/ai-work\/baseline-CLAUDE\.md/);
+    const gateAt = wf.indexOf('--phase gate');
+    assert.ok(gateAt > 0 && gateAt < wf.indexOf('name: Child typecheck + full test suite'));
+    assert.match(wf, /if: steps\.cfg\.outputs\.run == 'true' && steps\.pregate\.outputs\.ok == 'true'/);
+    assert.match(wf, /--disallowedTools "Read\(\/tmp\/\*\),Edit\(\/tmp\/\*\),Write\(\/tmp\/\*\)/);
+    assert.match(wf, /--phase report-failure/);
   });
 });

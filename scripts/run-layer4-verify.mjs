@@ -256,9 +256,13 @@ export function normalizeVerdict(parsed) {
  * risk, non-minimal scope, inadequate tests, a truncated diff, or a touched-file hash mismatch.
  * @returns {{ approved: boolean, reasons: string[] }}
  */
-export function evaluateVerdict({ gate, testsPassed, verdict, manifestCheck = null, diffTruncated = false, openaiError = null }) {
+export function evaluateVerdict({ gate, testsPassed, verdict, manifestCheck = null, diffTruncated = false, openaiError = null, unreviewedFiles = [], enumerationError = null }) {
   const reasons = [];
-  if (!gate?.ok) reasons.push(`Mechanical gate: ${gate?.reason ?? 'not run'}`);
+  if (enumerationError) reasons.push(`Failed to enumerate changed files via git status: ${enumerationError}`);
+  else if (!gate?.ok) reasons.push(`Mechanical gate: ${gate?.reason ?? 'not run'}`);
+  if (unreviewedFiles.length) {
+    reasons.push(`Changed file(s) excluded from OpenAI re-audit (omitted / unreviewed diff): ${unreviewedFiles.join(', ')}`);
+  }
   if (manifestCheck && !manifestCheck.ok) reasons.push(`Touched-file integrity: ${manifestCheck.reason}`);
   if (testsPassed !== true) reasons.push('Child typecheck / full test suite did not pass');
   if (diffTruncated) reasons.push('Fix diff exceeded the re-audit size limit (not a minimal diff)');
@@ -316,6 +320,21 @@ export function buildNewFileDiff(relPath, content) {
     ...(text.length && !text.endsWith('\n') ? ['\\ No newline at end of file'] : []),
     '',
   ].join('\n');
+}
+
+/**
+ * Changed files OpenAI would never see: every path `sanitizeAndTruncateDiff` excluded (build
+ * artifacts, lockfiles, ...) plus — for a non-empty, untruncated diff — any changed file with no
+ * `diff --git a/<f> b/<f>` section. Fail closed: an unrecognized header counts as unreviewed.
+ */
+export function findUnreviewedFiles(changedFiles = [], sanitized = {}, { requireSections = true } = {}) {
+  const out = new Set(sanitized.excludedFiles ?? []);
+  const text = String(sanitized.text ?? '');
+  if (requireSections && text.trim() && !sanitized.truncated) {
+    const headers = new Set(text.split(/\r?\n/).filter((l) => l.startsWith('diff --git ')));
+    for (const f of changedFiles) if (!headers.has(`diff --git a/${f} b/${f}`)) out.add(f);
+  }
+  return [...out];
 }
 
 /** Tracked changes (`git diff HEAD`) plus synthesized diffs for untracked files. */
@@ -510,13 +529,15 @@ export function buildClaudeFixPrompt({ instructions, repo, tier, runtime, kind, 
 export async function runPrepare(options = {}) {
   const {
     tier, runtime, repo = null, workspace = process.cwd(), event = null, overrides = {},
-    claudeMdOut = null, problemOut = null, promptOut = null,
+    claudeMdOut = null, problemOut = null, promptOut = null, claudeMdSource = null,
     tiersData: tiersInput, tiersPath = DEFAULT_TIERS_PATH, fixPromptPath = DEFAULT_FIX_PROMPT_PATH,
     readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir,
   } = options;
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
   const tierCfg = resolveTierConfig(tiersData, tier, 'layer4');
-  const claudeMd = (await readOptional(path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
+  // PR runs pass the trusted base-branch CLAUDE.md (`claudeMdSource`) so an untrusted PR head
+  // cannot weaken security_critical_paths or swap the test / install commands.
+  const claudeMd = (await readOptional(claudeMdSource || path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
   const cfg = extractAutopilotConfigFromClaudeMd(claudeMd, { runtime });
   for (const [input, key] of [['typecheck_cmd', 'typecheck'], ['test_cmd', 'test']]) {
     const v = overrides[input];
@@ -624,8 +645,22 @@ export async function runLayer4Verify(options = {}) {
   // 1. Mechanical gate (baseline CLAUDE.md snapshot from before Claude ran).
   const claudeMd = claudeMdInput ?? (await readOptional(claudeMdPath, readFileImpl)) ?? (await readOptional(path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
   const securityPaths = extractSecurityCriticalPaths(claudeMd);
-  const porcelain = porcelainInput ?? (await execImpl('git', ['status', '--porcelain', '-uall'], { cwd: workspace }));
-  const gate = runMechanicalGate(porcelain, securityPaths);
+  // Fail closed when the change set cannot be enumerated: nothing is approved, but the
+  // rejection is still reported on the Issue / PR.
+  let porcelain = porcelainInput;
+  let enumerationError = null;
+  if (porcelain === undefined || porcelain === null) {
+    try {
+      porcelain = String((await execImpl('git', ['status', '--porcelain', '-uall'], { cwd: workspace })) ?? '');
+    } catch (err) {
+      enumerationError = String(err?.message ?? err).slice(0, 500);
+      porcelain = '';
+      logger.warn?.(`::warning::layer4: failed to enumerate changed files via git status: ${enumerationError}`);
+    }
+  }
+  const gate = enumerationError
+    ? { ok: false, reason: `Failed to enumerate changed files via git status: ${enumerationError}`, files: [], liveFiles: [] }
+    : runMechanicalGate(porcelain, securityPaths);
   const changedFiles = gate.files;
 
   let manifestCheck = null;
@@ -633,7 +668,7 @@ export async function runLayer4Verify(options = {}) {
   if (manifest === undefined && manifestPath) {
     try { manifest = JSON.parse((await readOptional(manifestPath, readFileImpl)) ?? 'null'); } catch { manifest = null; }
   }
-  if (manifest !== undefined) {
+  if (manifest !== undefined && !enumerationError) {
     const current = await buildChangeManifest({ porcelainText: porcelain, cwd: workspace, readImpl, lstatImpl });
     manifestCheck = compareChangeManifests(manifest, current);
     const odd = current.files.filter((f) => !/^[0-9a-f]{64}$/.test(f.sha256) && f.sha256 !== 'missing');
@@ -644,13 +679,21 @@ export async function runLayer4Verify(options = {}) {
   let verdict = null;
   let source = 'skipped';
   let openaiError = null;
-  let diffInfo = { truncated: false, excludedFiles: [] };
-  const mechanicalOk = gate.ok && testsPassed === true && (!manifestCheck || manifestCheck.ok);
+  let diffInfo = { truncated: false, excludedFiles: [], unreviewedFiles: [] };
+  const mechanicalOk = !enumerationError && gate.ok && testsPassed === true && (!manifestCheck || manifestCheck.ok);
   if (mechanicalOk) {
     try {
       const rawDiff = diffInput ?? (await collectFixDiff({ cwd: workspace, porcelainText: porcelain, execImpl, readFileImpl }));
       const san = sanitizeAndTruncateDiff(rawDiff);
-      diffInfo = { truncated: san.truncated, excludedFiles: san.excludedFiles };
+      // A changed file OpenAI cannot see (excluded artifact or missing section) can never be approved.
+      // Section-coverage check applies to the live-collected diff; a caller-supplied diff fixture
+      // is still rejected whenever any file was excluded by sanitization.
+      const unreviewedFiles = findUnreviewedFiles(changedFiles, san, { requireSections: diffInput === undefined || diffInput === null });
+      diffInfo = { truncated: san.truncated, excludedFiles: san.excludedFiles, unreviewedFiles };
+      if (unreviewedFiles.length) {
+        logger.warn?.(`::warning::layer4: changed file(s) excluded from OpenAI re-audit: ${unreviewedFiles.join(', ')}; rejecting without an OpenAI call.`);
+        throw Object.assign(new Error('unreviewed files'), { code: 'UNREVIEWED_FILES' });
+      }
       const problem = problemInput ?? (await readOptional(problemPath, readFileImpl)) ?? '';
       const claudeSummary = extractClaudeSummary(await readOptional(claudeRawPath, readFileImpl));
       const input = buildVerifyInput({ repo, number, kind, problem, diff: san.text, truncated: san.truncated, excludedFiles: san.excludedFiles, changedFiles, testsPassed, claudeSummary });
@@ -678,16 +721,30 @@ export async function runLayer4Verify(options = {}) {
       await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
       verdict = normalizeVerdict(response.parsed);
     } catch (err) {
-      openaiError = String(err?.message ?? err).slice(0, 500);
-      logger.warn?.(`::warning::layer4: OpenAI re-audit failed: ${openaiError}`);
+      if (err?.code !== 'UNREVIEWED_FILES') {
+        openaiError = String(err?.message ?? err).slice(0, 500);
+        logger.warn?.(`::warning::layer4: OpenAI re-audit failed: ${openaiError}`);
+      }
     }
   }
 
   // 3. Decision.
-  const { approved, reasons } = evaluateVerdict({ gate, testsPassed: testsPassed === true, verdict, manifestCheck, diffTruncated: diffInfo.truncated, openaiError: mechanicalOk ? openaiError : null });
+  const { approved, reasons } = evaluateVerdict({
+    gate,
+    testsPassed: testsPassed === true,
+    verdict,
+    manifestCheck,
+    diffTruncated: diffInfo.truncated,
+    openaiError: mechanicalOk ? openaiError : null,
+    unreviewedFiles: diffInfo.unreviewedFiles,
+    enumerationError,
+  });
+  const skippedAudit = !mechanicalOk || diffInfo.unreviewedFiles.length > 0;
   const result = {
     approved,
-    reasons: mechanicalOk ? reasons : reasons.filter((r) => r !== 'OpenAI re-audit was not run'),
+    reasons: skippedAudit ? reasons.filter((r) => r !== 'OpenAI re-audit was not run') : reasons,
+    enumerationError,
+    unreviewedFiles: diffInfo.unreviewedFiles,
     gate,
     manifestCheck,
     verdict,
@@ -720,6 +777,35 @@ export async function runReportPr(options = {}) {
   return { body, comment };
 }
 
+/**
+ * gate: the mechanical forbidden / security-critical path check, run BEFORE child typecheck / tests so
+ * a patch touching protected files is never executed. Fails closed when `git status` cannot run.
+ */
+export async function runPreTestGate(options = {}) {
+  const { workspace = process.cwd(), claudeMdPath = null, claudeMdText, porcelainText, execImpl = defaultExec, readFileImpl = readFile, logger = console } = options;
+  const claudeMd = claudeMdText ?? (await readOptional(claudeMdPath, readFileImpl)) ?? '';
+  let porcelain = porcelainText;
+  if (porcelain === undefined || porcelain === null) {
+    try {
+      porcelain = String((await execImpl('git', ['status', '--porcelain', '-uall'], { cwd: workspace })) ?? '');
+    } catch (err) {
+      const message = String(err?.message ?? err).slice(0, 500);
+      logger.warn?.(`::warning::layer4: failed to enumerate changed files via git status: ${message}`);
+      return { ok: false, reason: `Failed to enumerate changed files via git status: ${message}`, files: [], liveFiles: [] };
+    }
+  }
+  return runMechanicalGate(porcelain, extractSecurityCriticalPaths(claudeMd));
+}
+
+/** report-failure: post a fail-closed `<!-- ai-label-fix -->` rejection when verify never reported. */
+export async function runReportFailure(options = {}) {
+  const { repo = null, number = null, reason = '', tier = null, runUrl = null, dryRun = false, env = process.env, upsertIssueCommentImpl = upsertIssueComment, fetchImpl = globalThis.fetch, apiBaseUrl = DEFAULT_API_BASE_URL, logger = console } = options;
+  const reasons = [String(reason || 'Layer 4 failed before the mechanical gate / OpenAI re-audit could report; changes discarded (fail-closed).')];
+  const body = formatLayer4ResultComment({ approved: false, reasons, tier, number, runUrl, dryRun });
+  const comment = await postComment({ body, repo, number, dryRun, env, fetchImpl, apiBaseUrl, upsertImpl: upsertIssueCommentImpl, logger });
+  return { body, comment, reasons };
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -745,6 +831,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'test-cmd': { type: 'string', default: '' },
       'tests-passed': { type: 'string', default: 'false' },
       'claude-md': { type: 'string', default: '/tmp/ai-work/claude-md-baseline.md' },
+      'claude-md-source': { type: 'string', default: '' },
+      reason: { type: 'string', default: '' },
       problem: { type: 'string', default: '/tmp/ai-work/problem.md' },
       'prompt-out': { type: 'string', default: '/tmp/ai-work/claude-fix-prompt.md' },
       'claude-json': { type: 'string', default: '/tmp/ai-work/claude-raw.json' },
@@ -783,6 +871,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       ...deps, tier: values.tier, runtime: values.runtime, repo, workspace, event,
       overrides: { typecheck_cmd: values['typecheck-cmd'], test_cmd: values['test-cmd'] },
       claudeMdOut: values['claude-md'], problemOut: values.problem, promptOut: values['prompt-out'],
+      claudeMdSource: values['claude-md-source'] || null,
     });
     if (!res.run) logger.log(`::notice::Layer 4 is disabled for tier ${values.tier}; skipping.`);
     logger.log(`layer4 prepare: run=${res.run} security_critical_paths=${res.securityPaths.length} allowed_tools=${res.outputs.claude_allowed_tools}`);
@@ -801,7 +890,21 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     logger.log(`layer4 report-pr: comment=${res.comment.action}`);
     return res;
   }
-  if (values.phase !== 'verify') throw new Error(`--phase must be prepare, snapshot, verify or report-pr (got ${JSON.stringify(values.phase)})`);
+  if (values.phase === 'gate') {
+    const res = await runPreTestGate({ ...deps, workspace, claudeMdPath: values['claude-md'], porcelainText: values['porcelain-file'] ? await readFileImpl(values['porcelain-file'], 'utf8') : undefined, logger });
+    if (!res.ok) logger.warn(`::warning::layer4: pre-test path gate rejected the fix — ${res.reason}; child commands will not run.`);
+    else logger.log(`layer4 gate: ok files=${res.files.length}`);
+    await emitOutputs({ ok: res.ok }, githubOutput, deps.appendFileImpl);
+    return res;
+  }
+  if (values.phase === 'report-failure') {
+    // Fallback when the verify step never posted its `<!-- ai-label-fix -->` comment (it crashed, or
+    // an earlier step failed): upsert a fail-closed rejection so the Issue / PR always learns why.
+    const res = await runReportFailure({ ...deps, repo, number, reason: values.reason, tier: values.tier ?? null, runUrl, dryRun: values['dry-run'], env, logger });
+    logger.log(`layer4 report-failure: comment=${res.comment.action}`);
+    return res;
+  }
+  if (values.phase !== 'verify') throw new Error(`--phase must be prepare, snapshot, gate, verify, report-pr or report-failure (got ${JSON.stringify(values.phase)})`);
   requireTier();
 
   const result = await runLayer4Verify({
@@ -831,7 +934,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
   });
   logger.log(`layer4 verify: approved=${result.approved} source=${result.source} files=${result.changedFiles.length} comment=${result.comment.action}`);
   if (!result.approved) logger.warn(`::warning::layer4: fix rejected — ${result.reasons.join('; ')}`);
-  await emitOutputs({ approved: result.approved, changed_count: result.changedFiles.length }, githubOutput, deps.appendFileImpl);
+  const commented = ['created', 'updated', 'dry-run'].includes(result.comment?.action);
+  await emitOutputs({ approved: result.approved, changed_count: result.changedFiles.length, commented }, githubOutput, deps.appendFileImpl);
   return result;
 }
 

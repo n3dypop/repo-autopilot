@@ -28,6 +28,7 @@ import {
   DEFAULT_API_BASE_URL,
   DEFAULT_MAX_PAGES,
   PER_PAGE,
+  MAX_COMMENT_CHARS,
 } from './lib/github-comment.mjs';
 import { sanitizeText } from './run-layer1-audit.mjs';
 
@@ -348,8 +349,52 @@ export function formatWeeklyAuditIssueBody(audit, meta = {}) {
 
 /** Append net-new findings to the current week's existing Issue body (keeps line-1 marker). */
 export function appendFindingsToIssueBody(existingBody, findings, { weekKey, now = new Date() } = {}) {
+  return buildMarkedComment(weeklyIssueMarker(weekKey), untruncatedAppendText(existingBody, findings, now));
+}
+
+function untruncatedAppendText(existingBody, findings, now) {
   const section = `\n\n---\n\n## Update ${now.toISOString().slice(0, 16).replace('T', ' ')} UTC — ${findings.length} net-new finding(s)\n\n${formatFindingsMarkdown(findings)}`;
-  return buildMarkedComment(weeklyIssueMarker(weekKey), `${String(existingBody ?? '').trimEnd()}${section}`);
+  return `${String(existingBody ?? '').trimEnd()}${section}`;
+}
+
+/** True when `body` still carries a `<!-- finding:<fp> -->` marker for every finding. */
+export function bodyRetainsFindingMarkers(body, findings) {
+  const have = new Set(extractFindingFingerprints(body));
+  return findings.every((f) => have.has(slugifyFingerprint(f.fingerprint)));
+}
+
+/**
+ * True when appending `findings` to `existingBody` fits GitHub's body limit without truncation
+ * and keeps every new finding marker (so later runs can still deduplicate against them).
+ */
+export function appendFitsIssueBody(existingBody, findings, { weekKey, now = new Date() } = {}) {
+  const marker = weeklyIssueMarker(weekKey);
+  const raw = untruncatedAppendText(existingBody, findings, now);
+  const rawLength = raw.trimStart().startsWith(marker) ? raw.trimStart().length : marker.length + 1 + raw.length;
+  if (rawLength > MAX_COMMENT_CHARS) return false;
+  return bodyRetainsFindingMarkers(appendFindingsToIssueBody(existingBody, findings, { weekKey, now }), findings);
+}
+
+/**
+ * Split `findings` into consecutive chunks whose rendered weekly Issue body fits the size limit with
+ * every finding marker intact. A single finding that cannot fit on its own still gets its own chunk.
+ */
+export function chunkFindingsForIssueBodies(audit, findings, meta = {}) {
+  const chunks = [];
+  let current = [];
+  const fits = (list) => {
+    const body = formatWeeklyAuditIssueBody(audit, { ...meta, findings: list });
+    return body.length < MAX_COMMENT_CHARS && bodyRetainsFindingMarkers(body, list);
+  };
+  for (const f of findings) {
+    if (current.length === 0 || fits([...current, f])) current.push(f);
+    else {
+      chunks.push(current);
+      current = [f];
+    }
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
 }
 
 // ---------------------------------------------------------------------------
@@ -445,20 +490,56 @@ export async function publishWeeklyAuditIssue(options = {}) {
   if (suppressed.length) logger.log?.(`layer3: suppressed ${suppressed.length} already-open finding(s): ${suppressed.map((s) => s.fingerprint).join(', ')}`);
   if (fresh.length === 0) return { action: 'none', issueNumber: existing?.number ?? null, fresh, suppressed, body: null };
 
-  const body = existing
-    ? appendFindingsToIssueBody(existing.body, fresh, { weekKey, now })
-    : formatWeeklyAuditIssueBody(audit, { ...meta, weekKey, findings: fresh, suppressed, dryRun });
   const title = `AI weekly audit ${weekKey}: ${fresh.length} finding(s) (${audit.overall_health})`;
-
-  if (dryRun) return { action: 'dry-run', wouldAction: existing ? 'update' : 'create', issueNumber: existing?.number ?? null, fresh, suppressed, body, title };
-
   const base = `${String(apiBaseUrl).replace(/\/+$/, '')}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
-  if (existing) {
+
+  // Update the existing weekly Issue only when the appended section fits without truncating away
+  // any `<!-- finding:<fp> -->` marker; otherwise fall through to overflow Issue(s).
+  if (existing && appendFitsIssueBody(existing.body, fresh, { weekKey, now })) {
+    const body = appendFindingsToIssueBody(existing.body, fresh, { weekKey, now });
+    if (dryRun) return { action: 'dry-run', wouldAction: 'update', issueNumber: existing.number ?? null, fresh, suppressed, body, title };
     const { data } = await ghRequest(fetchImpl, `${base}/issues/${Number(existing.number)}`, { method: 'PATCH', token, body: { body } });
     return { action: 'updated', issueNumber: data?.number ?? existing.number, url: data?.html_url ?? null, fresh, suppressed, body, title };
   }
-  const { data } = await ghRequest(fetchImpl, `${base}/issues`, { method: 'POST', token, body: { title, body, labels: [AUDIT_LABEL] } });
-  return { action: 'created', issueNumber: data?.number ?? null, url: data?.html_url ?? null, fresh, suppressed, body, title };
+
+  const overflow = Boolean(existing);
+  const bodyMeta = { ...meta, weekKey, suppressed, dryRun };
+  const chunks = chunkFindingsForIssueBodies(audit, fresh, bodyMeta);
+  const posts = chunks.map((chunk, i) => {
+    const body = formatWeeklyAuditIssueBody(audit, { ...bodyMeta, findings: chunk });
+    if (!bodyRetainsFindingMarkers(body, chunk)) {
+      logger.warn?.(`::warning::layer3: a single finding exceeds the Issue body limit; its fingerprint marker may be truncated.`);
+    }
+    const cont = overflow || i > 0;
+    const chunkTitle = cont
+      ? `[Weekly AI Audit ${weekKey} — Cont.] ${chunk.length} finding(s) (${audit.overall_health})`
+      : chunks.length > 1
+        ? `AI weekly audit ${weekKey}: ${chunk.length} of ${fresh.length} finding(s) (${audit.overall_health})`
+        : title;
+    return { body, title: chunkTitle };
+  });
+
+  if (dryRun) {
+    return { action: 'dry-run', wouldAction: overflow ? 'create-overflow' : 'create', issueNumber: existing?.number ?? null, fresh, suppressed, body: posts[0].body, title: posts[0].title, posts };
+  }
+
+  const created = [];
+  for (const post of posts) {
+    const { data } = await ghRequest(fetchImpl, `${base}/issues`, { method: 'POST', token, body: { title: post.title, body: post.body, labels: [AUDIT_LABEL] } });
+    created.push({ issueNumber: data?.number ?? null, url: data?.html_url ?? null });
+  }
+  if (overflow) logger.log?.(`layer3: weekly Issue #${existing.number} is at capacity; opened ${created.length} overflow Issue(s).`);
+  return {
+    action: 'created',
+    overflow,
+    issueNumber: created[0]?.issueNumber ?? null,
+    issueNumbers: created.map((c) => c.issueNumber),
+    url: created[0]?.url ?? null,
+    fresh,
+    suppressed,
+    body: posts.map((p) => p.body).join('\n\n'),
+    title: posts[0].title,
+  };
 }
 
 // ---------------------------------------------------------------------------

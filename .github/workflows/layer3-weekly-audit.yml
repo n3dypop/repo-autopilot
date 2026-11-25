@@ -153,6 +153,9 @@ jobs:
             echo "::error::Working tree is dirty before the documentation sync; the doc-only gate could not isolate AI changes."
             exit 1
           fi
+          # Ignored files are invisible to `git status --porcelain -uall`; snapshot them so the doc-only
+          # gate can also reject newly written ignored non-documentation files.
+          git status --porcelain --ignored=matching -uall | grep '^!! ' | LC_ALL=C sort > /tmp/ai-work/ignored-before.txt || true
 
       - name: Install Claude Code CLI
         if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
@@ -170,6 +173,7 @@ jobs:
           set -euo pipefail
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
           # No Bash and no extra directories: Claude cannot run git or touch /tmp/ai-work.
+          # Edit/Write are scoped to documentation paths; /tmp (engine + scratch) is explicitly denied.
           claude -p \
             --setting-sources user \
             --permission-mode dontAsk \
@@ -179,7 +183,8 @@ jobs:
             --max-turns "$CLAUDE_MAX_TURNS" \
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write" \
-            --allowedTools "Read,Grep,Glob,Edit,Write" \
+            --allowedTools "Read,Grep,Glob,Edit(README.md),Edit(CHANGELOG.md),Edit(docs/**),Write(README.md),Write(CHANGELOG.md),Write(docs/**)" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
             < /tmp/ai-work/claude-doc-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: Doc-only gate
@@ -208,6 +213,19 @@ jobs:
             --pr-body-out /tmp/ai-work/doc-sync-pr-body.md \
             --github-output "$OUT" || discard "verifier error"
           if ! grep -qx 'doc_valid=true' "$OUT"; then discard "non-documentation change detected"; fi
+          # Newly written ignored files never show up in the porcelain check above: compare against the
+          # pre-Claude snapshot and reject any new ignored path that is not a documentation path.
+          if [ ! -f /tmp/ai-work/ignored-before.txt ]; then discard "missing pre-Claude ignored-file snapshot"; fi
+          git status --porcelain --ignored=matching -uall | grep '^!! ' | LC_ALL=C sort > /tmp/ai-work/ignored-after.txt || true
+          LC_ALL=C comm -13 /tmp/ai-work/ignored-before.txt /tmp/ai-work/ignored-after.txt | sed 's/^!! //' > /tmp/ai-work/ignored-new.txt
+          if [ -s /tmp/ai-work/ignored-new.txt ]; then
+            node --input-type=module -e "
+              import { readFileSync } from 'node:fs';
+              import { isDocPath } from '/tmp/repo-autopilot/scripts/run-layer3-audit.mjs';
+              const bad = readFileSync('/tmp/ai-work/ignored-new.txt', 'utf8').split('\n').filter(Boolean).filter((p) => !isDocPath(p));
+              if (bad.length) { console.error('New ignored non-documentation path(s): ' + bad.join(', ')); process.exit(1); }
+            " || discard "newly written ignored non-documentation file(s)"
+          fi
           cat "$OUT" >> "$GITHUB_OUTPUT"
 
       - name: Discard changes after an unexpected gate error

@@ -7,8 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateStrictJsonSchema, validateWorkflowYaml, parseYamlTree } from '../scripts/validate-repo.mjs';
-import { hasMarker } from '../scripts/lib/github-comment.mjs';
+import { hasMarker, MAX_COMMENT_CHARS } from '../scripts/lib/github-comment.mjs';
 import {
+  appendFitsIssueBody,
+  chunkFindingsForIssueBodies,
   runLayer3Audit,
   runVerifyDocs,
   verifyDocOnlyChanges,
@@ -84,7 +86,7 @@ describe('schema & workflow', () => {
     // Claude: hardened flags, file tools only, no git, no /tmp/ai-work.
     const claude = yml.slice(yml.indexOf('claude -p'), yml.indexOf('claude-raw.json'));
     for (const flag of ['--setting-sources user', '--permission-mode dontAsk', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd',
-      '--tools "Read,Grep,Glob,Edit,Write"', '--allowedTools "Read,Grep,Glob,Edit,Write"', '< /tmp/ai-work/claude-doc-prompt.md']) {
+      '--tools "Read,Grep,Glob,Edit,Write"', '--allowedTools "Read,Grep,Glob,Edit(README.md),Edit(CHANGELOG.md),Edit(docs/**),Write(README.md),Write(CHANGELOG.md),Write(docs/**)"','< /tmp/ai-work/claude-doc-prompt.md']) {
       assert.ok(claude.includes(flag), `missing ${flag}`);
     }
     assert.doesNotMatch(claude, /--add-dir|Bash|git/);
@@ -313,5 +315,57 @@ describe('context & CLI', () => {
   test('main rejects bad --tier and --phase', async () => {
     await assert.rejects(main(['--phase', 'audit', '--tier', 'Z'], {}, quiet), /--tier/);
     await assert.rejects(main(['--phase', 'nope'], {}, quiet), /--phase/);
+  });
+});
+
+describe('REQ-010 fixes: weekly Issue capacity and doc-sync tool scoping', () => {
+  const finding = (fp) => ({ fingerprint: fp, category: 'spec_drift', severity: 'low', file: 'README.md', line: 1, title: fp, description: 'd', remediation: 'r' });
+  const audit = { executive_summary: 's', overall_health: 'attention_needed', doc_drift_targets: [], findings: [finding('alpha-one')] };
+
+  test('appendFitsIssueBody is false when appending would truncate a finding marker', () => {
+    const marker = weeklyIssueMarker('2026-48');
+    assert.equal(appendFitsIssueBody(`${marker}\nsmall`, [finding('alpha-one')], { weekKey: '2026-48' }), true);
+    assert.equal(appendFitsIssueBody(`${marker}\n`.padEnd(MAX_COMMENT_CHARS, 'x'), [finding('alpha-one')], { weekKey: '2026-48' }), false);
+  });
+
+  test('a full weekly Issue gets a Cont. overflow Issue carrying the finding marker', async () => {
+    const marker = weeklyIssueMarker('2026-48');
+    const issues = [{ number: 1, body: `${marker}\n`.padEnd(MAX_COMMENT_CHARS, 'x') }];
+    const methods = [];
+    const fetchImpl = async (_url, init = {}) => {
+      methods.push(init.method ?? 'GET');
+      if (!init.method || init.method === 'GET') return Response.json(issues);
+      const parsed = JSON.parse(init.body);
+      const issue = { number: issues.length + 1, body: parsed.body, title: parsed.title };
+      issues.push(issue);
+      return Response.json(issue, { status: 201 });
+    };
+    const res = await publishWeeklyAuditIssue({ owner: 'o', repo: 'r', token: 't', audit, weekKey: '2026-48', fetchImpl, logger: quiet });
+    assert.equal(res.action, 'created');
+    assert.equal(res.overflow, true);
+    assert.ok(!methods.includes('PATCH'));
+    assert.match(issues[1].title, /^\[Weekly AI Audit 2026-48 — Cont\.\]/);
+    assert.deepEqual(extractFindingFingerprints(issues[1].body), ['alpha-one']);
+  });
+
+  test('many large findings are split across Issues without losing any marker', () => {
+    const big = Array.from({ length: 12 }, (_, i) => ({ ...finding(`big-${i}`), description: 'y'.repeat(10000) }));
+    const chunks = chunkFindingsForIssueBodies({ ...audit, findings: big }, big, { weekKey: '2026-48' });
+    assert.ok(chunks.length > 1);
+    assert.equal(chunks.flat().length, big.length);
+    for (const chunk of chunks) {
+      const body = formatWeeklyAuditIssueBody(audit, { weekKey: '2026-48', findings: chunk });
+      assert.ok(body.length <= MAX_COMMENT_CHARS);
+      assert.deepEqual(extractFindingFingerprints(body).sort(), chunk.map((f) => f.fingerprint).sort());
+    }
+  });
+
+  test('workflow scopes Claude to doc paths, denies /tmp, and checks new ignored files', async () => {
+    const wf = await readFile(new URL('../.github/workflows/layer3-weekly-audit.yml', import.meta.url), 'utf8');
+    assert.match(wf, /--allowedTools "Read,Grep,Glob,Edit\(README\.md\),Edit\(CHANGELOG\.md\),Edit\(docs\/\*\*\),Write\(README\.md\),Write\(CHANGELOG\.md\),Write\(docs\/\*\*\)"/);
+    assert.match(wf, /--disallowedTools "Read\(\/tmp\/\*\),Edit\(\/tmp\/\*\),Write\(\/tmp\/\*\)/);
+    assert.match(wf, /git status --porcelain --ignored=matching -uall[^\n]*> \/tmp\/ai-work\/ignored-before\.txt/);
+    assert.ok(wf.indexOf('ignored-before.txt') < wf.indexOf('claude -p'));
+    assert.match(wf, /ignored-after\.txt/);
   });
 });

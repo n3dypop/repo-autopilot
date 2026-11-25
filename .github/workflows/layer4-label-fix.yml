@@ -63,8 +63,12 @@ concurrency:
 
 jobs:
   label-fix:
-    # Fork guard: PR-triggered runs only for same-repository heads (fork PRs never get secrets / write tokens).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Label guard: only the `ai-fix` label (or a manual dispatch) triggers a fix, even if the caller
+    # forwards every `labeled` event. Fork guard: PR-triggered runs only for same-repository heads
+    # (fork PRs never get secrets / write tokens).
+    if: >-
+      (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-fix') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -138,6 +142,33 @@ jobs:
           rm -rf /tmp/ai-work
           mkdir -p /tmp/ai-work
 
+      # PR runs: the PR head is untrusted, so the CLAUDE.md policy (security_critical_paths, test /
+      # install commands) comes from the trusted base branch. Issue runs use the checked-out default branch.
+      - name: Read trusted CLAUDE.md baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PR_NUMBER:-}" ]; then
+            if [ -z "${BASE_REF:-}" ]; then echo "::error::PR run without a base ref"; exit 1; fi
+            AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            echo "::add-mask::${AUTH_B64}"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              fetch --no-tags --depth 1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            if git cat-file -e "origin/${BASE_REF}:CLAUDE.md" 2>/dev/null; then
+              git show "origin/${BASE_REF}:CLAUDE.md" > /tmp/ai-work/baseline-CLAUDE.md
+            else
+              echo "::notice::Base branch ${BASE_REF} has no CLAUDE.md; using an empty policy baseline."
+              : > /tmp/ai-work/baseline-CLAUDE.md
+            fi
+          elif [ -f "${GITHUB_WORKSPACE}/CLAUDE.md" ]; then
+            cp "${GITHUB_WORKSPACE}/CLAUDE.md" /tmp/ai-work/baseline-CLAUDE.md
+          else
+            : > /tmp/ai-work/baseline-CLAUDE.md
+          fi
+
       - name: Resolve tier, child commands and Claude prompt
         id: cfg
         env:
@@ -145,9 +176,10 @@ jobs:
           IN_TEST_CMD: ${{ inputs.test_cmd }}
         run: |
           set -euo pipefail
-          # Snapshots CLAUDE.md to /tmp/ai-work BEFORE Claude runs: the gate uses this baseline, so
-          # Claude cannot weaken security_critical_paths by editing the contract.
+          # Snapshots the trusted CLAUDE.md to /tmp/ai-work BEFORE Claude runs: the gate uses this
+          # baseline, so neither Claude nor an untrusted PR head can weaken security_critical_paths.
           node /tmp/repo-autopilot/scripts/run-layer4-verify.mjs --phase prepare \
+            --claude-md-source /tmp/ai-work/baseline-CLAUDE.md \
             --tier "$REPO_TIER" \
             --runtime "$RUNTIME" \
             --workspace "$GITHUB_WORKSPACE" \
@@ -190,6 +222,7 @@ jobs:
           esac
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
           # No extra directories: Claude must not read or tamper with the gate inputs in /tmp/ai-work.
+          # --disallowedTools also denies bare Read/Edit/Write on /tmp (/tmp/repo-autopilot, /tmp/ai-work).
           claude -p \
             --permission-mode dontAsk \
             --setting-sources user \
@@ -200,6 +233,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write,Bash" \
             --allowedTools "$CLAUDE_ALLOWED_TOOLS" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
             < /tmp/ai-work/claude-fix-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: Snapshot touched files (SHA-256)
@@ -210,9 +244,20 @@ jobs:
             --workspace "$GITHUB_WORKSPACE" \
             --manifest /tmp/ai-work/touched-manifest.json
 
+      # Mechanical forbidden / security_critical_paths gate BEFORE any child command runs: a patch that
+      # touches protected files (CI, contracts, lockfiles, security paths) is never executed.
+      - name: Pre-test protected-path gate
+        id: pregate
+        if: steps.cfg.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          node /tmp/repo-autopilot/scripts/run-layer4-verify.mjs --phase gate \
+            --workspace "$GITHUB_WORKSPACE" \
+            --claude-md /tmp/ai-work/claude-md-baseline.md
+
       - name: Child typecheck + full test suite
         id: tests
-        if: steps.cfg.outputs.run == 'true'
+        if: steps.cfg.outputs.run == 'true' && steps.pregate.outputs.ok == 'true'
         env:
           TYPECHECK_CMD: ${{ steps.cfg.outputs.typecheck_cmd }}
           TEST_CMD: ${{ steps.cfg.outputs.test_cmd }}
@@ -301,8 +346,27 @@ jobs:
             --branch "$BRANCH" \
             --commit-sha "$COMMIT_SHA"
 
+      # Fallback: if the verify step never posted its `<!-- ai-label-fix -->` comment (it crashed, or an
+      # earlier step failed), upsert a fail-closed rejection so the Issue / PR always learns the outcome.
+      - name: Report rejection if verify did not
+        if: always() && steps.cfg.outputs.run != 'false' && steps.verify.outputs.approved != 'true' && steps.verify.outputs.commented != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          set -euo pipefail
+          case "${TARGET_NUMBER:-}" in ''|*[!0-9]*) echo "No Issue / PR number; nothing to report."; exit 0 ;; esac
+          if [ ! -f /tmp/repo-autopilot/scripts/run-layer4-verify.mjs ]; then
+            echo "::error::Engine unavailable; cannot post the Layer 4 rejection comment."
+            exit 1
+          fi
+          node /tmp/repo-autopilot/scripts/run-layer4-verify.mjs --phase report-failure \
+            --tier "$REPO_TIER" \
+            --number "$TARGET_NUMBER" \
+            --reason "Layer 4 did not complete verification (verify step outcome: ${VERIFY_OUTCOME:-not run}); changes discarded (fail-closed)."
+
       # Rejected (or any step failed before a commit): discard every change, never commit a rejected diff.
-      # The rejection comment has already been posted by run-layer4-verify.mjs (fail-closed on errors).
+      # The rejection comment is posted by the verify step, or by the fallback step above.
       - name: Discard rejected changes
         if: always() && steps.cfg.outputs.run == 'true' && steps.verify.outputs.approved != 'true'
         run: |
