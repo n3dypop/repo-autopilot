@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Layer 3 weekly security, architecture-debt and spec-drift audit",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["executive_summary", "overall_health", "findings", "doc_drift_targets"],
+  "properties": {
+    "executive_summary": {
+      "type": "string",
+      "description": "3-6 sentence overview of the repository's security posture, debt trend and documentation accuracy."
+    },
+    "overall_health": {
+      "type": "string",
+      "enum": ["healthy", "attention_needed", "at_risk"]
+    },
+    "findings": {
+      "type": "array",
+      "description": "Concrete, evidence-backed issues ordered from most to least severe. Empty when nothing actionable was found.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fingerprint", "severity", "category", "file", "line", "title", "description", "remediation"],
+        "properties": {
+          "fingerprint": {
+            "type": "string",
+            "description": "Stable kebab-case slug identifying this exact problem across weeks, e.g. \"auth-missing-rate-limit-login\". Must not contain dates, line numbers or run-specific data."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "critical"]
+          },
+          "category": {
+            "type": "string",
+            "enum": ["security", "permissions", "architecture_debt", "dependency_risk", "spec_drift"]
+          },
+          "file": {
+            "type": "string",
+            "description": "Repo-relative POSIX path of the primary file involved."
+          },
+          "line": {
+            "type": ["integer", "null"],
+            "description": "1-based line number when a specific line is implicated, otherwise null."
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "remediation": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "doc_drift_targets": {
+      "type": "array",
+      "description": "Documentation files whose content concretely contradicts the implementation. Only README.md, CHANGELOG.md or docs/**/*.md(x) are valid targets.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["doc_file", "code_reference", "drift_summary"],
+        "properties": {
+          "doc_file": {
+            "type": "string"
+          },
+          "code_reference": {
+            "type": "string",
+            "description": "Repo-relative path (optionally with :line) of the implementation the document must match."
+          },
+          "drift_summary": {
+            "type": "string",
+            "description": "What the document currently says versus what the code actually does."
+          }
+        }
+      }
+    }
+  }
+}

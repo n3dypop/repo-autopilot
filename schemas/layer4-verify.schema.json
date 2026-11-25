@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Layer 4 OpenAI adversarial re-audit of an AI-generated fix",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["approved", "risk_level", "summary", "scope_minimal", "tests_adequate", "blocking_issues", "side_effects"],
+  "properties": {
+    "approved": {
+      "type": "boolean",
+      "description": "true only when the diff demonstrably solves the reported problem with no regressions, scope creep, weakened assertions or hidden side effects. Any doubt => false."
+    },
+    "risk_level": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "critical"],
+      "description": "Overall risk of merging this patch."
+    },
+    "summary": {
+      "type": "string",
+      "description": "2-5 sentence verdict rationale."
+    },
+    "scope_minimal": {
+      "type": "boolean",
+      "description": "true when every changed line is required by the fix (no drive-by refactors, renames or formatting churn)."
+    },
+    "tests_adequate": {
+      "type": "boolean",
+      "description": "true when a test reproduces the bug and would fail without the fix, and no existing assertion was weakened."
+    },
+    "blocking_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line", "description"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+          "file": { "type": "string", "description": "Repo-relative path ('' when not file-specific)." },
+          "line": { "type": ["integer", "null"], "description": "Line in the post-fix file, or null." },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "side_effects": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Behavior changes beyond the reported problem (empty when none)."
+    }
+  }
+}

@@ -1,0 +1,275 @@
+# repo-autopilot — Layer 3: Weekly security / architecture-debt audit + documentation sync (reusable).
+#
+# 1. OpenAI holistic audit (tree summary, 7-day commits, workflow/config/security-critical files, docs)
+#    -> prioritized `ai-weekly-audit` Issue. Findings carry `<!-- finding:<fingerprint> -->` markers and
+#    are suppressed while an open audit Issue already reports them; the current week's Issue
+#    (`<!-- ai-weekly-audit:YYYY-WW -->` on line 1) is updated instead of duplicated. An incomplete
+#    open-Issue scan skips Issue creation entirely.
+# 2. Only when the audit lists concrete doc_drift_targets: Claude edits README.md / CHANGELOG.md /
+#    docs/**/*.md(x) (file tools only; no shell, no git, no /tmp/ai-work access).
+# 3. Doc-only mechanical gate (`git status --porcelain -uall`): any non-documentation change, deletion,
+#    rename or symlink discards ALL changes; otherwise a Draft PR `ai/doc-sync-<run_id>` is opened.
+#
+# Called from child repos via templates/child-workflows/ai-qa-schedules.yml (schedule /
+# workflow_dispatch only). The engine is fetched (pinned to job.workflow_sha) to /tmp/repo-autopilot
+# and all scratch files live in /tmp/ai-work — nothing is written inside $GITHUB_WORKSPACE except the
+# AI-edited documentation files themselves.
+
+name: Layer 3 - AI Weekly Audit
+
+on:
+  workflow_call:
+    inputs:
+      repo_tier:
+        description: 'Repository tier (S | A | B) as defined in repo-autopilot config/tiers.json'
+        required: true
+        type: string
+      runtime:
+        description: 'Child repository runtime (node | python | go)'
+        required: true
+        type: string
+      autopilot_ref:
+        description: 'Optional repo-autopilot branch, tag or commit SHA override. Empty (default) pins the engine to the exact commit of this reusable workflow (job.workflow_sha).'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+      OPENAI_API_KEY:
+        required: true
+      COST_WEBHOOK_URL:
+        required: false
+      AUTOPILOT_PAT:
+        required: false
+
+# A called workflow may only keep or reduce the caller's grant (contents/issues/pull-requests: write).
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: layer3-weekly-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  weekly-audit:
+    # Trusted triggers only: this job holds contents/issues/pull-requests write.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REPO_TIER: ${{ inputs.repo_tier }}
+      RUNTIME: ${{ inputs.runtime }}
+      DOC_SYNC_LABEL: ai-doc-sync
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          case "$REPO_TIER" in
+            S|A|B) ;;
+            *) echo "::error::repo_tier must be S, A or B"; exit 1 ;;
+          esac
+          case "$RUNTIME" in
+            node|python|go) ;;
+            *) echo "::error::runtime must be node, python or go"; exit 1 ;;
+          esac
+
+      - name: Checkout child repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Clone repo-autopilot engine
+        env:
+          AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
+          # The engine is this reusable workflow's own repository at its exact commit (immutable pin);
+          # `git clone --branch` cannot take a raw SHA, so init + fetch the ref and detach at FETCH_HEAD.
+          ENGINE_REPO: ${{ job.workflow_repository || format('{0}/repo-autopilot', github.repository_owner) }}
+          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || 'main' }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/repo-autopilot
+          git init -q /tmp/repo-autopilot
+          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          if [ -n "${AUTOPILOT_PAT:-}" ]; then
+            AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
+            echo "::add-mask::${AUTH_B64}"
+            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+          else
+            git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
+          fi
+          git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
+          echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
+          rm -rf /tmp/ai-work
+          mkdir -p /tmp/ai-work
+
+      - name: Check tier enablement
+        id: guard
+        run: |
+          set -euo pipefail
+          node --input-type=module -e "
+            import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
+            import { shouldRunForSchedule } from '/tmp/repo-autopilot/scripts/run-layer3-audit.mjs';
+            const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer3');
+            let run = cfg.enabled;
+            if (!cfg.enabled) console.error('::notice::Layer 3 is disabled for tier ' + process.env.REPO_TIER + '; skipping.');
+            else if (!shouldRunForSchedule(cfg.schedule, { eventName: process.env.GITHUB_EVENT_NAME })) {
+              console.error('::notice::Layer 3 runs ' + cfg.schedule + ' for tier ' + process.env.REPO_TIER + '; not due this week.');
+              run = false;
+            }
+            console.log('run=' + run);
+            console.log('claude_model=' + cfg.claude.model);
+            console.log('claude_max_turns=' + cfg.claude.maxTurns);
+            console.log('claude_max_budget_usd=' + cfg.claude.maxBudgetUsd);
+          " >> "$GITHUB_OUTPUT"
+
+      - name: Holistic audit + Audit Issue (OpenAI)
+        id: audit
+        if: steps.guard.outputs.run == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label create ai-weekly-audit --repo "$GITHUB_REPOSITORY" --color B60205 --description "repo-autopilot Layer 3 weekly audit" 2>/dev/null || true
+          node /tmp/repo-autopilot/scripts/run-layer3-audit.mjs \
+            --phase audit \
+            --tier "$REPO_TIER" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --out /tmp/ai-work/audit.json \
+            --openai-usage-out /tmp/ai-work/openai-usage.json \
+            --claude-prompt-out /tmp/ai-work/claude-doc-prompt.md \
+            --issue-body-out /tmp/ai-work/audit-issue.md
+          if [ -n "$(git status --porcelain -uall)" ]; then
+            git status --porcelain -uall
+            echo "::error::Working tree is dirty before the documentation sync; the doc-only gate could not isolate AI changes."
+            exit 1
+          fi
+
+      - name: Install Claude Code CLI
+        if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Claude syncs documentation (file tools only, no git)
+        if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
+          CLAUDE_MAX_TURNS: ${{ steps.guard.outputs.claude_max_turns }}
+          CLAUDE_MAX_BUDGET_USD: ${{ steps.guard.outputs.claude_max_budget_usd }}
+        run: |
+          set -euo pipefail
+          # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
+          # No Bash and no extra directories: Claude cannot run git or touch /tmp/ai-work.
+          claude -p \
+            --setting-sources user \
+            --permission-mode dontAsk \
+            --no-session-persistence \
+            --output-format json \
+            --model "$CLAUDE_MODEL" \
+            --max-turns "$CLAUDE_MAX_TURNS" \
+            --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
+            --tools "Read,Grep,Glob,Edit,Write" \
+            --allowedTools "Read,Grep,Glob,Edit,Write" \
+            < /tmp/ai-work/claude-doc-prompt.md > /tmp/ai-work/claude-raw.json
+
+      - name: Doc-only gate
+        id: verify
+        if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
+        run: |
+          set -uo pipefail
+          discard() {
+            echo "::warning::Layer 3 doc-only gate failed: $1 — discarding all changes; no PR will be created."
+            git restore --staged --worktree . && git clean -fdx -e node_modules -e .venv
+            if [ -n "$(git status --porcelain -uall)" ]; then
+              git status --porcelain -uall
+              echo "::error::Working tree is still dirty after discarding Layer 3 changes."
+              exit 1
+            fi
+            echo "doc_valid=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          OUT=/tmp/ai-work/verify-output.txt
+          : > "$OUT"
+          node /tmp/repo-autopilot/scripts/run-layer3-audit.mjs \
+            --phase verify-docs \
+            --workspace "$GITHUB_WORKSPACE" \
+            --audit /tmp/ai-work/audit.json \
+            --files-out /tmp/ai-work/doc-files.txt \
+            --pr-body-out /tmp/ai-work/doc-sync-pr-body.md \
+            --github-output "$OUT" || discard "verifier error"
+          if ! grep -qx 'doc_valid=true' "$OUT"; then discard "non-documentation change detected"; fi
+          cat "$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Discard changes after an unexpected gate error
+        if: failure() && steps.verify.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          git restore --staged --worktree . && git clean -fdx -e node_modules -e .venv
+          if [ -n "$(git status --porcelain -uall)" ]; then
+            git status --porcelain -uall
+            echo "::error::Working tree is still dirty after discarding Layer 3 changes."
+            exit 1
+          fi
+
+      - name: Create documentation Draft PR
+        if: steps.verify.outputs.doc_valid == 'true' && steps.verify.outputs.doc_change_count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+        run: |
+          set -euo pipefail
+          BRANCH="ai/doc-sync-${RUN_ID}"
+          mapfile -t FILES < /tmp/ai-work/doc-files.txt
+          if [ "${#FILES[@]}" -eq 0 ]; then echo "::error::no documentation files recorded"; exit 1; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add -- "${FILES[@]}"
+          git commit -m "docs: sync documentation with implementation (AI weekly audit run ${RUN_ID})"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
+          gh label create "$DOC_SYNC_LABEL" --repo "$GITHUB_REPOSITORY" --color 0075CA --description "repo-autopilot Layer 3 documentation sync" 2>/dev/null || true
+          gh pr create --repo "$GITHUB_REPOSITORY" --draft --base "$BASE_BRANCH" --head "$BRANCH" \
+            --label "$DOC_SYNC_LABEL" --title "docs: sync documentation with implementation (run ${RUN_ID})" \
+            --body-file /tmp/ai-work/doc-sync-pr-body.md
+
+      # Always leave a Markdown cost summary — including early skips (tier disabled / not due) and
+      # failures before the engine was fetched (missing usage files count as zero cost).
+      - name: Record AI cost
+        if: always()
+        env:
+          COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
+          GUARD_RUN: ${{ steps.guard.outputs.run }}
+        run: |
+          if [ "$GUARD_RUN" != "true" ]; then
+            {
+              echo "### repo-autopilot Layer 3 — AI cost"
+              echo
+              echo "Run skipped before any AI call (tier \`${REPO_TIER}\` disabled, not due this week, or setup failed). AI cost: **\$0.00**."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]; then
+            node /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs \
+              --layer layer3 \
+              --tier "$REPO_TIER" \
+              --claude-model "${CLAUDE_MODEL:-sonnet}" \
+              --claude-json /tmp/ai-work/claude-raw.json \
+              --openai-usage-json /tmp/ai-work/openai-usage.json \
+              || echo "::warning::cost tracker failed; see the summary above."
+          elif [ "$GUARD_RUN" = "true" ]; then
+            printf '### repo-autopilot Layer 3 — AI cost\n\nCost tracker unavailable (engine not fetched); cost not recorded.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
