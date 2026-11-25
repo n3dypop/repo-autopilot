@@ -41,7 +41,7 @@ function repoPath(owner, repo) {
   return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 }
 
-async function githubRequest(fetchImpl, url, { method = 'GET', token, body } = {}) {
+async function githubRequestRaw(fetchImpl, url, { method = 'GET', token, body } = {}) {
   const init = { method, headers: githubHeaders(token) };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
@@ -54,19 +54,40 @@ async function githubRequest(fetchImpl, url, { method = 'GET', token, body } = {
     err.status = res.status;
     throw err;
   }
-  return text ? JSON.parse(text) : null;
+  return { data: text ? JSON.parse(text) : null, headers: res.headers };
 }
 
-/** Fetch up to `maxPages` pages; stop early on a short page. Calls `match` per item; returns first hit. */
+async function githubRequest(fetchImpl, url, options = {}) {
+  return (await githubRequestRaw(fetchImpl, url, options)).data;
+}
+
+/** True when a `Link` response header advertises a `rel="next"` page. */
+export function hasNextLink(linkHeader) {
+  if (typeof linkHeader !== 'string' || !linkHeader) return false;
+  return linkHeader.split(',').some((part) => {
+    const m = part.match(/;\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))/i);
+    return !!m && (m[1] ?? m[2]).toLowerCase().split(/\s+/).includes('next');
+  });
+}
+
+/**
+ * Fetch up to `maxPages` pages. A further page exists when the response advertises
+ * `Link: rel="next"`, or (without a Link header) when the page was a full `PER_PAGE` batch.
+ * @returns {Promise<{ hit: object|null, truncatedScan: boolean }>} `truncatedScan` is true when
+ *   the scan stopped at `maxPages` although more pages remained (absence is then unproven).
+ */
 async function findInPages({ fetchImpl, token, buildUrl, maxPages, match }) {
-  for (let page = 1; page <= maxPages; page++) {
-    const items = await githubRequest(fetchImpl, buildUrl(page), { token });
-    if (!Array.isArray(items)) break;
+  const limit = Number.isInteger(maxPages) && maxPages > 0 ? maxPages : DEFAULT_MAX_PAGES;
+  for (let page = 1; page <= limit; page++) {
+    const { data: items, headers } = await githubRequestRaw(fetchImpl, buildUrl(page), { token });
+    if (!Array.isArray(items)) return { hit: null, truncatedScan: false };
     const hit = items.find(match);
-    if (hit) return hit;
-    if (items.length < PER_PAGE) break;
+    if (hit) return { hit, truncatedScan: false };
+    const link = headers?.get?.('link') ?? null;
+    const morePages = link ? hasNextLink(link) : items.length >= PER_PAGE;
+    if (!morePages) return { hit: null, truncatedScan: false };
   }
-  return null;
+  return { hit: null, truncatedScan: true };
 }
 
 /**
@@ -92,13 +113,16 @@ export async function upsertIssueComment({
   const m = assertMarker(marker);
   const base = `${String(apiBaseUrl).replace(/\/+$/, '')}${repoPath(owner, repo)}`;
 
-  const existing = await findInPages({
+  const { hit: existing, truncatedScan } = await findInPages({
     fetchImpl,
     token,
     maxPages,
     buildUrl: (page) => `${base}/issues/${Number(issueNumber)}/comments?per_page=${PER_PAGE}&page=${page}`,
     match: (c) => typeof c?.body === 'string' && c.body.includes(m),
   });
+
+  // Never POST a possible duplicate when the marker could sit on an unscanned page.
+  if (!existing && truncatedScan) return { action: 'skipped-incomplete-scan', commentId: null, body: markedBody, truncatedScan: true };
 
   if (existing) {
     const updated = await githubRequest(fetchImpl, `${base}/issues/comments/${existing.id}`, { method: 'PATCH', token, body: { body: markedBody } });
@@ -126,11 +150,17 @@ export async function findOpenIssueByMarker({
   const base = `${String(apiBaseUrl).replace(/\/+$/, '')}${repoPath(owner, repo)}`;
   const labelList = (Array.isArray(labels) ? labels : String(labels ?? '').split(',')).map((l) => String(l).trim()).filter(Boolean);
   const labelParam = labelList.length ? `&labels=${encodeURIComponent(labelList.join(','))}` : '';
-  return findInPages({
+  const { hit, truncatedScan } = await findInPages({
     fetchImpl,
     token,
     maxPages,
     buildUrl: (page) => `${base}/issues?state=open&per_page=${PER_PAGE}&page=${page}${labelParam}`,
     match: (item) => !item?.pull_request && typeof item?.body === 'string' && item.body.includes(m),
   });
+  if (hit || !truncatedScan) return hit;
+  // Absence is unproven: callers would otherwise open a duplicate Issue.
+  const err = new Error(`findOpenIssueByMarker: scanned ${maxPages} page(s) of open issues without finding the marker but more pages remain; refusing to report "not found"`);
+  err.code = 'INCOMPLETE_SCAN';
+  err.truncatedScan = true;
+  throw err;
 }

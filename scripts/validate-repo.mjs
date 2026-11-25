@@ -205,6 +205,7 @@ export function parseYamlTree(content) {
     stack.push(node);
     if (kv && BLOCK_SCALAR_RE.test(kv.value)) {
       node.block = [];
+      node.blockStyle = kv.value[0];
       block = { indent, node, contentIndent: undefined };
     }
   });
@@ -235,11 +236,37 @@ function scalarText(node, sep = ' ') {
   return parts.join(node.block ? '\n' : sep).trim();
 }
 
+/**
+ * Shell text of a `run:` value as the runner receives it: literal (`|`) blocks keep
+ * newlines; folded (`>`) blocks join consecutive non-blank, non-more-indented lines with
+ * spaces; multiline plain scalars fold with spaces.
+ */
+function runScriptText(node) {
+  if (!node.block) return scalarText(node, ' ');
+  if (node.blockStyle !== '>') return scalarText(node, '\n');
+  let out = '';
+  let prevFoldable = false;
+  for (const line of node.block) {
+    if (line === '') { out += '\n'; prevFoldable = false; continue; }
+    const moreIndented = /^\s/.test(line);
+    if (out && !out.endsWith('\n')) out += prevFoldable && !moreIndented ? ' ' : '\n';
+    out += line;
+    prevFoldable = !moreIndented;
+  }
+  return out.trim();
+}
+
 function subtreeText(node) {
   if (!node) return '';
   const parts = [node.value, ...(node.block ?? [])];
   for (const c of node.children) parts.push(c.text, subtreeText(c));
   return parts.join('\n');
+}
+
+function descendantTexts(node) {
+  const out = [];
+  for (const c of node.children) out.push(c.item ? `- ${c.text}` : c.text, ...descendantTexts(c));
+  return out;
 }
 
 function walkNodes(node, fn) {
@@ -254,7 +281,9 @@ export function getTriggers(contentOrTree) {
   const tree = typeof contentOrTree === 'string' ? parseYamlTree(contentOrTree) : contentOrTree;
   const on = childMap(tree).get('on');
   if (!on) return [];
-  const v = on.value;
+  let v = on.value;
+  // Multiline flow collection (`on: [push,\n  pull_request]`): re-join continuation lines.
+  if (/^[[{]/.test(v) && !isFlowSeq(v) && !isFlowMap(v)) v = [v, ...descendantTexts(on)].join(' ');
   if (v && !BLOCK_SCALAR_RE.test(v)) {
     if (isFlowSeq(v)) return splitFlow(v.slice(1, -1)).map(unquote).filter(Boolean);
     if (isFlowMap(v)) return [...flowMap(v).keys()];
@@ -281,6 +310,91 @@ function isPrReachable(cond) {
   if (!cond || /\|\||!/.test(cond)) return true;
   const pinned = [...cond.matchAll(/github\.event_name\s*==\s*['"]([\w-]+)['"]/g)].map((m) => m[1]);
   return pinned.length === 0 || pinned.some((e) => PR_EVENT_RE.test(e) || e === 'pull_request_target');
+}
+
+/** Split an Actions expression on a top-level binary operator (outside quotes / parentheses). */
+function splitTopLevel(expr, op) {
+  const out = [];
+  let depth = 0, quote = null, start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const c = expr[i];
+    if (quote) {
+      if (c === quote) {
+        if (expr[i + 1] === quote) i++; // `''` escape
+        else quote = null;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth--;
+    else if (depth === 0 && expr.startsWith(op, i)) {
+      out.push(expr.slice(start, i));
+      start = i + op.length;
+      i += op.length - 1;
+    }
+  }
+  out.push(expr.slice(start));
+  return out.map((s) => s.trim());
+}
+
+/** Strip `${{ }}` and redundant parentheses that wrap the whole expression. */
+function stripExprWrapper(expr) {
+  let e = expr.trim();
+  const wrapped = e.match(/^\$\{\{([\s\S]*)\}\}$/);
+  if (wrapped) e = wrapped[1].trim();
+  while (e.startsWith('(') && e.endsWith(')')) {
+    let depth = 0, closesAtEnd = true, quote = null;
+    for (let i = 0; i < e.length; i++) {
+      const c = e[i];
+      if (quote) { if (c === quote) quote = null; continue; }
+      if (c === "'" || c === '"') quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')' && --depth === 0 && i < e.length - 1) { closesAtEnd = false; break; }
+    }
+    if (!closesAtEnd) break;
+    e = e.slice(1, -1).trim();
+  }
+  return e;
+}
+
+/**
+ * True when an atomic comparison proves the event is not a PR event of this workflow:
+ * `github.event_name == '<non-PR event>'`, or `github.event_name != '<X>'` when X is the
+ * workflow's only PR trigger.
+ */
+function excludesPrEvents(atom, prTriggers) {
+  const eq = atom.match(/^github\.event_name\s*==\s*['"]([\w-]+)['"]$/) ?? atom.match(/^['"]([\w-]+)['"]\s*==\s*github\.event_name$/);
+  if (eq) return !PR_EVENT_RE.test(eq[1]) && eq[1] !== 'pull_request_target';
+  const ne = atom.match(/^github\.event_name\s*!=\s*['"]([\w-]+)['"]$/) ?? atom.match(/^['"]([\w-]+)['"]\s*!=\s*github\.event_name$/);
+  if (ne) return prTriggers.length > 0 && prTriggers.every((t) => t === ne[1]);
+  return false;
+}
+
+/**
+ * The job-level `if:` guarantees that every PR-event evaluation path requires FORK_GUARD:
+ * every top-level `||` branch must itself be guarded or strictly exclude PR events, and a
+ * `&&` chain is guarded when any conjunct is. Negations and unknown atoms are unguarded.
+ */
+export function isForkGuarded(cond, prTriggers = ['pull_request']) {
+  const e = stripExprWrapper(String(cond ?? ''));
+  if (!e) return false;
+  const disjuncts = splitTopLevel(e, '||');
+  if (disjuncts.length > 1) return disjuncts.every((d) => isForkGuarded(d, prTriggers));
+  const conjuncts = splitTopLevel(e, '&&');
+  if (conjuncts.length > 1) return conjuncts.some((c) => isForkGuarded(c, prTriggers));
+  const atom = e.replace(/\s+/g, ' ');
+  if (new RegExp(`^${FORK_GUARD_RE.source}$`).test(atom)) return true;
+  return excludesPrEvents(atom, prTriggers);
+}
+
+/** A `concurrency:` node must name a non-empty group (scalar form or mapping `group:`). */
+function concurrencyHasGroup(node) {
+  const v = node.value;
+  if (isFlowMap(v)) return !!unquote(flowMap(v).get('group') ?? '');
+  if (v && !BLOCK_SCALAR_RE.test(v)) return !!unquote(v);
+  const g = childMap(node).get('group');
+  return !!g && !!unquote(scalarText(g));
 }
 
 function concurrencyCancels(node) {
@@ -363,12 +477,26 @@ export function validateWorkflowYaml(content, filename = 'workflow.yml') {
     else if (!/^[1-9]\d*$/.test(unquote(scalarText(t)))) errors.push(`${base}: job "${j.id}" "timeout-minutes:" must be a positive integer`);
   }
 
+  // Reusable-workflow callers (`uses:` without `runs-on:`) cannot set timeout-minutes.
+  for (const j of jobs) {
+    if (j.props.has('uses') && !j.props.has('runs-on') && j.props.has('timeout-minutes')) {
+      errors.push(`${base}: job "${j.id}" is a reusable-workflow caller ("uses:") and must not set "timeout-minutes:" (GitHub Actions rejects it)`);
+    }
+  }
+
+  // Every concurrency block must name a non-empty group.
+  for (const [owner, node] of [['workflow', top.get('concurrency')], ...jobs.map((j) => [`job "${j.id}"`, j.props.get('concurrency')])]) {
+    if (node && !concurrencyHasGroup(node)) errors.push(`${base}:${node.line}: ${owner} "concurrency:" must define a non-empty "group:"`);
+  }
+
   if (isPrTriggered(tree, base)) {
     const topCancels = concurrencyCancels(top.get('concurrency'));
+    const prTriggers = triggers.filter((t) => PR_EVENT_RE.test(t));
+    if (prTriggers.length === 0) prTriggers.push('pull_request'); // filename-forced PR workflows
     for (const j of jobs) {
       const cond = scalarText(j.props.get('if')).replace(/\s+/g, ' ');
       if (!isPrReachable(cond)) continue;
-      if (!FORK_GUARD_RE.test(cond)) {
+      if (!isForkGuarded(cond, prTriggers)) {
         errors.push(`${base}: PR-reachable job "${j.id}" missing fork guard "${FORK_GUARD}" in its job-level "if:"`);
       }
       if (!topCancels && !concurrencyCancels(j.props.get('concurrency'))) {
@@ -379,7 +507,16 @@ export function validateWorkflowYaml(content, filename = 'workflow.yml') {
 
   // Workspace isolation: repo-autopilot must live only in /tmp/repo-autopilot.
   walkNodes(tree, (node) => {
-    if (node.key === 'run') checkRunScript(scalarText(node, '\n'), `${base}:${node.line}`, errors);
+    if (node.key === 'run') {
+      const where = `${base}:${node.line}`;
+      checkRunScript(runScriptText(node), where, errors);
+      // Defense in depth: also inspect the line-preserving view of the same script.
+      if (node.block || node.children.length) {
+        const extra = [];
+        checkRunScript(scalarText(node, '\n'), where, extra);
+        for (const e of extra) if (!errors.includes(e)) errors.push(e);
+      }
+    }
     if (!node.item) return;
     const step = itemMap(node);
     const uses = unquote(scalarText(step.get('uses')));
@@ -428,13 +565,33 @@ function findForbiddenKeys(value, ptr, out) {
  * "^22 || >=24", or ">=22 <25". Returns null when no lower bound can be derived
  * (e.g. "*", "<24", "") so callers treat it as non-compliant.
  */
+const SEMVER_COMPARATOR_RE = /^(>=|<=|>|<|\^|~|=)?v?(\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const SEMVER_VERSION_RE = /^v?(\d+)(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
 export function minNodeMajor(range) {
   if (typeof range !== 'string' || !range.trim()) return null;
   let min = Infinity;
   for (const alt of range.split('||')) {
-    const m = alt.trim().match(/^(>=|>|\^|~|=)?\s*v?(\d+)(?:\.(?:\d+|x|\*))*(?:\s|$)/);
-    if (!m) return null;
-    min = Math.min(min, Number(m[2]));
+    // Glue operators to their versions (`>= 22` -> `>=22`), then validate every token.
+    const tokens = alt.trim().replace(/(>=|<=|>|<|\^|~|=)\s+/g, '$1').split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return null;
+    let lower = null;
+    if (tokens.length === 3 && tokens[1] === '-') {
+      // Hyphen range `A - B`.
+      const a = tokens[0].match(SEMVER_VERSION_RE);
+      if (!a || !SEMVER_VERSION_RE.test(tokens[2])) return null;
+      lower = Number(a[1]);
+    } else {
+      for (const tok of tokens) {
+        const m = tok.match(SEMVER_COMPARATOR_RE);
+        if (!m) return null; // unrecognized garbage invalidates the whole range
+        const op = m[1] ?? '';
+        if (op === '<' || op === '<=' || !/^\d+$/.test(m[2])) continue; // upper bound / wildcard major
+        lower = Math.max(lower ?? 0, Number(m[2]));
+      }
+    }
+    if (lower === null) return null; // an alternative without a lower bound admits any Node.js
+    min = Math.min(min, lower);
   }
   return Number.isFinite(min) ? min : null;
 }

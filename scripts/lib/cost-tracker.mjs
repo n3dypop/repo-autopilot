@@ -42,8 +42,18 @@ export async function loadTiers(tiersPath = DEFAULT_TIERS_PATH) {
  * @param {'layer1'|'layer2'|'layer3'|'layer4'|'layer5'} layerName
  * @param {{ deepAudit?: boolean, mode?: string|null }} [options]
  */
+/** Caller-facing Layer 5 mode names (workflow `mode:` input) -> canonical tiers.json keys. */
+export const LAYER5_MODE_ALIASES = Object.freeze({ 'pm-ideation': 'pm', 'ux-friction': 'ux' });
+
+export function normalizeMode(mode) {
+  if (typeof mode !== 'string' || !mode.trim()) return null;
+  const m = mode.trim();
+  return Object.prototype.hasOwnProperty.call(LAYER5_MODE_ALIASES, m) ? LAYER5_MODE_ALIASES[m] : m;
+}
+
 export function resolveTierConfig(tiersData, tierName, layerName, options = {}) {
-  const { deepAudit = false, mode = null } = options;
+  const deepAudit = options.deepAudit ?? false;
+  const mode = normalizeMode(options.mode ?? null);
   if (!isPlainObject(tiersData)) throw new TypeError('tiersData must be the parsed config/tiers.json object');
   const tier = Object.prototype.hasOwnProperty.call(tiersData, tierName) ? tiersData[tierName] : undefined;
   if (!isPlainObject(tier)) throw new Error(`Unknown repo tier "${tierName}" (expected one of ${Object.keys(tiersData).join(', ')})`);
@@ -265,6 +275,17 @@ async function readJsonOptional(filePath, warn, label) {
   }
 }
 
+/** Remove a secret URL (verbatim and encoded) and any http(s) URL from a diagnostic message. */
+export function redactUrls(message, secretUrl = '') {
+  let msg = String(message ?? '');
+  if (secretUrl) {
+    for (const variant of new Set([secretUrl, encodeURI(secretUrl), encodeURIComponent(secretUrl)])) {
+      if (variant) msg = msg.split(variant).join('[REDACTED_URL]');
+    }
+  }
+  return msg.replace(/https?:\/\/\S+/gi, '[REDACTED_URL]');
+}
+
 /**
  * Record cost at the end of a workflow. Never throws: all IO / webhook problems
  * are reported as `::warning::` lines.
@@ -370,8 +391,8 @@ export async function recordWorkflowCost(options = {}) {
         warn(`cost webhook POST failed with HTTP ${res.status} (non-fatal)`);
       }
     } catch (err) {
-      // Never echo the webhook URL: it is a secret.
-      webhook.error = err?.name === 'TimeoutError' ? 'timeout' : String(err?.message ?? err);
+      // Never echo the webhook URL: it is a secret (e.g. `TypeError: Invalid URL: <url>`).
+      webhook.error = err?.name === 'TimeoutError' ? 'timeout' : redactUrls(String(err?.message ?? err), url);
       warn(`cost webhook POST failed: ${webhook.error} (non-fatal)`);
     }
   }

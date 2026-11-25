@@ -230,19 +230,25 @@ export function verifyTestOnlyChanges(changedFiles, testPatternRegex) {
   if (!Array.isArray(changedFiles)) throw new TypeError('changedFiles must be an array of repo-relative paths');
   const violations = [];
   const matchedTestFiles = [];
-  const seen = new Set();
+  const seenViolations = new Set();
+  const seenMatched = new Set();
+  let nonBlank = 0;
+  const addViolation = (v) => {
+    if (!seenViolations.has(v)) { seenViolations.add(v); violations.push(v); }
+  };
+  // Validate EVERY raw entry before any deduplication, so an unsafe alias can never
+  // hide behind an equivalent safe spelling of the same path.
   for (const raw of changedFiles) {
-    const original = String(raw ?? '');
-    if (!original.trim()) continue;
-    const p = normalizeRepoPath(original.trim());
-    if (seen.has(p)) continue;
-    seen.add(p);
-    const segments = p.split('/');
-    const unsafe = isAbsolutePath(original.trim()) || segments.includes('..') || original.includes('\0');
-    if (unsafe || !re.test(p)) violations.push(p || original);
-    else matchedTestFiles.push(p);
+    if (typeof raw !== 'string') { addViolation(`<non-string entry: ${JSON.stringify(raw) ?? String(raw)}>`); nonBlank++; continue; }
+    if (!raw.trim()) { addViolation('<empty path>'); continue; }
+    nonBlank++;
+    const slashed = raw.replace(/\\/g, '/');
+    const p = normalizeRepoPath(raw); // no trimming: whitespace is significant in file names
+    const unsafe = raw.includes('\0') || isAbsolutePath(raw) || slashed.split('/').includes('..') || p.split('/').includes('..');
+    if (unsafe || !p || !re.test(p)) addViolation(p || raw);
+    else if (!seenMatched.has(p)) { seenMatched.add(p); matchedTestFiles.push(p); }
   }
-  if (seen.size === 0) return { ok: false, violations, matchedTestFiles, reason: 'No changed files: nothing to verify (Gate 2 requires at least one test file change)' };
+  if (nonBlank === 0) return { ok: false, violations, matchedTestFiles, reason: 'No changed files: nothing to verify (Gate 2 requires at least one test file change)' };
   if (violations.length) {
     return { ok: false, violations, matchedTestFiles, reason: `${violations.length} non-test or unsafe file(s) changed: ${violations.join(', ')}` };
   }
@@ -296,11 +302,15 @@ export function checkCoverageNetGain(baselineReport, afterReport, targetFiles, o
     const a = lookup(after, t);
     if (!a) return { path: t, base: b, after: null, gained: false, regressed: !!b && b.coveredLines > 0, missing: true };
     const bEff = b ?? { linesPct: 0, coveredLines: 0 }; // not loaded at baseline = 0% covered
+    // A target absent (or with nothing covered) at baseline only gains when real lines are now covered;
+    // a zero-line file reported as 100% is not a gain.
+    const fromNothing = !b || b.coveredLines === 0;
+    const realGain = gained(bEff, a) && (!fromNothing || (a.totalLines > 0 && a.coveredLines > 0));
     return {
       path: t,
       base: b,
       after: a,
-      gained: gained(bEff, a),
+      gained: realGain,
       regressed: regressed(bEff, a),
       missing: false,
       deltaPct: round2(a.linesPct - bEff.linesPct),

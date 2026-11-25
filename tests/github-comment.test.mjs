@@ -99,11 +99,14 @@ describe('upsertIssueComment', () => {
     assert.deepEqual(calls.filter((c) => c.method === 'GET').map((c) => c.url.searchParams.get('page')), ['1', '2']);
   });
 
-  test('stops paginating at maxPages and creates', async () => {
+  test('stops paginating at maxPages and skips creating when more pages remain', async () => {
     const { impl, calls } = mockGitHub((method) => (method === 'GET' ? { json: comments(100) } : { status: 201, json: { id: 1 } }));
     const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API });
-    assert.equal(r.action, 'created');
+    assert.equal(r.action, 'skipped-incomplete-scan');
+    assert.equal(r.truncatedScan, true);
+    assert.equal(r.commentId, null);
     assert.equal(calls.filter((c) => c.method === 'GET').length, 5);
+    assert.equal(calls.filter((c) => c.method === 'POST').length, 0);
   });
 
   test('requires a token outside dry-run and surfaces HTTP errors', async () => {

@@ -167,7 +167,9 @@ export function extractOutputText(responseData) {
   const chunks = [];
   const output = Array.isArray(responseData?.output) ? responseData.output : [];
   for (const item of output) {
-    if (item?.type !== undefined && item.type !== 'message') continue;
+    // Only assistant `message` items carry answer text; skip `reasoning`, tool calls, etc.
+    // Untyped items are tolerated as legacy message shapes; any present `type` must be 'message'.
+    if (!item || typeof item !== 'object' || ('type' in item && item.type !== 'message')) continue;
     const content = Array.isArray(item?.content) ? item.content : [];
     for (const part of content) {
       if (part?.type === 'refusal') throw new OpenAIRefusalError(part.refusal ?? part.text);
