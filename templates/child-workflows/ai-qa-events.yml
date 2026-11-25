@@ -1,0 +1,85 @@
+# repo-autopilot — event-driven caller workflow (Layer 1 / Layer 4 / Layer 5 prototype)
+#
+# SETUP:
+#   1. Copy this file to `.github/workflows/ai-qa-events.yml` in your repository.
+#   2. Replace every `YOUR_ORG_OR_USER` with the GitHub owner hosting your repo-autopilot fork/copy.
+#      Pin `@main` to a release tag or commit SHA for production use.
+#   3. Set `repo_tier` (S | A | B) and `runtime` (node | python | go) below.
+#   4. Add repository/organization secrets: ANTHROPIC_API_KEY, OPENAI_API_KEY
+#      (optional: COST_WEBHOOK_URL). They are forwarded via `secrets: inherit`.
+#   5. Settings > Actions > General: enable "Allow GitHub Actions to create and approve pull requests"
+#      so Layer 4/5 can open Draft PRs.
+#
+# SECURITY: This workflow uses the `pull_request` trigger only. Never switch it to the
+# privileged target-branch PR trigger: fork PRs must never receive secrets or write tokens.
+# Every PR-reachable job carries a same-repository fork guard.
+
+name: AI QA (events)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  issues:
+    types: [labeled]
+
+# Deny by default; each job grants only what it needs.
+permissions: {}
+
+jobs:
+  # Layer 1: Claude (read-only exploration) -> OpenAI (adversarial audit). Re-runs on `deep-audit` label.
+  pr-review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'deep-audit')
+    concurrency:
+      group: ai-qa-pr-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer1-pr-review.yml@main
+    with:
+      repo_tier: 'A'      # S | A | B — see repo-autopilot config/tiers.json
+      runtime: 'node'     # node | python | go
+    secrets: inherit
+
+  # Layer 4: minimal-diff fix + OpenAI re-audit, triggered by the `ai-fix` label on an Issue or same-repo PR.
+  label-fix:
+    if: >-
+      github.event.label.name == 'ai-fix' &&
+      (github.event_name == 'issues' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: ai-qa-label-fix-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer4-label-fix.yml@main
+    with:
+      repo_tier: 'A'
+      runtime: 'node'
+    secrets: inherit
+
+  # Layer 5: feature-flagged MVP Draft PR, triggered by the `ai-prototype` label on an Issue or same-repo PR.
+  product-prototype:
+    if: >-
+      github.event.label.name == 'ai-prototype' &&
+      (github.event_name == 'issues' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: ai-qa-product-prototype-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer5-product-evolve.yml@main
+    with:
+      repo_tier: 'A'
+      runtime: 'node'
+      mode: 'prototype'
+    secrets: inherit

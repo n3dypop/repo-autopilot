@@ -1,0 +1,153 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildMarkedComment,
+  upsertIssueComment,
+  findOpenIssueByMarker,
+  MAX_COMMENT_CHARS,
+} from '../scripts/lib/github-comment.mjs';
+
+const MARKER = '<!-- ai-dual-review -->';
+const API = 'https://api.github.test';
+
+/** Route-based fetch mock: handler(method, url, body) -> { status, json } */
+function mockGitHub(handler) {
+  const calls = [];
+  const impl = async (url, init = {}) => {
+    const method = init.method ?? 'GET';
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method, url: new URL(url), headers: init.headers, body });
+    const { status = 200, json = null } = handler(method, new URL(url), body) ?? {};
+    return new Response(json === null ? '' : JSON.stringify(json), { status });
+  };
+  return { impl, calls };
+}
+
+const comments = (n, startId = 1, extra = {}) =>
+  Array.from({ length: n }, (_, i) => ({ id: startId + i, body: `comment ${startId + i}`, ...extra }));
+
+describe('buildMarkedComment', () => {
+  test('prepends marker once (idempotent)', () => {
+    const body = buildMarkedComment(MARKER, '## Review');
+    assert.equal(body, `${MARKER}\n## Review`);
+    assert.equal(buildMarkedComment(MARKER, body), body);
+  });
+
+  test('rejects non-HTML-comment markers', () => {
+    assert.throws(() => buildMarkedComment('ai-dual-review', 'x'), /HTML comment/);
+    assert.throws(() => buildMarkedComment('', 'x'), /HTML comment/);
+  });
+
+  test('truncates bodies above the GitHub limit but keeps the marker', () => {
+    const body = buildMarkedComment(MARKER, 'x'.repeat(70000));
+    assert.ok(body.length <= MAX_COMMENT_CHARS);
+    assert.ok(body.startsWith(MARKER));
+    assert.match(body, /truncated/);
+  });
+});
+
+describe('upsertIssueComment', () => {
+  test('dry-run makes no HTTP calls', async () => {
+    const { impl, calls } = mockGitHub(() => ({}));
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'hi', dryRun: true, fetchImpl: impl });
+    assert.deepEqual(r, { action: 'dry-run', commentId: null, body: `${MARKER}\nhi` });
+    assert.equal(calls.length, 0);
+  });
+
+  test('creates a comment when the marker is absent', async () => {
+    const { impl, calls } = mockGitHub((method, url) => {
+      if (method === 'GET') return { json: comments(3) };
+      if (method === 'POST' && url.pathname === '/repos/o/r/issues/7/comments') return { status: 201, json: { id: 99, html_url: 'u' } };
+      return { status: 404 };
+    });
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'new', token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(r.action, 'created');
+    assert.equal(r.commentId, 99);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url.searchParams.get('per_page'), '100');
+    assert.equal(calls[0].headers.Authorization, 'Bearer t');
+    assert.deepEqual(calls[1].body, { body: `${MARKER}\nnew` });
+  });
+
+  test('PATCHes the existing comment found on page 1', async () => {
+    const { impl, calls } = mockGitHub((method, url) => {
+      if (method === 'GET') return { json: [...comments(2), { id: 55, body: `${MARKER}\nold` }] };
+      if (method === 'PATCH' && url.pathname === '/repos/o/r/issues/comments/55') return { json: { id: 55 } };
+      return { status: 500 };
+    });
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'updated', token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(r.action, 'updated');
+    assert.equal(r.commentId, 55);
+    assert.equal(calls.filter((c) => c.method === 'POST').length, 0);
+    assert.deepEqual(calls.at(-1).body, { body: `${MARKER}\nupdated` });
+  });
+
+  test('paginates to page 2 to find the marker', async () => {
+    const { impl, calls } = mockGitHub((method, url) => {
+      if (method === 'GET') {
+        const page = Number(url.searchParams.get('page'));
+        if (page === 1) return { json: comments(100, 1) };
+        if (page === 2) return { json: [...comments(5, 101), { id: 777, body: `prefix ${MARKER}` }] };
+        return { json: [] };
+      }
+      if (method === 'PATCH') return { json: { id: 777 } };
+      return { status: 500 };
+    });
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(r.action, 'updated');
+    assert.equal(r.commentId, 777);
+    assert.deepEqual(calls.filter((c) => c.method === 'GET').map((c) => c.url.searchParams.get('page')), ['1', '2']);
+  });
+
+  test('stops paginating at maxPages and creates', async () => {
+    const { impl, calls } = mockGitHub((method) => (method === 'GET' ? { json: comments(100) } : { status: 201, json: { id: 1 } }));
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(r.action, 'created');
+    assert.equal(calls.filter((c) => c.method === 'GET').length, 5);
+  });
+
+  test('requires a token outside dry-run and surfaces HTTP errors', async () => {
+    await assert.rejects(upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 1, marker: MARKER, body: 'b' }), /token is required/);
+    const { impl } = mockGitHub(() => ({ status: 403, json: { message: 'Resource not accessible' } }));
+    await assert.rejects(
+      upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 1, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API }),
+      (err) => err.status === 403,
+    );
+  });
+});
+
+describe('findOpenIssueByMarker', () => {
+  const AUDIT = '<!-- ai-weekly-audit -->';
+
+  test('ignores PR items and returns the matching open Issue', async () => {
+    const { impl, calls } = mockGitHub(() => ({
+      json: [
+        { number: 1, body: `${AUDIT} pr`, pull_request: { url: 'x' } },
+        { number: 2, body: 'unrelated' },
+        { number: 3, body: `${AUDIT}\nreport` },
+      ],
+    }));
+    const issue = await findOpenIssueByMarker({ owner: 'o', repo: 'r', marker: AUDIT, labels: ['ai-audit', 'weekly'], token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(issue.number, 3);
+    const url = calls[0].url;
+    assert.equal(url.pathname, '/repos/o/r/issues');
+    assert.equal(url.searchParams.get('state'), 'open');
+    assert.equal(url.searchParams.get('per_page'), '100');
+    assert.equal(url.searchParams.get('labels'), 'ai-audit,weekly');
+  });
+
+  test('returns null when only PRs carry the marker', async () => {
+    const { impl } = mockGitHub(() => ({ json: [{ number: 1, body: AUDIT, pull_request: {} }] }));
+    assert.equal(await findOpenIssueByMarker({ owner: 'o', repo: 'r', marker: AUDIT, token: 't', fetchImpl: impl, apiBaseUrl: API }), null);
+  });
+
+  test('searches across pages and tolerates null bodies', async () => {
+    const { impl } = mockGitHub((method, url) => {
+      const page = Number(url.searchParams.get('page'));
+      if (page === 1) return { json: Array.from({ length: 100 }, (_, i) => ({ number: i + 1, body: null })) };
+      return { json: [{ number: 500, body: `x ${AUDIT}` }] };
+    });
+    const issue = await findOpenIssueByMarker({ owner: 'o', repo: 'r', marker: AUDIT, token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(issue.number, 500);
+  });
+});

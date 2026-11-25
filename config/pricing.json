@@ -1,0 +1,31 @@
+{
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "updated_at": "2026-11-25",
+  "openai": {
+    "gpt-6.2-sol": {
+      "input_per_1m": 1.25,
+      "cached_input_per_1m": 0.125,
+      "output_per_1m": 10.0
+    },
+    "gpt-6.2-astra": {
+      "input_per_1m": 15.0,
+      "cached_input_per_1m": 1.5,
+      "output_per_1m": 60.0
+    }
+  },
+  "anthropic": {
+    "sonnet": {
+      "model_id": "claude-sonnet-4-6",
+      "input_per_1m": 3.0,
+      "cached_input_per_1m": 0.3,
+      "output_per_1m": 15.0
+    },
+    "opus": {
+      "model_id": "claude-opus-4-6",
+      "input_per_1m": 5.0,
+      "cached_input_per_1m": 0.5,
+      "output_per_1m": 25.0
+    }
+  }
+}

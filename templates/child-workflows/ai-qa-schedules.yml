@@ -1,0 +1,113 @@
+# repo-autopilot — scheduled & manual caller workflow (Layer 2 / Layer 3 / Layer 5 scheduled)
+#
+# SETUP:
+#   1. Copy this file to `.github/workflows/ai-qa-schedules.yml` in your repository.
+#   2. Replace every `YOUR_ORG_OR_USER` with the GitHub owner hosting your repo-autopilot fork/copy.
+#      Pin `@main` to a release tag or commit SHA for production use.
+#   3. Set `repo_tier` (S | A | B) and `runtime` (node | python | go) below. Layers disabled for
+#      your tier in repo-autopilot `config/tiers.json` exit early without spending credits.
+#   4. Add repository/organization secrets: ANTHROPIC_API_KEY, OPENAI_API_KEY
+#      (optional: COST_WEBHOOK_URL). They are forwarded via `secrets: inherit`.
+#   5. Layer 5 scheduled runs post to GitHub Discussions: enable Discussions in repository settings.
+#
+# SCHEDULES (UTC). If you change a cron string, update the matching `github.event.schedule` check below.
+#   '0 18 * * *'    nightly            -> Layer 2 nightly tests
+#                   (Tier A suggestion: '0 18 * * 1,3,5' for 3x/week)
+#   '0 19 * * 0'    weekly (Sunday)    -> Layer 3 weekly audit
+#   '0 20 1,15 * *' ~biweekly          -> Layer 5 UX friction audit
+#   '0 21 1 * *'    monthly            -> Layer 5 PM ideation
+
+name: AI QA (schedules)
+
+on:
+  schedule:
+    - cron: '0 18 * * *'
+    - cron: '0 19 * * 0'
+    - cron: '0 20 1,15 * *'
+    - cron: '0 21 1 * *'
+  workflow_dispatch:
+    inputs:
+      layer:
+        description: 'Layer to run'
+        required: true
+        type: choice
+        options:
+          - nightly-tests
+          - weekly-audit
+          - ux-friction
+          - pm-ideation
+
+# Deny by default; each job grants only what it needs.
+permissions: {}
+
+jobs:
+  # Layer 2: OpenAI ranks coverage targets -> Claude writes tests -> 4 mechanical gates -> Draft PR.
+  nightly-tests:
+    if: >-
+      github.event.schedule == '0 18 * * *' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'nightly-tests')
+    concurrency:
+      group: ai-qa-nightly-tests
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer2-nightly-tests.yml@main
+    with:
+      repo_tier: 'A'      # S | A | B — see repo-autopilot config/tiers.json
+      runtime: 'node'     # node | python | go
+    secrets: inherit
+
+  # Layer 3: OpenAI security/debt audit Issue + Claude doc-drift sync Draft PR.
+  weekly-audit:
+    if: >-
+      github.event.schedule == '0 19 * * 0' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'weekly-audit')
+    concurrency:
+      group: ai-qa-weekly-audit
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer3-weekly-audit.yml@main
+    with:
+      repo_tier: 'A'
+      runtime: 'node'
+    secrets: inherit
+
+  # Layer 5: UX friction discovery -> proposals posted to GitHub Discussions.
+  ux-friction:
+    if: >-
+      github.event.schedule == '0 20 1,15 * *' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'ux-friction')
+    concurrency:
+      group: ai-qa-ux-friction
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      discussions: write
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer5-product-evolve.yml@main
+    with:
+      repo_tier: 'A'
+      runtime: 'node'
+      mode: 'ux-friction'
+    secrets: inherit
+
+  # Layer 5: PM ideation against PRODUCT.md (Strict Non-Goals enforced) -> GitHub Discussions.
+  pm-ideation:
+    if: >-
+      github.event.schedule == '0 21 1 * *' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'pm-ideation')
+    concurrency:
+      group: ai-qa-pm-ideation
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      discussions: write
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer5-product-evolve.yml@main
+    with:
+      repo_tier: 'A'
+      runtime: 'node'
+      mode: 'pm-ideation'
+    secrets: inherit

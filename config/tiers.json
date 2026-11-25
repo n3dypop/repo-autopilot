@@ -1,0 +1,65 @@
+{
+  "S": {
+    "description": "Flagship / monetized repos",
+    "layers": {
+      "layer1": { "enabled": true, "schedule": "pull_request" },
+      "layer2": { "enabled": true, "schedule": "daily" },
+      "layer3": { "enabled": true, "schedule": "weekly" },
+      "layer4": { "enabled": true, "schedule": "on_demand" },
+      "layer5": { "enabled": true, "schedule": { "ux": "biweekly", "pm": "monthly" } }
+    },
+    "claude": {
+      "model": "sonnet",
+      "max_budget_usd": 1.5,
+      "max_turns": 25,
+      "deep_audit": { "model": "opus", "max_budget_usd": 2.5, "max_turns": 35 }
+    },
+    "openai": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "high",
+      "deep_audit": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" },
+      "layer3_audit": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" },
+      "layer5_pm": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" }
+    }
+  },
+  "A": {
+    "description": "Active development / experimental repos",
+    "layers": {
+      "layer1": { "enabled": true, "schedule": "pull_request" },
+      "layer2": { "enabled": true, "schedule": "3x_weekly" },
+      "layer3": { "enabled": false, "schedule": null },
+      "layer4": { "enabled": true, "schedule": "on_demand" },
+      "layer5": { "enabled": true, "schedule": "monthly" }
+    },
+    "claude": {
+      "model": "sonnet",
+      "max_budget_usd": 1.0,
+      "max_turns": 20,
+      "deep_audit": { "model": "sonnet", "max_budget_usd": 1.5, "max_turns": 25 }
+    },
+    "openai": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "high"
+    }
+  },
+  "B": {
+    "description": "Maintenance repos",
+    "layers": {
+      "layer1": { "enabled": true, "schedule": "pull_request" },
+      "layer2": { "enabled": false, "schedule": null },
+      "layer3": { "enabled": true, "schedule": "monthly" },
+      "layer4": { "enabled": false, "schedule": null },
+      "layer5": { "enabled": false, "schedule": null }
+    },
+    "claude": {
+      "model": "sonnet",
+      "max_budget_usd": 0.6,
+      "max_turns": 15,
+      "deep_audit": { "model": "sonnet", "max_budget_usd": 1.0, "max_turns": 20 }
+    },
+    "openai": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium"
+    }
+  }
+}

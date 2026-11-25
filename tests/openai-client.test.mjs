@@ -1,0 +1,314 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  sanitizeAndTruncateDiff,
+  truncateUtf8,
+  extractOutputText,
+  extractUsage,
+  callResponsesApi,
+  parseRetryAfter,
+  OpenAIRefusalError,
+  OpenAIApiError,
+  DEFAULT_ENDPOINT,
+} from '../scripts/lib/openai-client.mjs';
+
+const SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['ok'],
+  properties: { ok: { type: 'boolean' } },
+};
+
+function section(file, body = '+hello\n') {
+  return `diff --git a/${file} b/${file}\nindex 111..222 100644\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${body}`;
+}
+
+function jsonResponse(status, data, headers = {}) {
+  return new Response(typeof data === 'string' ? data : JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+function mockFetch(responses) {
+  const calls = [];
+  const queue = [...responses];
+  const impl = async (url, init) => {
+    calls.push({ url, init, body: init?.body ? JSON.parse(init.body) : null });
+    const next = queue.shift();
+    if (!next) throw new Error('mockFetch: no more responses');
+    if (next instanceof Error) throw next;
+    return typeof next === 'function' ? next() : next;
+  };
+  return { impl, calls };
+}
+
+const okData = (obj = { ok: true }, extra = {}) => ({
+  id: 'resp_123',
+  model: 'gpt-6.2-sol',
+  output_text: JSON.stringify(obj),
+  usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 400 }, output_tokens: 50, total_tokens: 1050 },
+  ...extra,
+});
+
+const baseOpts = (fetchImpl, extra = {}) => ({
+  apiKey: 'test-key',
+  model: 'gpt-6.2-sol',
+  reasoningEffort: 'high',
+  instructions: 'You are an auditor.',
+  input: 'diff here',
+  schema: SCHEMA,
+  schemaName: 'layer1_audit',
+  fetchImpl,
+  sleepImpl: async () => {},
+  ...extra,
+});
+
+describe('sanitizeAndTruncateDiff', () => {
+  test('strips lockfiles, dist/, build/, *.min.js, *.map sections and keeps source', () => {
+    const diff = [
+      section('src/app.js', '+const a = 1;\n'),
+      section('package-lock.json'),
+      section('pnpm-lock.yaml'),
+      section('yarn.lock'),
+      section('bun.lockb'),
+      section('dist/bundle.js'),
+      section('packages/web/build/index.js'),
+      section('public/vendor.min.js'),
+      section('public/site.min.css'),
+      section('src/app.js.map'),
+      section('tests/app.test.js', '+test();\n'),
+    ].join('');
+    const r = sanitizeAndTruncateDiff(diff);
+    assert.match(r.text, /src\/app\.js/);
+    assert.match(r.text, /tests\/app\.test\.js/);
+    for (const f of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'dist/bundle.js', 'vendor.min.js', 'site.min.css', 'app.js.map', 'build/index.js']) {
+      assert.ok(!r.text.includes(f), `${f} should be stripped`);
+    }
+    assert.deepEqual(r.excludedFiles.sort(), [
+      'bun.lockb', 'dist/bundle.js', 'package-lock.json', 'packages/web/build/index.js',
+      'pnpm-lock.yaml', 'public/site.min.css', 'public/vendor.min.js', 'src/app.js.map', 'yarn.lock',
+    ]);
+    assert.equal(r.truncated, false);
+    assert.equal(r.finalBytes, Buffer.byteLength(r.text));
+    assert.equal(r.originalBytes, Buffer.byteLength(diff));
+  });
+
+  test('does not strip look-alike source paths (distribution.js, rebuild/)', () => {
+    const diff = section('src/distribution.js') + section('src/rebuild/x.js') + section('src/lockable.js');
+    const r = sanitizeAndTruncateDiff(diff);
+    assert.deepEqual(r.excludedFiles, []);
+    assert.equal(r.text, diff);
+  });
+
+  test('a rename out of build/ into src/ is not hidden', () => {
+    const diff = 'diff --git a/build/x.js b/src/x.js\nsimilarity index 90%\nrename from build/x.js\nrename to src/x.js\n';
+    const r = sanitizeAndTruncateDiff(diff);
+    assert.deepEqual(r.excludedFiles, []);
+    assert.match(r.text, /rename to src\/x\.js/);
+  });
+
+  test('deleted lockfile (+++ /dev/null) is still excluded', () => {
+    const diff = 'diff --git a/yarn.lock b/yarn.lock\ndeleted file mode 100644\n--- a/yarn.lock\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n';
+    assert.deepEqual(sanitizeAndTruncateDiff(diff).excludedFiles, ['yarn.lock']);
+  });
+
+  test('caps at 60 KB with truncation notice on a UTF-8 boundary', () => {
+    const big = section('src/i18n.js', `+${'日本語テキスト🎉'.repeat(5000)}\n`);
+    assert.ok(Buffer.byteLength(big) > 61440);
+    const r = sanitizeAndTruncateDiff(big);
+    assert.equal(r.truncated, true);
+    assert.ok(r.finalBytes <= 61440, `finalBytes ${r.finalBytes}`);
+    assert.ok(r.text.endsWith('\n...[TRUNCATED_TO_60KB]'));
+    assert.ok(!r.text.includes('�'), 'no replacement chars from split multibyte sequences');
+    assert.equal(Buffer.from(r.text, 'utf8').toString('utf8'), r.text, 'round-trips as valid UTF-8');
+    assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(r.text), 'no lone high surrogate');
+  });
+
+  test('custom maxBytes and exact-boundary input is not truncated', () => {
+    const text = 'a'.repeat(100);
+    assert.equal(sanitizeAndTruncateDiff(text, { maxBytes: 100 }).truncated, false);
+    const r = sanitizeAndTruncateDiff(text, { maxBytes: 50 });
+    assert.equal(r.truncated, true);
+    assert.ok(r.finalBytes <= 50);
+  });
+
+  test('truncateUtf8 never splits a 4-byte emoji', () => {
+    const s = 'ab🎉';
+    assert.equal(truncateUtf8(s, 3), 'ab');
+    assert.equal(truncateUtf8(s, 5), 'ab');
+    assert.equal(truncateUtf8(s, 6), 'ab🎉');
+  });
+
+  test('handles null / empty input', () => {
+    const r = sanitizeAndTruncateDiff(null);
+    assert.deepEqual(r, { text: '', truncated: false, excludedFiles: [], originalBytes: 0, finalBytes: 0 });
+  });
+});
+
+describe('extractOutputText', () => {
+  test('prefers top-level output_text', () => {
+    assert.equal(extractOutputText({ output_text: '{"a":1}', output: [] }), '{"a":1}');
+  });
+
+  test('falls back to output[].content[] output_text parts (skipping reasoning items)', () => {
+    const data = {
+      output_text: '   ',
+      output: [
+        { type: 'reasoning', summary: [] },
+        { type: 'message', content: [{ type: 'output_text', text: '{"a":' }, { type: 'output_text', text: '1}' }] },
+      ],
+    };
+    assert.equal(extractOutputText(data), '{"a":1}');
+  });
+
+  test('throws OpenAIRefusalError on refusal content', () => {
+    const data = { output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'I cannot help' }] }] };
+    assert.throws(() => extractOutputText(data), (err) => err instanceof OpenAIRefusalError && /I cannot help/.test(err.message));
+  });
+
+  test('throws descriptive error when no text exists', () => {
+    assert.throws(() => extractOutputText({ output: [] }), /no output_text/);
+    assert.throws(() => extractOutputText(null), /no output_text/);
+    assert.throws(
+      () => extractOutputText({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] }),
+      /incomplete.*max_output_tokens/,
+    );
+  });
+});
+
+describe('extractUsage', () => {
+  test('reads input_tokens_details.cached_tokens', () => {
+    assert.deepEqual(extractUsage(okData()), { input_tokens: 1000, cached_tokens: 400, output_tokens: 50, total_tokens: 1050 });
+  });
+  test('falls back to usage.cached_tokens and defaults to 0', () => {
+    assert.deepEqual(extractUsage({ usage: { input_tokens: 10, cached_tokens: 3, output_tokens: 2 } }), { input_tokens: 10, cached_tokens: 3, output_tokens: 2, total_tokens: 12 });
+    assert.deepEqual(extractUsage({}), { input_tokens: 0, cached_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  });
+});
+
+describe('callResponsesApi', () => {
+  test('sends the Responses API contract and returns parsed output', async () => {
+    const { impl, calls } = mockFetch([jsonResponse(200, okData({ ok: true }))]);
+    const r = await callResponsesApi(baseOpts(impl, { extraBody: { store: false } }));
+    assert.deepEqual(r.parsed, { ok: true });
+    assert.equal(r.rawText, '{"ok":true}');
+    assert.equal(r.model, 'gpt-6.2-sol');
+    assert.equal(r.responseId, 'resp_123');
+    assert.deepEqual(r.usage, { input_tokens: 1000, cached_tokens: 400, output_tokens: 50, total_tokens: 1050 });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, DEFAULT_ENDPOINT);
+    assert.equal(DEFAULT_ENDPOINT, 'https://api.openai.com/v1/responses');
+    assert.equal(calls[0].init.method, 'POST');
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer test-key');
+    const body = calls[0].body;
+    assert.equal(body.model, 'gpt-6.2-sol');
+    assert.deepEqual(body.reasoning, { effort: 'high' });
+    assert.equal(body.instructions, 'You are an auditor.');
+    assert.equal(body.input, 'diff here');
+    assert.equal(body.store, false);
+    assert.deepEqual(body.text, { format: { type: 'json_schema', name: 'layer1_audit', strict: true, schema: SCHEMA } });
+    assert.ok(!('temperature' in body) && !('top_p' in body));
+  });
+
+  test('parses output[] fallback when output_text is absent', async () => {
+    const data = { id: 'r', output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":false}' }] }] };
+    const { impl } = mockFetch([jsonResponse(200, data)]);
+    const r = await callResponsesApi(baseOpts(impl, { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' }));
+    assert.deepEqual(r.parsed, { ok: false });
+    assert.equal(r.model, 'gpt-6.2-astra');
+  });
+
+  test('rejects temperature / top_p in options or extraBody without calling fetch', async () => {
+    const { impl, calls } = mockFetch([]);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { temperature: 0.2 })), /temperature/);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { top_p: 1 })), /top_p/);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { extraBody: { temperature: 0 } })), /temperature/);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { extraBody: { top_p: 0.9 } })), /top_p/);
+    assert.equal(calls.length, 0);
+  });
+
+  test('validates model, reasoningEffort, schema and api key', async () => {
+    const { impl, calls } = mockFetch([]);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { model: 'gpt-4o' })), /model must be one of/);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { reasoningEffort: 'low' })), /reasoningEffort/);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { schema: null })), /schema/);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { apiKey: '', env: {} })), /OPENAI_API_KEY/);
+    assert.equal(calls.length, 0);
+  });
+
+  test('retries 429 honoring Retry-After, then succeeds', async () => {
+    const sleeps = [];
+    const { impl, calls } = mockFetch([
+      jsonResponse(429, { error: 'rate' }, { 'retry-after': '7' }),
+      jsonResponse(200, okData()),
+    ]);
+    const r = await callResponsesApi(baseOpts(impl, { sleepImpl: async (ms) => sleeps.push(ms) }));
+    assert.deepEqual(r.parsed, { ok: true });
+    assert.equal(calls.length, 2);
+    assert.deepEqual(sleeps, [7000]);
+  });
+
+  test('retries 5xx and network errors with exponential backoff', async () => {
+    const sleeps = [];
+    const { impl, calls } = mockFetch([
+      jsonResponse(500, 'oops'),
+      new TypeError('fetch failed'),
+      jsonResponse(503, 'unavailable'),
+      jsonResponse(200, okData()),
+    ]);
+    const r = await callResponsesApi(baseOpts(impl, { sleepImpl: async (ms) => sleeps.push(ms), baseDelayMs: 100 }));
+    assert.deepEqual(r.parsed, { ok: true });
+    assert.equal(calls.length, 4);
+    assert.deepEqual(sleeps, [100, 200, 400]);
+  });
+
+  test('gives up after maxRetries and surfaces last error', async () => {
+    const { impl, calls } = mockFetch([jsonResponse(502, 'a'), jsonResponse(502, 'b'), jsonResponse(502, 'c')]);
+    await assert.rejects(
+      callResponsesApi(baseOpts(impl, { maxRetries: 2 })),
+      (err) => err instanceof OpenAIApiError && err.status === 502 && err.retryable === true,
+    );
+    assert.equal(calls.length, 3);
+  });
+
+  for (const status of [400, 401, 403]) {
+    test(`does not retry HTTP ${status}`, async () => {
+      const sleeps = [];
+      const { impl, calls } = mockFetch([jsonResponse(status, { error: { code: 'PERMISSION_DENIED' } }), jsonResponse(200, okData())]);
+      await assert.rejects(
+        callResponsesApi(baseOpts(impl, { sleepImpl: async (ms) => sleeps.push(ms) })),
+        (err) => err instanceof OpenAIApiError && err.status === status && err.retryable === false,
+      );
+      assert.equal(calls.length, 1);
+      assert.deepEqual(sleeps, []);
+    });
+  }
+
+  test('refusal is surfaced and not retried', async () => {
+    const data = { output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }] };
+    const { impl, calls } = mockFetch([jsonResponse(200, data)]);
+    await assert.rejects(callResponsesApi(baseOpts(impl)), OpenAIRefusalError);
+    assert.equal(calls.length, 1);
+  });
+
+  test('invalid JSON output_text throws a descriptive error', async () => {
+    const { impl } = mockFetch([jsonResponse(200, { output_text: 'not json' })]);
+    await assert.rejects(callResponsesApi(baseOpts(impl)), /not valid JSON/);
+  });
+
+  test('reads API key from injected env', async () => {
+    const { impl, calls } = mockFetch([jsonResponse(200, okData())]);
+    await callResponsesApi(baseOpts(impl, { apiKey: undefined, env: { OPENAI_API_KEY: 'env-key' } }));
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer env-key');
+  });
+});
+
+test('parseRetryAfter handles seconds, HTTP dates and garbage', () => {
+  assert.equal(parseRetryAfter('3'), 3000);
+  assert.equal(parseRetryAfter('1.5'), 1500);
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  assert.equal(parseRetryAfter('Thu, 01 Jan 2026 00:00:10 GMT', now), 10000);
+  assert.equal(parseRetryAfter('soon'), null);
+  assert.equal(parseRetryAfter(null), null);
+});
