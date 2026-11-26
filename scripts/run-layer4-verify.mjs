@@ -42,7 +42,7 @@ export const LOCKFILE_RE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\
 /** CI / GitHub configuration (workflows, composite actions, CODEOWNERS, dependabot, ...). */
 export const CI_CONFIG_RE = /^\.github\//i;
 /** Agent contracts & agent settings: editing them could weaken this very gate. */
-export const CONTRACT_RE = /(^|\/)(CLAUDE\.md|AGENTS\.md)$|^PRODUCT\.md$|^\.claude\//i;
+export const CONTRACT_RE = /(^|\/)(CLAUDE\.md|AGENTS\.md|PRODUCT\.md)$|^\.claude\//i;
 /** Built-in forbidden globs applied even when the child CLAUDE.md lists none (defense in depth). */
 export const BUILTIN_FORBIDDEN_GLOBS = Object.freeze([
   '**/.env',
@@ -493,6 +493,31 @@ async function postComment({ body, repo, number, dryRun, env, fetchImpl, apiBase
 // Phases
 // ---------------------------------------------------------------------------
 
+export const TRUSTED_AUTHOR_ASSOCIATIONS = Object.freeze(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+/**
+ * True unless the triggering Issue was opened by an untrusted author. Pull-request events and
+ * synthetic fixtures without `author_association` are treated as trusted.
+ */
+export function isTrustedIssueAuthor(event) {
+  if (!isPlainObject(event) || event.pull_request || !isPlainObject(event.issue)) return true;
+  const assoc = event.issue.author_association;
+  if (typeof assoc !== 'string' || !assoc.trim()) return true;
+  return TRUSTED_AUTHOR_ASSOCIATIONS.includes(assoc.trim().toUpperCase());
+}
+
+/**
+ * Read a child contract: `<workspace>/.github/autopilot/<name>` first, then `<workspace>/<name>`.
+ * Returns null when neither exists.
+ */
+export async function readWorkspaceContract(workspace, name, readFileImpl = readFile) {
+  for (const rel of [path.join('.github', 'autopilot', name), name]) {
+    const text = await readOptional(path.join(workspace, rel), readFileImpl);
+    if (text !== null && text !== undefined) return text;
+  }
+  return null;
+}
+
 /** Read title/body/number of the triggering Issue or PR from the event payload. */
 export function extractProblemFromEvent(event) {
   const item = isPlainObject(event?.issue) ? event.issue : isPlainObject(event?.pull_request) ? event.pull_request : null;
@@ -532,14 +557,16 @@ export async function runPrepare(options = {}) {
     tier, runtime, repo = null, workspace = process.cwd(), event = null, overrides = {},
     claudeMdOut = null, problemOut = null, promptOut = null, claudeMdSource = null,
     tiersData: tiersInput, tiersPath = DEFAULT_TIERS_PATH, fixPromptPath = DEFAULT_FIX_PROMPT_PATH,
-    readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir,
+    readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir, logger = console,
   } = options;
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
   const tierCfg = resolveTierConfig(tiersData, tier, 'layer4');
   // PR runs pass the trusted base-branch CLAUDE.md (`claudeMdSource`) so an untrusted PR head
   // cannot weaken security_critical_paths or swap the test / install commands.
-  const claudeMd = (await readOptional(claudeMdSource || path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
-  const cfg = extractAutopilotConfigFromClaudeMd(claudeMd, { runtime });
+  const claudeMd = (claudeMdSource
+    ? await readOptional(claudeMdSource, readFileImpl)
+    : await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
+  const cfg =extractAutopilotConfigFromClaudeMd(claudeMd, { runtime });
   for (const [input, key] of [['typecheck_cmd', 'typecheck'], ['test_cmd', 'test']]) {
     const v = overrides[input];
     if (typeof v === 'string' && v.trim()) cfg[key] = v.trim();
@@ -552,10 +579,15 @@ export async function runPrepare(options = {}) {
   const problem = extractProblemFromEvent(event);
   const allowedTools = buildClaudeAllowedTools({ test: cfg.test, test_single: cfg.test_single, typecheck: cfg.typecheck });
   if (/Bash\((?:\S+\/)?git(\s|\))/.test(allowedTools)) throw new Error('git must never be granted to Claude in Layer 4');
+  const trustedAuthor = isTrustedIssueAuthor(event);
+  if (!trustedAuthor) {
+    logger.warn?.(`::warning::layer4: issue author_association "${String(event?.issue?.author_association ?? '').slice(0, 40)}" is not OWNER/MEMBER/COLLABORATOR; skipping the AI fix.`);
+  }
+  const run = tierCfg.enabled && trustedAuthor;
 
   await writeOut(claudeMdOut, claudeMd, writeFileImpl, mkdirImpl);
   await writeOut(problemOut, problem.text, writeFileImpl, mkdirImpl);
-  if (tierCfg.enabled) {
+  if (run) {
     const instructions = await readFileImpl(fixPromptPath, 'utf8');
     await writeOut(promptOut, buildClaudeFixPrompt({
       instructions, repo, tier, runtime: cfg.runtime, kind: problem.kind, number: problem.number, problem: problem.text,
@@ -563,10 +595,10 @@ export async function runPrepare(options = {}) {
     }), writeFileImpl, mkdirImpl);
   }
   return {
-    run: tierCfg.enabled,
+    run,
     tierConfig: tierCfg,
     outputs: {
-      run: tierCfg.enabled,
+      run,
       install_cmd: cfg.install ?? '',
       typecheck_cmd: cfg.typecheck ?? '',
       test_cmd: cfg.test,
@@ -644,7 +676,7 @@ export async function runLayer4Verify(options = {}) {
   await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
 
   // 1. Mechanical gate (baseline CLAUDE.md snapshot from before Claude ran).
-  const claudeMd = claudeMdInput ?? (await readOptional(claudeMdPath, readFileImpl)) ?? (await readOptional(path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
+  const claudeMd = claudeMdInput ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null) ?? (await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
   const securityPaths = extractSecurityCriticalPaths(claudeMd);
   // Fail closed when the change set cannot be enumerated: nothing is approved, but the
   // rejection is still reported on the Issue / PR.
@@ -695,6 +727,10 @@ export async function runLayer4Verify(options = {}) {
         logger.warn?.(`::warning::layer4: changed file(s) excluded from OpenAI re-audit: ${unreviewedFiles.join(', ')}; rejecting without an OpenAI call.`);
         throw Object.assign(new Error('unreviewed files'), { code: 'UNREVIEWED_FILES' });
       }
+      if (san.truncated) {
+        logger.warn?.('::warning::layer4: fix diff exceeded 60 KB limit (truncated); rejecting without an OpenAI call.');
+        throw Object.assign(new Error('diff truncated'), { code: 'DIFF_TRUNCATED' });
+      }
       const problem = problemInput ?? (await readOptional(problemPath, readFileImpl)) ?? '';
       const claudeSummary = extractClaudeSummary(await readOptional(claudeRawPath, readFileImpl));
       const input = buildVerifyInput({ repo, number, kind, problem, diff: san.text, truncated: san.truncated, excludedFiles: san.excludedFiles, changedFiles, testsPassed, claudeSummary });
@@ -704,7 +740,7 @@ export async function runLayer4Verify(options = {}) {
       if (mockData !== undefined) {
         source = 'mock';
         response = parseMockOpenAi(mockData, model);
-      } else if (dryRun && !apiKey) {
+      } else if (dryRun) {
         source = 'synthetic';
         response = { parsed: buildSyntheticVerdict(), usage: extractUsage({}), model };
       } else {
@@ -732,7 +768,7 @@ export async function runLayer4Verify(options = {}) {
       await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
       verdict = normalizeVerdict(response.parsed);
     } catch (err) {
-      if (err?.code !== 'UNREVIEWED_FILES') {
+      if (err?.code !== 'UNREVIEWED_FILES' && err?.code !== 'DIFF_TRUNCATED') {
         openaiError = String(err?.message ?? err).slice(0, 500);
         logger.warn?.(`::warning::layer4: OpenAI re-audit failed: ${openaiError}`);
       }
@@ -750,7 +786,7 @@ export async function runLayer4Verify(options = {}) {
     unreviewedFiles: diffInfo.unreviewedFiles,
     enumerationError,
   });
-  const skippedAudit = !mechanicalOk || diffInfo.unreviewedFiles.length > 0;
+  const skippedAudit = !mechanicalOk || diffInfo.unreviewedFiles.length > 0 || diffInfo.truncated;
   const result = {
     approved,
     reasons: skippedAudit ? reasons.filter((r) => r !== 'OpenAI re-audit was not run') : reasons,
@@ -794,7 +830,11 @@ export async function runReportPr(options = {}) {
  */
 export async function runPreTestGate(options = {}) {
   const { workspace = process.cwd(), claudeMdPath = null, claudeMdText, porcelainText, execImpl = defaultExec, readFileImpl = readFile, logger = console } = options;
-  const claudeMd = claudeMdText ?? (await readOptional(claudeMdPath, readFileImpl)) ?? '';
+  // Standalone use (no snapshot supplied): discover .github/autopilot/CLAUDE.md, then root CLAUDE.md.
+  const claudeMd = claudeMdText
+    ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null)
+    ?? (await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl))
+    ?? '';
   let porcelain = porcelainText;
   if (porcelain === undefined || porcelain === null) {
     try {
@@ -884,7 +924,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       claudeMdOut: values['claude-md'], problemOut: values.problem, promptOut: values['prompt-out'],
       claudeMdSource: values['claude-md-source'] || null,
     });
-    if (!res.run) logger.log(`::notice::Layer 4 is disabled for tier ${values.tier}; skipping.`);
+    if (!res.run) logger.log(res.tierConfig.enabled ? '::notice::Layer 4 skipped: the Issue author is not an OWNER / MEMBER / COLLABORATOR.' : `::notice::Layer 4 is disabled for tier ${values.tier}; skipping.`);
     logger.log(`layer4 prepare: run=${res.run} security_critical_paths=${res.securityPaths.length} allowed_tools=${res.outputs.claude_allowed_tools}`);
     await emitOutputs(res.outputs, githubOutput, deps.appendFileImpl);
     return res;

@@ -31,6 +31,7 @@ import {
   MAX_COMMENT_CHARS,
 } from './lib/github-comment.mjs';
 import { sanitizeText } from './run-layer1-audit.mjs';
+import { extractSecurityCriticalPaths, matchesGlob } from './run-layer4-verify.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_TIERS_PATH = path.join(ROOT, 'config', 'tiers.json');
@@ -192,17 +193,26 @@ export function parseMockOpenAi(data, fallbackModel) {
 
 const SENSITIVE_RE = /(^|\/)(\.env(\.[^/]*)?|\.npmrc|\.pypirc|id_(rsa|ed25519|ecdsa)[^/]*|credentials[^/]*\.json|[^/]*\.(pem|key|p12|pfx|jks|keystore|crt))$/i;
 const SKIP_RE = /(^|\/)(node_modules|vendor|dist|build|coverage|\.git)\/|(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|go\.sum|Cargo\.lock)$|\.(min\.js|map|png|jpe?g|gif|webp|ico|svg|pdf|zip|gz|woff2?|ttf|lock)$/i;
-const CONFIG_RE = /^(\.github\/workflows\/[^/]+\.ya?ml|package\.json|pyproject\.toml|setup\.cfg|requirements[^/]*\.txt|go\.mod|Cargo\.toml|Dockerfile|docker-compose[^/]*\.ya?ml|CLAUDE\.md|PRODUCT\.md|SECURITY\.md|AGENTS\.md|\.github\/dependabot\.ya?ml|config\/[^/]+\.(json|ya?ml|toml))$/i;
+const CONFIG_RE = /^(\.github\/workflows\/[^/]+\.ya?ml|\.github\/dependabot\.ya?ml|\.github\/autopilot\/(CLAUDE|PRODUCT)\.md|(.*\/)?(package\.json|pyproject\.toml|setup\.cfg|requirements[^/]*\.txt|go\.mod|Cargo\.toml|wrangler\.toml|wrangler\.jsonc?|Dockerfile|docker-compose[^/]*\.ya?ml)|(CLAUDE|PRODUCT|SECURITY|AGENTS)\.md|config\/[^/]+\.(json|ya?ml|toml))$/i;
 const SECURITY_SRC_RE = /(auth|security|permission|access|session|token|crypto|middleware|polic(y|ies)|acl|rbac|login|admin|secret|guard|sanitiz|validat)/i;
+const ENTRYPOINT_RE = /(^|\/)(index|main|cli|server|app|router|routes)\.(?:[cm]?[jt]sx?|py|go|rs)$/i;
 
-/** Pick and order the files worth sending: config & workflows, then docs, then security-critical source. */
-export function selectContextFiles(trackedFiles) {
+/**
+ * Pick and order the files worth sending: config & workflows, docs, child-declared security-critical
+ * paths, heuristic security source, then source entrypoints.
+ */
+export function selectContextFiles(trackedFiles, { securityCriticalGlobs = [] } = {}) {
   const usable = trackedFiles.filter((p) => p && !SENSITIVE_RE.test(p) && !SKIP_RE.test(p));
   const config = usable.filter((p) => CONFIG_RE.test(p));
   const docs = usable.filter((p) => DOC_PATH_RE.test(p));
   const taken = new Set([...config, ...docs]);
+  const globs = Array.isArray(securityCriticalGlobs) ? securityCriticalGlobs.filter((g) => typeof g === 'string' && g) : [];
+  const critical = globs.length ? usable.filter((p) => !taken.has(p) && globs.some((g) => matchesGlob(p, g))) : [];
+  for (const p of critical) taken.add(p);
   const security = usable.filter((p) => !taken.has(p) && SECURITY_SRC_RE.test(p));
-  return { config, docs, security };
+  for (const p of security) taken.add(p);
+  const entrypoints = usable.filter((p) => !taken.has(p) && ENTRYPOINT_RE.test(p));
+  return { config, docs, critical, security, entrypoints };
 }
 
 /** Build the untrusted-data input for the OpenAI audit from the checked-out child repository. */
@@ -239,11 +249,22 @@ export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier
   } catch {
     commits = '(git log unavailable)';
   }
-  const { config, docs, security } = selectContextFiles(tracked);
+  // Child contract: .github/autopilot/CLAUDE.md preferred, root CLAUDE.md fallback.
+  let claudeMdText = '';
+  for (const rel of ['.github/autopilot/CLAUDE.md', 'CLAUDE.md']) {
+    if (!tracked.includes(rel)) continue;
+    if (!(await isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl, realpathImpl }))) continue;
+    try {
+      claudeMdText = await readFileImpl(path.join(cwd, rel), 'utf8');
+      break;
+    } catch { /* try the fallback */ }
+  }
+  const securityCriticalGlobs = extractSecurityCriticalPaths(claudeMdText);
+  const { config, docs, critical = [], security, entrypoints = [] } = selectContextFiles(tracked, { securityCriticalGlobs });
   const sections = [];
   let budget = MAX_CONTEXT_FILE_BYTES;
   const included = [];
-  for (const rel of [...config, ...docs, ...security]) {
+  for (const rel of [...config, ...docs, ...critical, ...security, ...entrypoints]) {
     if (budget <= 0) break;
     if (!(await isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl, realpathImpl }))) continue;
     let content;
@@ -294,10 +315,30 @@ export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier
  * bodies of open Issues (pull requests are ignored).
  * @returns {{ fresh: object[], suppressed: object[], knownFingerprints: string[] }}
  */
-export function deduplicateFindingsAgainstOpenIssues(findings, openIssues = []) {
+export const TRUSTED_AUDIT_BOT_LOGINS = Object.freeze(['github-actions[bot]', 'app/github-actions']);
+export const TRUSTED_AUDIT_ASSOCIATIONS = Object.freeze(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+/**
+ * True when an Issue may contribute `<!-- finding:slug -->` suppression markers: authored by the
+ * GitHub Actions bot or by an OWNER/MEMBER/COLLABORATOR. Minimal fixtures with neither `user` nor
+ * `author_association` are trusted unless `requireAuthor` is set (used for live GitHub data).
+ */
+export function isTrustedAuditIssue(issue, { requireAuthor = false } = {}) {
+  if (!isPlainObject(issue) || issue.pull_request) return false;
+  const hasUser = isPlainObject(issue.user);
+  const assoc = typeof issue.author_association === 'string' ? issue.author_association.trim().toUpperCase() : '';
+  if (!hasUser && !assoc) return !requireAuthor && issue.user === undefined && issue.author_association === undefined;
+  // The bot exception needs BOTH the exact bot login and `user.type === 'Bot'` (a `User` account cannot satisfy it).
+  if (hasUser
+    && TRUSTED_AUDIT_BOT_LOGINS.includes(String(issue.user.login ?? '').toLowerCase())
+    && String(issue.user.type ?? '').toLowerCase() === 'bot') return true;
+  return TRUSTED_AUDIT_ASSOCIATIONS.includes(assoc);
+}
+
+export function deduplicateFindingsAgainstOpenIssues(findings, openIssues = [], { requireAuthor = false } = {}) {
   const known = new Map();
   for (const issue of Array.isArray(openIssues) ? openIssues : []) {
-    if (!isPlainObject(issue) || issue.pull_request) continue;
+    if (!isTrustedAuditIssue(issue, { requireAuthor })) continue;
     for (const fp of extractFindingFingerprints(issue.body)) if (!known.has(fp)) known.set(fp, issue.number ?? null);
   }
   const fresh = [];
@@ -345,7 +386,8 @@ export function formatFindingsMarkdown(findings) {
  * `findOpenIssueByMarker` / `hasMarker` require); each finding carries `<!-- finding:<fp> -->`.
  */
 export function formatWeeklyAuditIssueBody(audit, meta = {}) {
-  const { weekKey = isoWeekKey(), findings = audit?.findings ?? [], suppressed = [], tier = null, model = null, reasoningEffort = null, runUrl = null, dryRun = false } = meta;
+  const { weekKey = isoWeekKey(), findings = audit?.findings ?? [], suppressed = [], tier = null, model = null, reasoningEffort = null, runUrl = null, dryRun = false, includedCount = null, trackedCount = null } = meta;
+  const coverage = Number.isInteger(includedCount) && Number.isInteger(trackedCount) ? ` · audited ${includedCount}/${trackedCount} tracked files` : '';
   const counts = SEVERITIES.map((s) => [s, findings.filter((f) => f.severity === s).length]).filter(([, n]) => n > 0);
   const lines = [
     weeklyIssueMarker(weekKey),
@@ -366,7 +408,7 @@ export function formatWeeklyAuditIssueBody(audit, meta = {}) {
     '',
     '---',
     `<sub>repo-autopilot Layer 3 · tier ${sanitizeText(tier ?? '?', { inline: true })} · ${sanitizeText(model ?? '?', { inline: true })} (reasoning: ${sanitizeText(reasoningEffort ?? '?', { inline: true })})` +
-      ` · documentation drift targets: ${driftCount}${runUrl ? ` · [workflow run](${runUrl})` : ''}. ` +
+      `${coverage} · documentation drift targets: ${driftCount}${runUrl ? ` · [workflow run](${runUrl})` : ''}. ` +
       'Findings are deduplicated by fingerprint against open `ai-weekly-audit` Issues; close an Issue once its findings are fixed.</sub>',
   );
   return buildMarkedComment(weeklyIssueMarker(weekKey), lines.join('\n'));
@@ -726,7 +768,9 @@ export async function runLayer3Audit(options = {}) {
   if (!tierCfg.enabled) return skip(`layer3 disabled for tier ${tier}`);
   if (!shouldRunForSchedule(tierCfg.schedule, { eventName, now })) return skip(`tier ${tier} layer3 schedule is ${tierCfg.schedule}; not due this week`);
 
-  const input = contextInput !== undefined ? contextInput : (await buildAuditContext({ cwd: workspace, repo, tier, execImpl, readFileImpl, lstatImpl, realpathImpl })).input;
+  let ctx = null;
+  if (contextInput === undefined) ctx = await buildAuditContext({ cwd: workspace, repo, tier, execImpl, readFileImpl, lstatImpl, realpathImpl });
+  const input = contextInput !== undefined ? contextInput : ctx.input;
 
   const apiKey = env?.OPENAI_API_KEY || '';
   const mockData = mockOpenaiJson !== undefined
@@ -737,7 +781,7 @@ export async function runLayer3Audit(options = {}) {
   if (mockData !== undefined) {
     source = 'mock';
     response = parseMockOpenAi(mockData, tierCfg.openai.model);
-  } else if (dryRun && !apiKey) {
+  } else if (dryRun) {
     source = 'synthetic';
     response = { parsed: buildSyntheticAudit(), usage: extractUsage({}), model: tierCfg.openai.model };
   } else {
@@ -786,7 +830,13 @@ export async function runLayer3Audit(options = {}) {
     token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '',
     dryRun,
     mockOpenIssues,
-    meta: { tier, model: usageRecord.model, reasoningEffort: tierCfg.openai.reasoningEffort, runUrl },
+    meta: {
+      tier,
+      model: usageRecord.model,
+      reasoningEffort: tierCfg.openai.reasoningEffort,
+      runUrl,
+      ...(ctx ? { includedCount: ctx.includedFiles.length, trackedCount: ctx.trackedCount } : {}),
+    },
     now,
     fetchImpl,
     apiBaseUrl,

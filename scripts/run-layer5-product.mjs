@@ -27,6 +27,8 @@ import {
   findUnreviewedFiles,
   extractClaudeSummary,
   extractProblemFromEvent,
+  isTrustedIssueAuthor,
+  readWorkspaceContract,
   runPreTestGate,
   runSnapshot,
   buildChangeManifest,
@@ -106,6 +108,10 @@ export function parseProductMdContract(markdown) {
     feature_flag_default: (str('feature_flag_default') ?? 'off').toLowerCase(),
     // TODO / placeholder template bullets never enter the policy (or any model prompt).
     nonGoals: extractStrictNonGoals(markdown).filter((g) => !isPlaceholderNonGoal(g)),
+    // Explicit banned terms (```autopilot `forbidden_terms:` list); placeholders are ignored.
+    forbiddenTerms: Array.isArray(raw.forbidden_terms)
+      ? [...new Set(raw.forbidden_terms.filter((t) => typeof t === 'string' && !isPlaceholder(t) && !isPlaceholderNonGoal(t)).map((t) => t.trim()))]
+      : [],
   };
 }
 
@@ -138,7 +144,11 @@ export function featureFlagPatternToRegExp(pattern) {
 // Strict Non-Goals enforcement
 // ---------------------------------------------------------------------------
 
-const normalizePhrase = (s) => String(s ?? '').toLowerCase().replace(/[`*_"“”'’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+// Unicode-aware: letters/digits of any script survive (e.g. 課金, テレメトリ); everything else collapses to a space.
+const normalizePhrase = (s) => String(s ?? '').toLowerCase().replace(/[`*_"“”'’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const hasNonAscii = (p) => /[^\x00-\x7f]/.test(p);
+/** Space-delimited word match for ASCII phrases; plain substring for non-ASCII phrases (CJK has no word spaces). */
+const phraseInHaystack = (hay, phrase) => (hasNonAscii(phrase) ? hay.includes(phrase) : hay.includes(` ${phrase} `));
 
 /** A non-goal bullet that is still template placeholder text (never used for phrase matching). */
 export function isPlaceholderNonGoal(bullet) {
@@ -147,8 +157,14 @@ export function isPlaceholderNonGoal(bullet) {
 }
 
 const NON_GOAL_LEAD = /^\s*(never|no|do not|don't|dont|must not|we will not|we won't|avoid)\s+(ever\s+)?/i;
-const NON_GOAL_VERB = /^\s*(change|changing|add|adding|introduce|introducing|build|building|ship|shipping|modify|modifying|touch|touching|implement|implementing|create|creating|support|supporting|offer|offering|alter|altering|redesign|redesigning)\s+/i;
-const SUB_ITEM_STOPWORDS = new Set(['any', 'the', 'other', 'more', 'with', 'that', 'this', 'such', 'etc', 'things', 'stuff', 'changes', 'existing', 'features', 'feature']);
+const NON_GOAL_VERB_ALT = '(?:change|changing|add|adding|introduce|introducing|build|building|ship|shipping|modify|modifying|touch|touching|implement|implementing|create|creating|support|supporting|offer|offering|alter|altering|redesign|redesigning|read|reading|write|writing|transmit|transmitting|store|storing|send|sending|save|saving|collect|collecting|expose|exposing|log|logging|make|making|use|using|run|running|call|calling|require|requiring|exceed|exceeding|remove|removing|degrade|degrading)';
+// A leading verb or a comma / conjunction-chained list of verbs ("read, transmit, or store ").
+const NON_GOAL_VERB = new RegExp(`^\\s*(?:${NON_GOAL_VERB_ALT}(?:\\s*,\\s*(?:(?:or|and|nor)\\s+)?${NON_GOAL_VERB_ALT}|\\s+(?:or|and|nor)\\s+${NON_GOAL_VERB_ALT})*)\\s+`, 'i');
+const SUB_ITEM_STOPWORDS = new Set([
+  'any', 'the', 'other', 'more', 'with', 'that', 'this', 'such', 'etc', 'things', 'stuff', 'changes', 'existing', 'features', 'feature',
+  'read', 'write', 'transmit', 'store', 'send', 'save', 'load', 'fetch', 'make', 'call', 'require', 'exceed',
+  'limits', 'limit', 'files', 'file', 'paths', 'path', 'data', 'code', 'status', 'config', 'output', 'input',
+]);
 
 /**
  * Phrases a non-goal bullet forbids: the full bullet minus its "Never / No / Do not" lead, quoted
@@ -157,19 +173,23 @@ const SUB_ITEM_STOPWORDS = new Set(['any', 'the', 'other', 'more', 'with', 'that
  */
 export function nonGoalPhrases(bullet) {
   if (isPlaceholderNonGoal(bullet)) return [];
-  const b = String(bullet).trim().replace(/[.;:!]+\s*$/, '');
-  const strip = (s) => normalizePhrase(String(s).replace(NON_GOAL_LEAD, ''));
+  // Collapse whitespace once up front so the delimiter splits below never rescan long whitespace runs.
+  const b = String(bullet).trim().replace(/\s+/g, ' ').replace(/[.;:!]+\s*$/, '');
+  const strip =(s) => normalizePhrase(String(s).replace(NON_GOAL_LEAD, ''));
   const phrases = [strip(b)];
   for (const m of b.matchAll(/["“`']([^"”`']{3,})["”`']/g)) phrases.push(strip(m[1]));
-  const full = phrases.filter((p) => p.length >= 4 && p.split(' ').length >= 2);
-  // Compound sub-items: strip lead + verb, split on "," / " or " / " and " / "/".
+  // Compound sub-items: strip lead + (compound) verb prefix, split on "," / " or " / " and " / " / ".
+  // A slash without surrounding spaces ("read/write") stays inside one phrase.
   const body = String(b).replace(NON_GOAL_LEAD, '').replace(NON_GOAL_VERB, '');
-  const items = body
-    .split(/,|;|\/|\s+or\s+|\s+and\s+|\s+nor\s+/i)
+  phrases.push(normalizePhrase(body));
+  const full = phrases.filter((p) => (p.length >= 4 && p.split(' ').length >= 2) || (hasNonAscii(p) && !SUB_ITEM_STOPWORDS.has(p)));
+  const isMeaningfulItem = (p) => (p.length >= 4 || hasNonAscii(p)) && !SUB_ITEM_STOPWORDS.has(p);
+  // Standalone single-item subjects count too ("Never add billing." -> "billing").
+  const extracted = body
+    .split(/,|;|\s\/\s|\s(?:or|and|nor)\s/i)
     .map((s) => normalizePhrase(s).replace(/^(or|and|any|the|a|an|new)\s+/, '').trim())
-    .filter((p) => p.length >= 4 && !SUB_ITEM_STOPWORDS.has(p));
-  const compound = items.length >= 2 ? items : [];
-  return [...new Set([...full, ...compound])];
+    .filter(isMeaningfulItem);
+  return [...new Set([...full, ...extracted])];
 }
 
 /**
@@ -177,9 +197,12 @@ export function nonGoalPhrases(bullet) {
  * title / implementation sketch contains a non-placeholder Strict Non-Goal phrase.
  * @returns {{ kept: object[], dropped: { proposal: object, reason: string }[] }}
  */
-export function filterCompliantProposals(proposals, nonGoals = [], { logger = null } = {}) {
+export function filterCompliantProposals(proposals, nonGoals = [], { forbiddenTerms = [], logger = null } = {}) {
   const kept = [];
   const dropped = [];
+  const terms = (Array.isArray(forbiddenTerms) ? forbiddenTerms : [])
+    .map((t) => ({ term: String(t ?? '').trim(), phrase: normalizePhrase(t) }))
+    .filter((t) => t.phrase.length > 0 && !isPlaceholder(t.term));
   const rules = (Array.isArray(nonGoals) ? nonGoals : []).flatMap((g) => nonGoalPhrases(g).map((phrase) => ({ goal: g, phrase })));
   for (const p of Array.isArray(proposals) ? proposals : []) {
     let reason = null;
@@ -188,8 +211,12 @@ export function filterCompliantProposals(proposals, nonGoals = [], { logger = nu
       reason = p.touches_non_goal === true ? 'touches_non_goal is true' : 'touches_non_goal is not an explicit false';
     } else {
       const hay = ` ${normalizePhrase(`${p.title ?? ''} ${p.implementation_sketch ?? ''}`)} `;
-      const hit = rules.find((r) => hay.includes(` ${r.phrase} `));
+      const hit = rules.find((r) => phraseInHaystack(hay, r.phrase));
       if (hit) reason = `title/sketch matches Strict Non-Goal "${hit.goal}"`;
+      else {
+        const term = terms.find((t) => phraseInHaystack(hay, t.phrase));
+        if (term) reason = `title/sketch matches forbidden_terms "${term.term}"`;
+      }
     }
     if (reason) {
       dropped.push({ proposal: p, reason });
@@ -419,7 +446,7 @@ export function verifyPrototypeGates(options = {}) {
   const {
     gate = null, flagCheck = null, changedLines = null, maxChangedLines = DEFAULT_MAX_CHANGED_LINES, targetChangedLines = TARGET_CHANGED_LINES,
     testsPassed = false, audit = null, excludedFiles = [], unreviewedFiles = [], diffTruncated = false, openaiError = null,
-    droppedByNonGoals = [], auditRequired = true,
+    droppedByNonGoals = [], auditRequired = true, proposalCount = null,
   } = options;
   const reasons = [];
   const warnings = [];
@@ -439,6 +466,7 @@ export function verifyPrototypeGates(options = {}) {
     if (audit.flag_verified !== true) reasons.push('OpenAI could not verify the default-off feature flag / flag-OFF + flag-ON tests');
     if (audit.non_goals_respected !== true) reasons.push('OpenAI judged that a Strict Non-Goal is not respected');
     for (const r of audit.blocking_reasons ?? []) reasons.push(`Audit: ${r}`);
+    if (proposalCount !== null && proposalCount !== 1) reasons.push('OpenAI prototype audit must return exactly 1 proposal entry for Strict Non-Goals verification');
   } else if (auditRequired && !openaiError) {
     reasons.push('OpenAI prototype audit was not run');
   }
@@ -591,7 +619,7 @@ async function callModel({ mode, model, tierCfg, input, dryRun, env, mockOpenaiJ
   const apiKey = env?.OPENAI_API_KEY || '';
   const mockData = mockOpenaiJson !== undefined ? mockOpenaiJson : mockOpenaiJsonPath ? JSON.parse(await readFileImpl(mockOpenaiJsonPath, 'utf8')) : undefined;
   if (mockData !== undefined) return { source: 'mock', response: parseMockOpenAi(mockData, model) };
-  if (dryRun && !apiKey) return { source: 'synthetic', response: { parsed: buildSyntheticOutput(mode, contract), usage: extractUsage({}), model } };
+  if (dryRun) return { source: 'synthetic', response: { parsed: buildSyntheticOutput(mode, contract), usage: extractUsage({}), model } };
   const schema = JSON.parse(await readFileImpl(schemaPath, 'utf8'));
   const prompt = await readFileImpl(promptPath ?? PROMPT_PATHS[mode], 'utf8');
   const role = mode === 'prototype' ? 'You are the Auditor (Part B).' : 'You are the Synthesizer.';
@@ -626,13 +654,13 @@ export async function runPrepare(options = {}) {
     eventName = null, now = () => new Date(),
     claudeMdSource = null, productMdSource = null, claudeMdOut = null, productMdOut = null, problemOut = null, promptOut = null,
     tiersData: tiersInput, tiersPath = DEFAULT_TIERS_PATH, promptPath = null,
-    readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir,
+    readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir, logger = console,
   } = options;
   assertMode(mode);
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
   const tierCfg = resolveTierConfig(tiersData, tier, 'layer5', { mode });
-  const claudeMd = (await readOptional(claudeMdSource || path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
-  const productMd = (await readOptional(productMdSource || path.join(workspace, 'PRODUCT.md'), readFileImpl)) ?? '';
+  const claudeMd =(claudeMdSource ? await readOptional(claudeMdSource, readFileImpl) : await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
+  const productMd = (productMdSource ? await readOptional(productMdSource, readFileImpl) : await readWorkspaceContract(workspace, 'PRODUCT.md', readFileImpl)) ?? '';
   const contract = parseProductMdContract(productMd);
   if (mode === 'prototype' && !isDefaultOffContract(contract)) {
     throw new Error(`ai-prototype requires a default-off feature flag contract; PRODUCT.md sets feature_flag_default: ${JSON.stringify(contract.feature_flag_default)} (use "off")`);
@@ -656,7 +684,12 @@ export async function runPrepare(options = {}) {
   }
   if (mode === 'prototype' && /Bash\((?:\S+\/)?git(\s|\))/.test(allowedTools)) throw new Error('git must never be granted to Claude in ai-prototype');
   const cadenceDue = shouldRunLayer5ForSchedule(tierCfg.schedule, mode, eventName, typeof now === 'function' ? now() : now);
-  const run = tierCfg.enabled && cadenceDue && (mode !== 'prototype' || !!productMd.trim());
+  const trustedAuthor = mode !== 'prototype' || isTrustedIssueAuthor(event);
+  if (!trustedAuthor) {
+    logger.warn?.(`::warning::layer5: issue author_association "${String(event?.issue?.author_association ?? '').slice(0, 40)}" is not OWNER/MEMBER/COLLABORATOR; skipping ai-prototype.`);
+  }
+  if (!productMd.trim()) logger.warn?.('::warning::layer5: PRODUCT.md is missing or empty; skipping Layer 5.');
+  const run = tierCfg.enabled && cadenceDue && !!productMd.trim() && trustedAuthor;
 
   await writeOut(claudeMdOut, claudeMd, writeFileImpl, mkdirImpl);
   await writeOut(productMdOut, productMd, writeFileImpl, mkdirImpl);
@@ -725,7 +758,7 @@ export async function runLayer5Product(options = {}) {
     return result;
   }
 
-  const productMd = productMdInput ?? (await readOptional(productMdPath, readFileImpl)) ?? (await readOptional(path.join(workspace, 'PRODUCT.md'), readFileImpl)) ?? '';
+  const productMd = productMdInput ?? (productMdPath ? await readOptional(productMdPath, readFileImpl) : null) ?? (await readWorkspaceContract(workspace, 'PRODUCT.md', readFileImpl)) ?? '';
   const contract = parseProductMdContract(productMd);
   const report = claudeReportInput ?? extractClaudeSummary(await readOptional(claudeRawPath, readFileImpl));
   const recordUsage = async (response) => {
@@ -754,12 +787,21 @@ export async function runLayer5Product(options = {}) {
 
   // ----- ux-friction / pm-ideation --------------------------------------------------------------
   if (mode !== 'prototype') {
-    if (!productMd.trim()) logger.warn?.('::warning::layer5: PRODUCT.md is missing or empty; proposals are not grounded in a strategy contract.');
+    if (!productMd.trim()) {
+      // Fail closed before any OpenAI call or Discussion publish.
+      logger.warn?.('::warning::layer5: PRODUCT.md is missing or empty; skipping ideation run.');
+      const result = {
+        ...base, skipped: true, reason: 'PRODUCT.md is missing or empty', approved: false, source: 'skipped', usageRecord,
+        kept: [], dropped: [], discussion: { action: 'skipped', discussion: null, category: null },
+      };
+      await writeOut(out, `${JSON.stringify(result, null, 2)}\n`, writeFileImpl, mkdirImpl);
+      return result;
+    }
     const input = buildOpenAiInput({ mode, repo, tier, contract, productMd, report });
     const { source, response } = await callModelRecordingUsage({ ...modelArgs, input });
     await recordUsage(response);
     const output = normalizeLayer5Output(response.parsed, mode);
-    const { kept, dropped } = filterCompliantProposals(output.proposals, contract.nonGoals, { logger });
+    const { kept, dropped } = filterCompliantProposals(output.proposals, contract.nonGoals, { forbiddenTerms: contract.forbiddenTerms, logger });
     const title = `[AI ${MODE_TITLES[mode]}] ${new Date().toISOString().slice(0, 10)} — ${sanitizeText(output.target_bottleneck || contract.bottleneck || 'product', { inline: true }).slice(0, 80)}`;
     const body = formatDiscussionBody({ mode, output, kept, dropped, contract, tier, model: usageRecord.model, runUrl, dryRun });
     await writeOut(discussionOut, body, writeFileImpl, mkdirImpl);
@@ -775,7 +817,7 @@ export async function runLayer5Product(options = {}) {
   }
 
   // ----- prototype --------------------------------------------------------------------------------
-  const claudeMd = claudeMdInput ?? (await readOptional(claudeMdPath, readFileImpl)) ?? (await readOptional(path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
+  const claudeMd = claudeMdInput ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null) ?? (await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
   const securityPaths = extractSecurityCriticalPaths(claudeMd);
   const childCfg = parseAutopilotBlocks(claudeMd);
   const testFileRegex = typeof childCfg.test_file_regex === 'string' && childCfg.test_file_regex.trim() ? childCfg.test_file_regex.trim() : DEFAULT_TEST_FILE_REGEX;
@@ -793,6 +835,9 @@ export async function runLayer5Product(options = {}) {
   // Default-off flag contract (defense in depth; prepare already refuses a default-on PRODUCT.md).
   if (gate.ok && !isDefaultOffContract(contract)) {
     gate = { ...gate, ok: false, reason: `PRODUCT.md feature_flag_default must be "off" (got ${JSON.stringify(contract.feature_flag_default)})` };
+  }
+  if (gate.ok && !productMd.trim()) {
+    gate = { ...gate, ok: false, reason: 'PRODUCT.md is missing or empty; ai-prototype requires a populated product strategy contract' };
   }
   // Touched-file integrity: the SHA-256 snapshot taken at the pre-test gate must still match after tests ran.
   let manifestCheck = null;
@@ -838,14 +883,14 @@ export async function runLayer5Product(options = {}) {
       output = normalizeLayer5Output(called.response.parsed, mode);
       audit = output.prototype_audit;
       if (!audit) throw new Error('prototype_audit is null in prototype mode');
-      droppedByNonGoals = filterCompliantProposals(output.proposals, contract.nonGoals, { logger }).dropped;
+      droppedByNonGoals = filterCompliantProposals(output.proposals, contract.nonGoals, { forbiddenTerms: contract.forbiddenTerms, logger }).dropped;
     } catch (err) {
       openaiError = String(err?.message ?? err).slice(0, 500);
       logger.warn?.(`::warning::layer5: OpenAI prototype audit failed: ${openaiError}`);
     }
   }
   const decision = pre.approved
-    ? verifyPrototypeGates({ gate, flagCheck, changedLines, maxChangedLines, testsPassed, audit, excludedFiles: san.excludedFiles, unreviewedFiles, diffTruncated: san.truncated, openaiError, droppedByNonGoals })
+    ? verifyPrototypeGates({ gate, flagCheck, changedLines, maxChangedLines, testsPassed, audit, excludedFiles: san.excludedFiles, unreviewedFiles, diffTruncated: san.truncated, openaiError, droppedByNonGoals, proposalCount: output?.proposals?.length ?? 0 })
     : pre;
   const result = {
     ...base, skipped: false, approved: decision.approved, reasons: decision.reasons, warnings: decision.warnings,

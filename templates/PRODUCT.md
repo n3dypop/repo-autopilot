@@ -5,6 +5,8 @@
   Read by `repo-autopilot` Layer 5 (UX friction audit, PM ideation, `ai-prototype`).
   Be concrete and honest: the AI prioritizes proposals against this file.
   "Strict Non-Goals" are HARD exclusions — Layer 5 must never propose or prototype them.
+  Placement: save this file as `.github/autopilot/PRODUCT.md` (preferred) or as root `PRODUCT.md`.
+  The `.github/autopilot/` copy wins when both exist.
   Delete these HTML comments once customized.
 -->
 
@@ -75,6 +77,14 @@ north_star_metric: TODO   # e.g. weekly active projects with >= 1 completed work
 - Never introduce new third-party trackers, ads, or analytics SDKs.
 - Never remove or degrade existing accessibility support.
 - TODO: product directions explicitly out of scope (e.g. "no native mobile app", "no enterprise SSO")
+
+Optional: list exact words/phrases that must never appear in a Layer 5 proposal or prototype title/sketch.
+Entries that are still `TODO` placeholders are ignored.
+
+```autopilot
+forbidden_terms:
+  - TODO                # e.g. "dark mode", "native app"
+```
 
 ---
 

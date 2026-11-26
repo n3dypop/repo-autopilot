@@ -3,11 +3,15 @@
 # SETUP:
 #   1. Copy this file to `.github/workflows/ai-qa-schedules.yml` in your repository.
 #   2. Replace every `YOUR_ORG_OR_USER` with the GitHub owner hosting your repo-autopilot fork/copy.
-#      Pin `@main` to a release tag or commit SHA for production use.
+#      Pin `@main` to an immutable release tag or commit SHA for production use (a moving `@main`
+#      lets upstream changes run with your secrets).
 #   3. Set `repo_tier` (S | A | B) and `runtime` (node | python | go) below. Layers disabled for
 #      your tier in repo-autopilot `config/tiers.json` exit early without spending credits.
+#      Tier A (`monthly` Layer 5): if you want only a single monthly ideation post, disable either the
+#      `ux-friction` or the `pm-ideation` job below (remove its cron + job).
 #   4. Add repository/organization secrets: ANTHROPIC_API_KEY, OPENAI_API_KEY
-#      (optional: COST_WEBHOOK_URL). They are forwarded via `secrets: inherit`.
+#      (optional: COST_WEBHOOK_URL, COST_WEBHOOK_TOKEN, AUTOPILOT_PAT). Each job forwards only these
+#      named secrets explicitly (least privilege); unrelated repository secrets are never passed on.
 #   5. Layer 5 scheduled runs post to GitHub Discussions: enable Discussions in repository settings.
 #
 # SCHEDULES (UTC). If you change a cron string, update the matching `github.event.schedule` check below.
@@ -62,7 +66,12 @@ jobs:
       repo_tier: 'A'      # S | A | B — see repo-autopilot config/tiers.json
       runtime: 'node'     # node | python | go
       max_targets: ${{ inputs.max_targets || 2 }}
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
 
   # Layer 3: OpenAI security/debt audit Issue + Claude doc-drift sync Draft PR.
   weekly-audit:
@@ -80,7 +89,12 @@ jobs:
     with:
       repo_tier: 'A'
       runtime: 'node'
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
 
   # Layer 5: UX friction discovery -> proposals posted to GitHub Discussions.
   ux-friction:
@@ -98,7 +112,12 @@ jobs:
       repo_tier: 'A'
       runtime: 'node'
       mode: 'ux-friction'
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
 
   # Layer 5: PM ideation against PRODUCT.md (Strict Non-Goals enforced) -> GitHub Discussions.
   pm-ideation:
@@ -116,4 +135,9 @@ jobs:
       repo_tier: 'A'
       runtime: 'node'
       mode: 'pm-ideation'
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}

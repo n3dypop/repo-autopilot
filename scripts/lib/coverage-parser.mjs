@@ -41,12 +41,28 @@ export function normalizeRepoPath(filePath, workspaceRoot = '') {
   return p.replace(/^\/+/, '');
 }
 
+/** True when `rawPath` is absolute and lies inside a non-empty `workspaceRoot` (so it normalizes to a real repo-relative path). */
+function isUnderRoot(rawPath, workspaceRoot) {
+  const p = String(rawPath ?? '').replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  const root = String(workspaceRoot ?? '').replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  if (!root) return false;
+  const ci = /^[A-Za-z]:/.test(root);
+  const head = p.slice(0, root.length);
+  return (ci ? head.toLowerCase() === root.toLowerCase() : head === root) && (p.length === root.length || p[root.length] === '/');
+}
+
+/** An absolute raw path whose root prefix could not be stripped: only these may suffix-match in Gate 4. */
+const isUnrootedAbsolute = (rawPath, workspaceRoot) => isAbsolutePath(String(rawPath ?? '')) && !isUnderRoot(rawPath, workspaceRoot);
+
 // ---------------------------------------------------------------------------
 // Report adapters
 // ---------------------------------------------------------------------------
 
-function fileEntry(path, { linesPct, statementsPct = null, branchesPct = null, functionsPct = null, coveredLines, totalLines }) {
-  return { path, linesPct, statementsPct, branchesPct, functionsPct, coveredLines, totalLines };
+function fileEntry(path, { linesPct, statementsPct = null, branchesPct = null, functionsPct = null, coveredLines, totalLines }, unrootedAbsolute = false) {
+  const entry = { path, linesPct, statementsPct, branchesPct, functionsPct, coveredLines, totalLines };
+  // Non-enumerable so deepEqual / JSON output of file entries is unaffected.
+  Object.defineProperty(entry, 'unrootedAbsolute', { value: Boolean(unrootedAbsolute), enumerable: false });
+  return entry;
 }
 
 function istanbulMetric(m) {
@@ -57,24 +73,24 @@ function istanbulMetric(m) {
 
 function parseNode(data, workspaceRoot) {
   if (!isPlainObject(data)) throw new Error('Node coverage summary must be a JSON object (coverage-summary.json)');
-  const toEntry = (path, e) => fileEntry(path, {
+  const toEntry = (path, e, unrooted = false) => fileEntry(path, {
     linesPct: istanbulMetric(e.lines) ?? 100,
     statementsPct: istanbulMetric(e.statements),
     branchesPct: istanbulMetric(e.branches),
     functionsPct: istanbulMetric(e.functions),
     coveredLines: toCount(e.lines?.covered),
     totalLines: toCount(e.lines?.total),
-  });
+  }, unrooted);
   const files = [];
   for (const [key, entry] of Object.entries(data)) {
     if (key === 'total' || !isPlainObject(entry)) continue;
-    files.push(toEntry(normalizeRepoPath(key, workspaceRoot), entry));
+    files.push(toEntry(normalizeRepoPath(key, workspaceRoot), entry, isUnrootedAbsolute(key, workspaceRoot)));
   }
   const total = isPlainObject(data.total) ? toEntry('total', data.total) : aggregateTotal(files);
   return { total, files };
 }
 
-function pythonSummary(path, s) {
+function pythonSummary(path, s, unrooted = false) {
   const statements = toCount(s?.num_statements);
   const covered = toCount(s?.covered_lines);
   const hasBranches = s && 'num_branches' in s;
@@ -85,12 +101,12 @@ function pythonSummary(path, s) {
     functionsPct: null,
     coveredLines: covered,
     totalLines: statements,
-  });
+  }, unrooted);
 }
 
 function parsePython(data, workspaceRoot) {
   if (!isPlainObject(data) || !isPlainObject(data.files)) throw new Error('Python coverage report must be coverage.py JSON with a "files" object');
-  const files = Object.entries(data.files).map(([key, f]) => pythonSummary(normalizeRepoPath(key, workspaceRoot), f?.summary ?? {}));
+  const files = Object.entries(data.files).map(([key, f]) => pythonSummary(normalizeRepoPath(key, workspaceRoot), f?.summary ?? {}, isUnrootedAbsolute(key, workspaceRoot)));
   const total = isPlainObject(data.totals) ? pythonSummary('total', data.totals) : aggregateTotal(files);
   return { total, files };
 }
@@ -130,9 +146,10 @@ function parseGoProfile(text, workspaceRoot, goModulePath) {
   }
   const files = [...perFile.entries()].map(([file, f]) => {
     const p = pct(f.covered, f.total);
-    return fileEntry(normalizeRepoPath(stripGoModule(file.replace(/\\/g, '/'), goModulePath), workspaceRoot), {
+    const stripped = stripGoModule(file.replace(/\\/g, '/'), goModulePath);
+    return fileEntry(normalizeRepoPath(stripped, workspaceRoot), {
       linesPct: p, statementsPct: p, coveredLines: f.covered, totalLines: f.total,
-    });
+    }, isUnrootedAbsolute(stripped, workspaceRoot));
   });
   return { total: aggregateTotal(files), files };
 }
@@ -144,7 +161,7 @@ function parseGoProfile(text, workspaceRoot, goModulePath) {
 function parseGoJson(data, workspaceRoot, goModulePath) {
   if (!isPlainObject(data) || (data.files === undefined)) throw new Error('Go JSON coverage summary must contain "files"');
   const raw = Array.isArray(data.files) ? data.files : Object.entries(data.files).map(([p, v]) => ({ path: p, ...v }));
-  const toEntry = (path, f) => {
+  const toEntry = (path, f, unrooted = false) => {
     const covered = toCount(f.coveredLines ?? f.coveredStatements ?? f.covered);
     const total = toCount(f.totalLines ?? f.statements ?? f.total);
     const p = typeof f.linesPct === 'number' ? round2(f.linesPct) : pct(covered, total);
@@ -155,9 +172,12 @@ function parseGoJson(data, workspaceRoot, goModulePath) {
       functionsPct: typeof f.functionsPct === 'number' ? round2(f.functionsPct) : null,
       coveredLines: covered,
       totalLines: total,
-    });
+    }, unrooted);
   };
-  const files = raw.filter(isPlainObject).map((f) => toEntry(normalizeRepoPath(stripGoModule(String(f.path ?? '').replace(/\\/g, '/'), goModulePath), workspaceRoot), f));
+  const files = raw.filter(isPlainObject).map((f) => {
+    const stripped = stripGoModule(String(f.path ?? '').replace(/\\/g, '/'), goModulePath);
+    return toEntry(normalizeRepoPath(stripped, workspaceRoot), f, isUnrootedAbsolute(stripped, workspaceRoot));
+  });
   const total = isPlainObject(data.total) ? toEntry('total', data.total) : aggregateTotal(files);
   return { total, files };
 }
@@ -168,6 +188,78 @@ export function aggregateTotal(files) {
   const total = files.reduce((s, f) => s + f.totalLines, 0);
   return fileEntry('total', { linesPct: pct(covered, total), statementsPct: null, coveredLines: covered, totalLines: total });
 }
+
+/**
+ * LCOV tracefile: SF/DA/LF/LH/FNF/FNH/BRF/BRH/end_of_record. Repeated records for one
+ * file (merged tracefiles) deduplicate DA lines by max hit count.
+ */
+function parseLcov(text, workspaceRoot, goModulePath, runtime) {
+  const perFile = new Map();
+  let cur = null;
+  for (const raw of String(text).replace(/\r\n?/g, '\n').split('\n')) {
+    const t = raw.trim();
+    if (!t) continue;
+    if (t.startsWith('SF:')) {
+      const rawPath = t.slice(3).trim();
+      const slashed = rawPath.replace(/\\/g, '/');
+      const hasRoot = Boolean(String(workspaceRoot ?? '').trim());
+      const invalid = !rawPath
+        || rawPath.includes('\0')
+        || slashed.split('/').includes('..')
+        || (hasRoot && isAbsolutePath(rawPath) && !isUnderRoot(rawPath, workspaceRoot));
+      if (invalid) {
+        cur = null; // ignore every record until end_of_record
+        continue;
+      }
+      let p = slashed;
+      if (runtime === 'go') p = stripGoModule(p, goModulePath);
+      const key = normalizeRepoPath(p, workspaceRoot);
+      if (!key) { cur = null; continue; }
+      cur = perFile.get(key) ?? { da: new Map(), lf: 0, lh: 0, fnf: 0, fnh: 0, brf: 0, brh: 0, unrooted: false };
+      if (isUnrootedAbsolute(p, workspaceRoot)) cur.unrooted = true;
+      perFile.set(key, cur);
+    } else if (t === 'end_of_record') {
+      cur = null;
+    } else if (cur) {
+      const idx = t.indexOf(':');
+      if (idx < 0) continue;
+      const k = t.slice(0, idx);
+      const v = t.slice(idx + 1);
+      if (k === 'DA') {
+        const parts = v.split(',');
+        // Only positive safe-integer line numbers with non-negative safe-integer hit counts are evidence.
+        if (!(parts.length >= 2 && /^[1-9]\d*$/.test(parts[0].trim()) && /^\d+$/.test(parts[1].trim()))) continue;
+        const n = Number(parts[0].trim());
+        const hits = Number(parts[1].trim());
+        if (!Number.isSafeInteger(n) || !Number.isSafeInteger(hits)) continue;
+        cur.da.set(n, Math.max(cur.da.get(n) ?? 0, hits));
+      } else if (['LF', 'LH', 'FNF', 'FNH', 'BRF', 'BRH'].includes(k)) {
+        if (!/^\d+$/.test(v.trim())) continue;
+        const val = Number(v.trim());
+        if (!Number.isSafeInteger(val)) continue;
+        const field = k.toLowerCase();
+        cur[field] = Math.max(cur[field], val);
+      }
+    }
+  }
+  const files = [...perFile.entries()].map(([path, f]) => {
+    const hasDa = f.da.size > 0;
+    const totalLines = hasDa ? f.da.size : f.lf;
+    const coveredLines = hasDa ? [...f.da.values()].filter((h) => h > 0).length : Math.min(f.lh, f.lf);
+    const p = pct(coveredLines, totalLines);
+    return fileEntry(path, {
+      linesPct: p,
+      statementsPct: p,
+      branchesPct: f.brf > 0 ? pct(f.brh, f.brf) : null,
+      functionsPct: f.fnf > 0 ? pct(f.fnh, f.fnf) : null,
+      coveredLines,
+      totalLines,
+    }, f.unrooted);
+  });
+  return { total: aggregateTotal(files), files };
+}
+
+const looksLikeLcov = (s) => s.includes('SF:') && s.includes('end_of_record');
 
 /**
  * Parse a coverage report into `{ runtime, total, files }`.
@@ -181,6 +273,7 @@ export function parseCoverageReport(input, runtime = 'node', options = {}) {
   let data = input;
   if (typeof input === 'string') {
     const trimmed = input.trim();
+    if (!trimmed.startsWith('{') && looksLikeLcov(trimmed)) return { runtime, ...parseLcov(input, workspaceRoot, goModulePath, runtime) };
     if (runtime === 'go' && !trimmed.startsWith('{')) return { runtime, ...parseGoProfile(input, workspaceRoot, goModulePath) };
     try {
       data = JSON.parse(trimmed);
@@ -300,8 +393,9 @@ function ensureParsed(report, options) {
 function lookup(report, target) {
   const exact = report.files.find((f) => f.path === target);
   if (exact) return exact;
-  // Fallback for un-normalized absolute paths: unique suffix match.
-  const hits = report.files.filter((f) => f.path.endsWith(`/${target}`));
+  // Suffix fallback ONLY for entries that came from an absolute path that could not be root-stripped.
+  // Repo-relative entries (e.g. packages/core/src/shared.js) never match a shorter target (src/shared.js).
+  const hits = report.files.filter((f) => f.unrootedAbsolute === true && f.path.endsWith(`/${target}`));
   return hits.length === 1 ? hits[0] : null;
 }
 
@@ -327,7 +421,10 @@ export function checkCoverageNetGain(baselineReport, afterReport, targetFiles, o
   const totalResult = {
     base: base.total.linesPct,
     after: after.total.linesPct,
-    regressed: after.total.linesPct < base.total.linesPct,
+    baseCoveredLines: base.total.coveredLines,
+    afterCoveredLines: after.total.coveredLines,
+    regressed: after.total.coveredLines < base.total.coveredLines,
+    regressedFiles: [],
   };
   if (targets.length === 0) {
     return { ok: false, reason: 'No target files given for coverage net-gain check', targets: [], total: totalResult };
@@ -355,13 +452,27 @@ export function checkCoverageNetGain(baselineReport, afterReport, targetFiles, o
     };
   });
 
+  // Per-file non-regression for covered non-target baseline files. Aggregate pct is not used:
+  // newly loaded files can legitimately dilute it.
+  const targetSet = new Set(targets);
+  const regressedFiles = [];
+  const afterByPath = new Map(after.files.map((f) => [f.path, f]));
+  for (const b of base.files) {
+    if (b.coveredLines <= 0 || targetSet.has(b.path)) continue;
+    const a = afterByPath.get(b.path);
+    if (!a || regressed(b, a)) regressedFiles.push(b.path);
+  }
+  totalResult.regressedFiles = regressedFiles;
+  totalResult.regressed = regressedFiles.length > 0 || after.total.coveredLines < base.total.coveredLines;
+
   const problems = [];
   if (!results.some((r) => r.gained)) problems.push('no target file gained line coverage');
   const reg = results.filter((r) => r.regressed).map((r) => r.path);
   if (reg.length) problems.push(`target coverage regressed: ${reg.join(', ')}`);
   const missing = results.filter((r) => r.missing).map((r) => r.path);
   if (missing.length) problems.push(`target missing from post-change report: ${missing.join(', ')}`);
-  if (totalResult.regressed) problems.push(`total line coverage regressed (${totalResult.base}% -> ${totalResult.after}%)`);
+  if (regressedFiles.length > 0) problems.push(`baseline file coverage regressed: ${regressedFiles.join(', ')}`);
+  else if (totalResult.regressed) problems.push(`total covered lines regressed (${base.total.coveredLines} -> ${after.total.coveredLines})`);
 
   const ok = problems.length === 0;
   const gainedList = results.filter((r) => r.gained).map((r) => `${r.path} (+${r.deltaPct}%, +${r.deltaCoveredLines} lines)`);

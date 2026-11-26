@@ -30,6 +30,44 @@ export const NIGHTLY_PR_LABEL = 'ai-nightly-tests';
 export const OPEN_PR_LIMIT = 3;
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const NODE_VERSION_RE = /^\d+(?:\.\d+){0,2}$/;
+
+export const CLAUDE_MD_CANDIDATES = Object.freeze(['.github/autopilot/CLAUDE.md', 'CLAUDE.md']);
+export const PRODUCT_MD_CANDIDATES = Object.freeze(['.github/autopilot/PRODUCT.md', 'PRODUCT.md']);
+
+/**
+ * Locate a child contract file. `explicitPath` wins; otherwise the first existing candidate under `workspace`.
+ * @returns {Promise<{ content: string, relPath: string|null, filePath: string|null }>}
+ */
+export async function readContractFile(workspace, kind = 'claude', { explicitPath = null, readFileImpl = readFile } = {}) {
+  if (explicitPath) {
+    const text = await readOptional(explicitPath, readFileImpl);
+    return { content: text ?? '', relPath: text === null ? null : explicitPath, filePath: text === null ? null : explicitPath };
+  }
+  for (const rel of kind === 'product' ? PRODUCT_MD_CANDIDATES : CLAUDE_MD_CANDIDATES) {
+    const filePath = path.join(workspace ?? '', rel);
+    const text = await readOptional(filePath, readFileImpl);
+    if (text !== null) return { content: text, relPath: rel, filePath };
+  }
+  return { content: '', relPath: null, filePath: null };
+}
+
+/** Simple glob (`*`, `**`, `?`) matched against a POSIX repo-relative path. */
+function globToRegex(glob) {
+  let re = '';
+  const g = String(glob).replace(/\\/g, '/').replace(/^\.\//, '');
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*') {
+      if (g[i + 1] === '*') {
+        i++;
+        if (g[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
 
 // ---------------------------------------------------------------------------
 // Child CLAUDE.md `autopilot` blocks
@@ -136,6 +174,14 @@ export function extractAutopilotConfigFromClaudeMd(markdown, options = {}) {
     if (typeof v === 'string' && !isUnset(v)) { config[key] = v; sources[key] = 'claude_md'; } else { config[key] = defaults[key]; sources[key] = 'default'; }
   }
   config.security_critical_paths = Array.isArray(raw.security_critical_paths) ? raw.security_critical_paths : [];
+  config.coverage_exclude = Array.isArray(raw.coverage_exclude) ? raw.coverage_exclude : [];
+  if (typeof raw.node_version === 'string' && NODE_VERSION_RE.test(raw.node_version.trim())) {
+    config.node_version = String(raw.node_version).trim();
+    sources.node_version = 'claude_md';
+  } else {
+    config.node_version = '22';
+    sources.node_version = 'default';
+  }
   config.sources = sources;
   config.raw = raw;
   return config;
@@ -154,6 +200,12 @@ export function resolveChildConfig(markdown, runtime, overrides = {}) {
   for (const [input, key] of Object.entries(map)) {
     const v = overrides[input];
     if (typeof v === 'string' && v.trim()) { cfg[key] = v.trim(); cfg.sources[key] = 'workflow_input'; }
+  }
+  if (typeof overrides.node_version === 'string' && overrides.node_version.trim()) {
+    const nv = overrides.node_version.trim();
+    if (!NODE_VERSION_RE.test(nv)) throw new Error(`node_version must look like "22" or "22.4" (got ${JSON.stringify(nv)})`);
+    cfg.node_version = nv;
+    cfg.sources.node_version = 'workflow_input';
   }
   for (const key of CONFIG_KEYS) {
     if (typeof cfg[key] === 'string' && /[\r\n\0]/.test(cfg[key])) throw new Error(`${key} must be a single line`);
@@ -263,14 +315,17 @@ export function isProductionSource(p, runtime, testFileRegex) {
  * Rank production files by `(churn + 1) x (100 - lines%)`. Fully covered files are dropped;
  * churned source files absent from the coverage report are treated as 0% covered.
  */
-export function buildCandidates({ coverage, churn, runtime, testFileRegex, limit = MAX_CANDIDATES }) {
+export function buildCandidates({ coverage, churn, runtime, testFileRegex, coverageExclude = [], includeUncoveredChurn = false, limit = MAX_CANDIDATES }) {
   const byPath = new Map();
+  const excludes = (Array.isArray(coverageExclude) ? coverageExclude : []).filter((g) => typeof g === 'string' && g.trim()).map(globToRegex);
+  const excluded = (p) => excludes.some((re) => re.test(p));
   for (const f of coverage.files) {
-    if (!isProductionSource(f.path, runtime, testFileRegex)) continue;
+    if (!isProductionSource(f.path, runtime, testFileRegex) || excluded(f.path)) continue;
     byPath.set(f.path, { source_file: f.path, current_lines_pct: f.linesPct ?? 0, covered_lines: f.coveredLines, total_lines: f.totalLines, in_coverage_report: true });
   }
-  for (const p of churn.keys()) {
-    if (byPath.has(p) || !isProductionSource(p, runtime, testFileRegex)) continue;
+  // Files the coverage runner never instrumented can't show a Gate 4 gain, so they are opt-in only.
+  for (const p of includeUncoveredChurn ? churn.keys() : []) {
+    if (byPath.has(p) || !isProductionSource(p, runtime, testFileRegex) || excluded(p)) continue;
     byPath.set(p, { source_file: p, current_lines_pct: 0, covered_lines: 0, total_lines: null, in_coverage_report: false });
   }
   const out = [];
@@ -291,11 +346,27 @@ export function proposeTestFile(sourceFile, runtime, testFileRegex) {
   const ext = path.posix.extname(base);
   const stem = base.slice(0, base.length - ext.length);
   const join = (...p) => path.posix.join(...p);
+  const nodeOptions = () => {
+    const opts = [join(dir, `${stem}.test${ext}`), join('tests', dir === '.' ? '' : dir.replace(/^src(\/|$)/, ''), `${stem}.test${ext}`), join(dir, `${stem}.spec${ext}`)];
+    const mono = sourceFile.match(/^((?:packages|apps|libs|modules|services)\/[^/]+)\/src\/(.+)$/);
+    if (mono) {
+      const [, pkg, rest] = mono;
+      const sub = path.posix.dirname(rest);
+      const subDir = sub === '.' ? '' : sub;
+      opts.push(
+        join(pkg, 'test', subDir, `${stem}.test${ext}`),
+        join(pkg, 'test', `${stem}.test${ext}`),
+        join(pkg, 'tests', subDir, `${stem}.test${ext}`),
+        join(pkg, '__tests__', `${stem}.test${ext}`),
+      );
+    }
+    return opts;
+  };
   const options = runtime === 'go'
     ? [join(dir, `${stem}_test.go`)]
     : runtime === 'python'
       ? [join('tests', `test_${stem}.py`), join(dir, `test_${stem}.py`), join(dir, `${stem}_test.py`)]
-      : [join(dir, `${stem}.test${ext}`), join('tests', dir === '.' ? '' : dir.replace(/^src(\/|$)/, ''), `${stem}.test${ext}`), join(dir, `${stem}.spec${ext}`)];
+      : nodeOptions();
   return options.find((o) => re.test(o)) ?? null;
 }
 
@@ -324,8 +395,9 @@ export function buildSelectionInput({ repo, tier, runtime, maxTargets, testFileR
 }
 
 /** Deterministic selection used by `--dry-run` without an API key (no network). */
-export function buildSyntheticSelection(candidates, maxTargets) {
-  const picked = candidates.slice(0, maxTargets);
+export function buildSyntheticSelection(candidates, maxTargets, { runtime = 'node', testFileRegex = null } = {}) {
+  const usable = testFileRegex ? candidates.filter((c) => proposeTestFile(c.source_file, runtime, testFileRegex) !== null) : candidates;
+  const picked = usable.slice(0, maxTargets);
   return {
     selection_summary: `Dry-run heuristic selection (no OpenAI call): top ${picked.length} of ${candidates.length} candidate(s) by (churn + 1) x (100 - lines%).`,
     targets: picked.map((c) => ({
@@ -449,7 +521,10 @@ export async function selectCoverageTargets(options = {}) {
     return { skipped: true, reason: `layer2 disabled for tier ${tier}`, tierConfig: tierCfg, selection, candidates: [], usageRecord: usageZero };
   }
 
-  const claudeMd = claudeMdInput !== undefined ? claudeMdInput : await readOptional(claudeMdPath, readFileImpl);
+  let claudeMd;
+  if (claudeMdInput !== undefined) claudeMd = claudeMdInput;
+  else if (!claudeMdPath && workspaceRoot) claudeMd = (await readContractFile(workspaceRoot, 'claude', { readFileImpl })).content;
+  else claudeMd = await readOptional(claudeMdPath, readFileImpl);
   const childCfg = extractAutopilotConfigFromClaudeMd(claudeMd ?? '', { runtime });
   const testFileRegex = regexOverride || childCfg.test_file_regex;
 
@@ -457,7 +532,7 @@ export async function selectCoverageTargets(options = {}) {
   if (coverageRaw === null || coverageRaw === undefined) throw new Error(`coverage report not found${coverageFile ? `: ${coverageFile}` : ''}`);
   const coverage = parseCoverageReport(coverageRaw, runtime, { workspaceRoot, goModulePath });
   const churn = parseChurnLog(churnInput !== undefined ? churnInput : (await readOptional(churnFile, readFileImpl)) ?? '');
-  const candidates = buildCandidates({ coverage, churn, runtime, testFileRegex });
+  const candidates = buildCandidates({ coverage, churn, runtime, testFileRegex, coverageExclude: childCfg.coverage_exclude });
 
   let selection;
   let source;
@@ -477,9 +552,9 @@ export async function selectCoverageTargets(options = {}) {
     if (mockData !== undefined) {
       source = 'mock';
       response = parseMockOpenAi(mockData, tierCfg.openai.model);
-    } else if (dryRun && !apiKey) {
+    } else if (dryRun) {
       source = 'synthetic';
-      response = { parsed: buildSyntheticSelection(candidates, max), usage: extractUsage({}), model: tierCfg.openai.model };
+      response = { parsed: buildSyntheticSelection(candidates, max, { runtime, testFileRegex }), usage: extractUsage({}), model: tierCfg.openai.model };
     } else {
       source = 'openai';
       const schema = JSON.parse(await readFileImpl(schemaPath, 'utf8'));

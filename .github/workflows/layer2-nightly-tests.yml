@@ -74,6 +74,11 @@ on:
         required: false
         type: string
         default: ''
+      node_version:
+        description: 'Override child Node.js version when runtime is node (defaults to CLAUDE.md node_version, then 22)'
+        required: false
+        type: string
+        default: ''
       autopilot_ref:
         description: 'Optional repo-autopilot branch, tag or commit SHA override. Empty (default) pins the engine to the exact commit of this reusable workflow (job.workflow_sha).'
         required: false
@@ -176,6 +181,8 @@ jobs:
           echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
           rm -rf /tmp/ai-work
           mkdir -p /tmp/ai-work/bundle
+          # Pin the Node 22 engine executable: the later child setup-node replaces `node` on PATH.
+          echo "ENGINE_NODE=$(command -v node)" >> "$GITHUB_ENV"
 
       - name: Check tier enablement and open nightly PR cap
         id: guard
@@ -216,26 +223,35 @@ jobs:
           IN_TEST_SINGLE_CMD: ${{ inputs.test_single_cmd }}
           IN_COVERAGE_CMD: ${{ inputs.coverage_cmd }}
           IN_COVERAGE_FILE: ${{ inputs.coverage_file }}
+          IN_NODE_VERSION: ${{ inputs.node_version }}
         run: |
           set -euo pipefail
           node --input-type=module -e "
-            import { readFile } from 'node:fs/promises';
-            import { resolveChildConfig, buildClaudeAllowedTools } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
-            let md = '';
-            try { md = await readFile(process.env.GITHUB_WORKSPACE + '/CLAUDE.md', 'utf8'); } catch {}
+            import { resolveChildConfig, buildClaudeAllowedTools, readContractFile } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
+            // Contract priority: .github/autopilot/CLAUDE.md, then root CLAUDE.md.
+            const md = (await readContractFile(process.env.GITHUB_WORKSPACE, 'claude')).content;
             const e = process.env;
             const cfg = resolveChildConfig(md, e.RUNTIME, {
               test_file_regex: e.IN_TEST_FILE_REGEX, install_cmd: e.IN_INSTALL_CMD, typecheck_cmd: e.IN_TYPECHECK_CMD,
               test_cmd: e.IN_TEST_CMD, test_single_cmd: e.IN_TEST_SINGLE_CMD, coverage_cmd: e.IN_COVERAGE_CMD, coverage_file: e.IN_COVERAGE_FILE,
+              node_version: e.IN_NODE_VERSION,
             });
             const out = {
               install_cmd: cfg.install ?? '', typecheck_cmd: cfg.typecheck ?? '', test_cmd: cfg.test, test_single_cmd: cfg.test_single,
               coverage_cmd: cfg.test_coverage, coverage_file: cfg.coverage_output, test_file_regex: cfg.test_file_regex,
+              node_version: cfg.node_version ?? '22',
               claude_allowed_tools: buildClaudeAllowedTools(cfg),
             };
             for (const [k, v] of Object.entries(out)) console.log(k + '=' + v);
             console.error('Resolved Layer 2 config: ' + JSON.stringify({ ...out, sources: cfg.sources }));
           " >> "$GITHUB_OUTPUT"
+
+      # Child runtime only: the engine and config resolution above always run on Node 22.
+      - name: Set up child Node.js
+        if: inputs.runtime == 'node' && steps.guard.outputs.run == 'true' && steps.cfg.outputs.node_version != '' && steps.cfg.outputs.node_version != '22'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.cfg.outputs.node_version }}
 
       # Runner isolation: every step that executes child install/typecheck/test/coverage code points the
       # workflow-command files at /dev/null and runs the command through a clean env (no tokens/API keys).
@@ -284,17 +300,20 @@ jobs:
           TEST_FILE_REGEX: ${{ steps.cfg.outputs.test_file_regex }}
         run: |
           set -euo pipefail
-          node /tmp/repo-autopilot/scripts/select-coverage-targets.mjs \
+          # Contract priority: .github/autopilot/CLAUDE.md, then root CLAUDE.md.
+          CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/CLAUDE.md"
+          if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md" ]; then CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md"; fi
+          "${ENGINE_NODE:-node}" /tmp/repo-autopilot/scripts/select-coverage-targets.mjs \
             --tier "$REPO_TIER" \
             --runtime "$RUNTIME" \
             --coverage-file /tmp/ai-work/coverage-before.json \
             --churn-file /tmp/ai-work/churn.txt \
-            --claude-md "${GITHUB_WORKSPACE}/CLAUDE.md" \
+            --claude-md "$CLAUDE_MD_PATH" \
             --test-file-regex "$TEST_FILE_REGEX" \
             --max-targets "$MAX_TARGETS" \
             --out /tmp/ai-work/targets.json \
             --openai-usage-out /tmp/ai-work/openai-usage.json
-          COUNT="$(node -e "console.log(JSON.parse(require('fs').readFileSync('/tmp/ai-work/targets.json','utf8')).targets.length)")"
+          COUNT="$("${ENGINE_NODE:-node}" -e "console.log(JSON.parse(require('fs').readFileSync('/tmp/ai-work/targets.json','utf8')).targets.length)")"
           echo "target_count=${COUNT}" >> "$GITHUB_OUTPUT"
           if [ "$COUNT" = "0" ]; then echo "::notice::No coverage targets selected; nothing to do tonight."; fi
 
@@ -353,7 +372,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write,Bash" \
             --allowedTools "$CLAUDE_ALLOWED_TOOLS" \
-            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**),Edit(.git/*),Write(.git/*),Edit(.git/**),Write(.git/**),Edit(//.git/**),Write(//.git/**)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 
       # Gates 1-3 + the post-edit coverage run execute child code, so they live in this read-only job.
@@ -388,14 +407,14 @@ jobs:
             exit 0
           }
           echo "::group::Gate 1 - test files only"
-          node "$GATE" --mode files-only --test-file-regex "$TEST_FILE_REGEX" --files-out /tmp/ai-work/touched-tests.txt --manifest-out "$MANIFEST" || discard "Gate 1 (test files only)"
+          "${ENGINE_NODE:-node}" "$GATE" --mode files-only --test-file-regex "$TEST_FILE_REGEX" --files-out /tmp/ai-work/touched-tests.txt --manifest-out "$MANIFEST" || discard "Gate 1 (test files only)"
           echo "::endgroup::"
           echo "::group::Gate 2 - typecheck + full test suite"
           if [ -n "$TYPECHECK_CMD" ]; then "${CHILD_ENV[@]}" bash -euo pipefail -c "$TYPECHECK_CMD" || discard "Gate 2 (typecheck)"; fi
           "${CHILD_ENV[@]}" bash -euo pipefail -c "$TEST_CMD" || discard "Gate 2 (full test suite)"
           echo "::endgroup::"
           echo "::group::Gate 3 - 2 consecutive runs of touched tests"
-          "${CHILD_ENV[@]}" node "$GATE" --mode consecutive-test --runs 2 --cmd "$TEST_SINGLE_CMD" --files-from /tmp/ai-work/touched-tests.txt || discard "Gate 3 (2 consecutive runs)"
+          "${CHILD_ENV[@]}" "${ENGINE_NODE:-node}" "$GATE" --mode consecutive-test --runs 2 --cmd "$TEST_SINGLE_CMD" --files-from /tmp/ai-work/touched-tests.txt || discard "Gate 3 (2 consecutive runs)"
           echo "::endgroup::"
           echo "::group::Post-edit coverage (Gate 4 input)"
           # Never let a stale (pre-existing or AI-planted) report stand in for the post-change run.
@@ -442,7 +461,7 @@ jobs:
             if [ -f "/tmp/ai-work/${f}" ]; then cp -- "/tmp/ai-work/${f}" "/tmp/ai-work/bundle/${f}"; fi
           done
           export GATES_PASSED GUARD_RUN TARGET_COUNT CLAUDE_MODEL
-          node -e "
+          "${ENGINE_NODE:-node}" -e "
             const e = process.env;
             const meta = { guard_run: e.GUARD_RUN === 'true', target_count: Number(e.TARGET_COUNT || 0), gates_passed: e.GATES_PASSED === 'true',
               claude_model: e.CLAUDE_MODEL || null, head_sha: e.GITHUB_SHA, run_id: e.GITHUB_RUN_ID, run_attempt: e.GITHUB_RUN_ATTEMPT };
@@ -530,10 +549,8 @@ jobs:
         run: |
           set -euo pipefail
           node --input-type=module -e "
-            import { readFile } from 'node:fs/promises';
-            import { resolveChildConfig } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
-            let md = '';
-            try { md = await readFile(process.env.GITHUB_WORKSPACE + '/CLAUDE.md', 'utf8'); } catch {}
+            import { resolveChildConfig, readContractFile } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
+            const md = (await readContractFile(process.env.GITHUB_WORKSPACE, 'claude')).content;
             const e = process.env;
             const cfg = resolveChildConfig(md, e.RUNTIME, {
               test_file_regex: e.IN_TEST_FILE_REGEX, install_cmd: e.IN_INSTALL_CMD, typecheck_cmd: e.IN_TYPECHECK_CMD,

@@ -10,6 +10,7 @@ import {
   OpenAIRefusalError,
   OpenAIApiError,
   DEFAULT_ENDPOINT,
+  DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_TOTAL_TIMEOUT_MS,
   usageRecordFromError,
@@ -178,6 +179,53 @@ describe('extractOutputText', () => {
       () => extractOutputText({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] }),
       /incomplete.*max_output_tokens/,
     );
+  });
+});
+
+describe('max_output_tokens and response status (REQ-019)', () => {
+  test('defaults to 16384, can be overridden, disabled with null, and extraBody wins', async () => {
+    assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 16384);
+    let m = mockFetch([jsonResponse(200, okData())]);
+    await callResponsesApi(baseOpts(m.impl));
+    assert.equal(m.calls[0].body.max_output_tokens, 16384);
+    m = mockFetch([jsonResponse(200, okData())]);
+    await callResponsesApi(baseOpts(m.impl, { maxOutputTokens: 500 }));
+    assert.equal(m.calls[0].body.max_output_tokens, 500);
+    m = mockFetch([jsonResponse(200, okData())]);
+    await callResponsesApi(baseOpts(m.impl, { maxOutputTokens: null }));
+    assert.equal('max_output_tokens' in m.calls[0].body, false);
+    m = mockFetch([jsonResponse(200, okData())]);
+    await callResponsesApi(baseOpts(m.impl, { extraBody: { max_output_tokens: 7 } }));
+    assert.equal(m.calls[0].body.max_output_tokens, 7);
+  });
+
+  test('rejects invalid maxOutputTokens', async () => {
+    const { impl } = mockFetch([]);
+    for (const bad of [0, -1, 1.5, '10', NaN]) {
+      await assert.rejects(callResponsesApi(baseOpts(impl, { maxOutputTokens: bad })), /maxOutputTokens/);
+    }
+  });
+
+  test('status "incomplete" throws OpenAIApiError with usage attached; completed and omitted status succeed', async () => {
+    const { impl } = mockFetch([jsonResponse(200, okData({}, { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output_text: '{"ok":' }))]);
+    await assert.rejects(callResponsesApi(baseOpts(impl)), (err) => {
+      assert.ok(err instanceof OpenAIApiError);
+      assert.equal(err.retryable, false);
+      assert.match(err.message, /status is "incomplete" \(reason: max_output_tokens\)/);
+      assert.equal(err.usage.output_tokens, 50);
+      assert.equal(err.model, 'gpt-6.2-sol');
+      return true;
+    });
+    const done = mockFetch([jsonResponse(200, okData({ ok: true }, { status: 'completed' }))]);
+    assert.deepEqual((await callResponsesApi(baseOpts(done.impl))).parsed, { ok: true });
+    const none = mockFetch([jsonResponse(200, okData())]);
+    assert.deepEqual((await callResponsesApi(baseOpts(none.impl))).parsed, { ok: true });
+  });
+
+  test('refusal in a non-completed response still throws OpenAIRefusalError', async () => {
+    const data = { status: 'incomplete', usage: okData().usage, output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }] };
+    const { impl } = mockFetch([jsonResponse(200, data)]);
+    await assert.rejects(callResponsesApi(baseOpts(impl)), (err) => err instanceof OpenAIRefusalError && err.usage?.output_tokens === 50);
   });
 });
 

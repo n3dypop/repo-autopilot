@@ -15,6 +15,9 @@ import {
   selectCoverageTargets,
   parseChurnLog,
   proposeTestFile,
+  readContractFile,
+  buildCandidates,
+  buildSyntheticSelection,
   RUNTIME_DEFAULTS,
   SCHEMA_NAME,
 } from '../scripts/select-coverage-targets.mjs';
@@ -189,7 +192,13 @@ describe('layer2 schema, prompts and workflow', () => {
     }
     const secrets = keyed(dig(callee, 'on', 'workflow_call', 'secrets'));
     assert.deepEqual([...secrets.keys()].sort(), ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_TOKEN', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
-    assert.equal(keyed(callerJob).get('secrets').value, 'inherit');
+    const callerSecrets = keyed(callerJob).get('secrets');
+    if (callerSecrets.value !== 'inherit') {
+      const passedSecrets = [...keyed(callerSecrets).keys()];
+      assert.ok(passedSecrets.length > 0, 'caller must pass secrets: inherit or an explicit secrets mapping');
+      for (const k of passedSecrets) assert.ok(secrets.has(k), `caller passes undeclared secret ${k}`);
+      assert.ok(passedSecrets.includes('ANTHROPIC_API_KEY') && passedSecrets.includes('OPENAI_API_KEY'));
+    }
     const callerPerms = keyed(dig(callerJob, 'permissions'));
     const rank = { none: 0, read: 1, write: 2 };
     for (const [id, job] of keyed(dig(callee, 'jobs'))) {
@@ -267,6 +276,84 @@ describe('child CLAUDE.md config extraction', () => {
 });
 
 // ---------------------------------------------------------------------------
+describe('REQ-019 selection & contract helpers', () => {
+  test('readContractFile prefers .github/autopilot/CLAUDE.md over CLAUDE.md', async () => {
+    const files = { '/w/.github/autopilot/CLAUDE.md': 'A', '/w/CLAUDE.md': 'B', '/w/PRODUCT.md': 'P' };
+    const readFileImpl = async (p) => {
+      const k = p.replace(/\\/g, '/');
+      if (k in files) return files[k];
+      throw Object.assign(new Error('nope'), { code: 'ENOENT' });
+    };
+    assert.deepEqual(
+      { c: (await readContractFile('/w', 'claude', { readFileImpl })).content, r: (await readContractFile('/w', 'claude', { readFileImpl })).relPath },
+      { c: 'A', r: '.github/autopilot/CLAUDE.md' },
+    );
+    delete files['/w/.github/autopilot/CLAUDE.md'];
+    assert.equal((await readContractFile('/w', 'claude', { readFileImpl })).relPath, 'CLAUDE.md');
+    assert.equal((await readContractFile('/w', 'product', { readFileImpl })).content, 'P');
+    const none = await readContractFile('/empty', 'claude', { readFileImpl });
+    assert.deepEqual({ content: none.content, relPath: none.relPath, filePath: none.filePath }, { content: '', relPath: null, filePath: null });
+    assert.equal((await readContractFile('/w', 'claude', { explicitPath: '/w/CLAUDE.md', readFileImpl })).content, 'B');
+  });
+
+  test('node_version and coverage_exclude are extracted with defaults and overrides', () => {
+    const md = '```autopilot\nnode_version: 20.11\ncoverage_exclude:\n  - "scripts/**"\n```\n';
+    const cfg = extractAutopilotConfigFromClaudeMd(md);
+    assert.equal(cfg.node_version, '20.11');
+    assert.equal(cfg.sources.node_version, 'claude_md');
+    assert.deepEqual(cfg.coverage_exclude, ['scripts/**']);
+    const def = extractAutopilotConfigFromClaudeMd('```autopilot\nnode_version: latest\n```\n');
+    assert.equal(def.node_version, '22');
+    assert.equal(def.sources.node_version, 'default');
+    assert.deepEqual(def.coverage_exclude, []);
+    assert.equal(resolveChildConfig(md, 'node', { node_version: '24' }).node_version, '24');
+    assert.throws(() => resolveChildConfig(md, 'node', { node_version: 'v24; rm' }), /node_version/);
+  });
+
+  test('buildCandidates skips unmeasured churn by default and honours coverage_exclude', () => {
+    const coverage = { files: [
+      { path: 'src/a.js', linesPct: 50, coveredLines: 5, totalLines: 10 },
+      { path: 'scripts/gen/x.js', linesPct: 0, coveredLines: 0, totalLines: 10 },
+    ] };
+    const churn = new Map([['src/unloaded.js', 9], ['src/a.js', 1]]);
+    const base = { coverage, churn, runtime: 'node', testFileRegex: TEST_RE };
+    assert.deepEqual(buildCandidates(base).map((c) => c.source_file).sort(), ['scripts/gen/x.js', 'src/a.js']);
+    assert.deepEqual(buildCandidates({ ...base, coverageExclude: ['scripts/**'] }).map((c) => c.source_file), ['src/a.js']);
+    const withChurn = buildCandidates({ ...base, includeUncoveredChurn: true });
+    assert.equal(withChurn.find((c) => c.source_file === 'src/unloaded.js').in_coverage_report, false);
+    assert.equal(buildCandidates({ ...base, includeUncoveredChurn: true, coverageExclude: ['src/unloaded.*'] }).some((c) => c.source_file === 'src/unloaded.js'), false);
+  });
+
+  test('proposeTestFile supports monorepo package conventions', () => {
+    const re = '^packages/[^/]+/test/.*\\.test\\.ts$';
+    assert.equal(proposeTestFile('packages/worker/src/auth.ts', 'node', re), 'packages/worker/test/auth.test.ts');
+    assert.equal(proposeTestFile('packages/worker/src/lib/auth.ts', 'node', re), 'packages/worker/test/lib/auth.test.ts');
+    assert.equal(proposeTestFile('src/auth.ts', 'node', re), null);
+  });
+
+  test('buildSyntheticSelection skips candidates whose test path cannot match the regex', () => {
+    const cands = [
+      { source_file: 'lib/unreachable.js', current_lines_pct: 0, churn_commits_30d: 9 },
+      { source_file: 'src/ok.js', current_lines_pct: 10, churn_commits_30d: 1 },
+    ];
+    const re = '^src/.*\\.test\\.js$';
+    const sel = buildSyntheticSelection(cands, 1, { runtime: 'node', testFileRegex: re });
+    assert.deepEqual(sel.targets.map((t) => t.source_file), ['src/ok.js']);
+    assert.equal(buildSyntheticSelection(cands, 1).targets[0].source_file, 'lib/unreachable.js');
+  });
+
+  test('dryRun stays offline even when OPENAI_API_KEY is present', async () => {
+    const r = await selectCoverageTargets({
+      tier: 'A', runtime: 'node', dryRun: true, env: { OPENAI_API_KEY: 'live-key' },
+      coverage: BEFORE, churnText: CHURN, claudeMd: '', testFileRegex: TEST_RE, workspaceRoot: '', logger: quiet,
+      tiersData: await readJson('config/tiers.json'),
+      callResponsesApiImpl: async () => { throw new Error('network call attempted'); },
+      fetchImpl: async () => { throw new Error('network call attempted'); },
+    });
+    assert.equal(r.source, 'synthetic');
+  });
+});
+
 describe('open nightly PR cap', () => {
   test('skips at >= 3 open PRs and fails safe on bad input', () => {
     assert.equal(shouldSkipForOpenNightlyPrs(0), false);

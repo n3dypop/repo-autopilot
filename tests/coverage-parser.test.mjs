@@ -208,7 +208,7 @@ describe('checkCoverageNetGain (Gate 4)', () => {
     const after = nodeSummary({ 'src/a.js': [6, 10], 'src/b.js': [5, 10] });
     const r = checkCoverageNetGain(base, after, ['src/a.js'], opts);
     assert.equal(r.ok, false);
-    assert.match(r.reason, /total line coverage regressed/);
+    assert.match(r.reason, /baseline file coverage regressed|total covered lines regressed/);
   });
 
   test('rejects when one target regresses while another gains', () => {
@@ -244,5 +244,96 @@ describe('checkCoverageNetGain (Gate 4)', () => {
     const py = (c) => ({ files: { 'pkg/m.py': { summary: { covered_lines: c, num_statements: 10 } } }, totals: { covered_lines: c, num_statements: 10 } });
     assert.equal(checkCoverageNetGain(py(2), py(4), ['pkg/m.py'], { runtime: 'python' }).ok, true);
     assert.equal(checkCoverageNetGain(py(4), py(2), ['pkg/m.py'], { runtime: 'python' }).ok, false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('LCOV parsing (REQ-019)', () => {
+  const LCOV = [
+    'TN:',
+    'SF:/ws/src/a.js',
+    'FNF:2', 'FNH:1',
+    'DA:1,1', 'DA:2,0', 'DA:3,4', 'DA:4,0',
+    'LF:4', 'LH:2',
+    'BRF:4', 'BRH:1',
+    'end_of_record',
+    'SF:/ws/src/b.js',
+    'DA:1,1,abcdef', 'DA:2,1',
+    'LF:2', 'LH:2',
+    'end_of_record',
+  ].join('\n');
+
+  test('parses node --test lcov output with DA, FN and BR counters', () => {
+    const r = parseCoverageReport(LCOV, 'node', { workspaceRoot: '/ws' });
+    assert.equal(r.runtime, 'node');
+    const a = r.files.find((f) => f.path === 'src/a.js');
+    assert.equal(a.totalLines, 4);
+    assert.equal(a.coveredLines, 2);
+    assert.equal(a.linesPct, 50);
+    assert.equal(a.branchesPct, 25);
+    assert.equal(a.functionsPct, 50);
+    const b = r.files.find((f) => f.path === 'src/b.js');
+    assert.equal(b.linesPct, 100);
+    assert.equal(b.branchesPct, null);
+    assert.equal(b.functionsPct, null);
+    assert.equal(r.total.totalLines, 6);
+    assert.equal(r.total.coveredLines, 4);
+  });
+
+  test('merged records for one file keep max hits per line', () => {
+    const merged = `${['SF:src/a.js', 'DA:1,0', 'DA:2,1', 'end_of_record', 'SF:./src/a.js', 'DA:1,3', 'DA:2,0', 'DA:3,0', 'end_of_record'].join('\n')}\n`;
+    const r = parseCoverageReport(merged, 'python');
+    assert.equal(r.files.length, 1);
+    assert.equal(r.files[0].totalLines, 3);
+    assert.equal(r.files[0].coveredLines, 2);
+  });
+
+  test('falls back to LF/LH when a record has no DA lines; strips go module', () => {
+    const r = parseCoverageReport('SF:github.com/o/r/pkg/x.go\nLF:10\nLH:7\nend_of_record\n', 'go', { goModulePath: 'github.com/o/r' });
+    assert.equal(r.files[0].path, 'pkg/x.go');
+    assert.equal(r.files[0].coveredLines, 7);
+    assert.equal(r.files[0].totalLines, 10);
+  });
+
+  test('JSON input is still parsed as JSON', () => {
+    assert.equal(parseCoverageReport(nodeSummary({ 'src/a.js': [1, 2] }), 'node', { workspaceRoot: '/home/runner/work/app/app' }).files[0].linesPct, 50);
+  });
+});
+
+describe('Gate 4 per-file baseline non-regression (REQ-019)', () => {
+  const f = (path, c, t) => ({ path, linesPct: Math.round((c / t) * 10000) / 100, coveredLines: c, totalLines: t });
+  const rep = (files) => {
+    const c = files.reduce((s, x) => s + x.coveredLines, 0);
+    const t = files.reduce((s, x) => s + x.totalLines, 0);
+    return { total: f('total', c, t), files };
+  };
+
+  test('newly loaded 80% file that dilutes aggregate pct still passes', () => {
+    const base = rep([f('src/a.js', 5, 10), f('src/big.js', 4582, 4597)]);
+    const after = rep([f('src/a.js', 8, 10), f('src/big.js', 4582, 4597), f('src/new.js', 80, 100)]);
+    assert.ok(after.total.linesPct < base.total.linesPct);
+    const r = checkCoverageNetGain(base, after, ['src/a.js']);
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(r.total.regressed, false);
+    assert.deepEqual(r.total.regressedFiles, []);
+    assert.equal(r.total.afterCoveredLines, 4670);
+  });
+
+  test('non-target baseline file losing lines fails even if target gains more', () => {
+    const base = rep([f('src/a.js', 5, 10), f('src/b.js', 50, 60)]);
+    const after = rep([f('src/a.js', 10, 10), f('src/b.js', 49, 60)]);
+    assert.ok(after.total.coveredLines > base.total.coveredLines);
+    const r = checkCoverageNetGain(base, after, ['src/a.js']);
+    assert.equal(r.ok, false);
+    assert.deepEqual(r.total.regressedFiles, ['src/b.js']);
+    assert.match(r.reason, /baseline file coverage regressed: src\/b\.js/);
+  });
+
+  test('baseline file missing after the change counts as regressed', () => {
+    const base = rep([f('src/a.js', 5, 10), f('src/b.js', 5, 10)]);
+    const after = rep([f('src/a.js', 9, 10)]);
+    const r = checkCoverageNetGain(base, after, ['src/a.js']);
+    assert.equal(r.ok, false);
+    assert.deepEqual(r.total.regressedFiles, ['src/b.js']);
   });
 });

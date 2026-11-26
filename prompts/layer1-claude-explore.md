@@ -16,15 +16,18 @@ is to give that auditor the repository context it cannot see itself.
 
 ## Procedure
 
-1. **Read the repository contract.** Read `CLAUDE.md` at the repository root (the current working
-   directory) if it exists. Note the `security_critical_paths` list, test conventions and canonical
+1. **Read the repository contract.** Read `.github/autopilot/CLAUDE.md` first if it exists, otherwise
+   `CLAUDE.md` at the repository root (the current working directory). Note the `security_critical_paths` list, test conventions and canonical
    commands. If it is missing, say so in `summary` and continue.
-2. **Read the PR diff** at `/tmp/ai-work/pr.diff` (also available via `git diff`). Identify every
+2. **Read the PR diff** at `/tmp/ai-work/prompt/pr.diff` (also available via `git diff`). Identify every
    changed file and the intent of the change.
 3. **Trace the change** in the checked-out repository:
    - Callers of changed functions/exports and the callees they now depend on (`Grep` for symbols).
    - Invariants the changed code must preserve (validation, authorization checks, error handling,
      transactional/ordering assumptions, concurrency, resource cleanup).
+   - Upstream producer invariants for changed fields/types: do the upstream serializers, validators
+     or constructors guarantee a field is non-null, bounded or well-formed? Record this so the
+     auditor can tell reachable bugs from merely defensive edge cases.
    - Existing tests covering the changed code and what they do *not* cover.
    - Whether any changed path matches `security_critical_paths`, or touches authn/authz, sessions,
      secrets, payments/billing, input parsing, file/OS access, SQL/queries, deserialization,

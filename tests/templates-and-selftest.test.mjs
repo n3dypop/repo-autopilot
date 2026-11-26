@@ -18,6 +18,7 @@ const read = async (rel) => (await readFile(path.join(ROOT, rel), 'utf8')).repla
 
 const CHILD_WORKFLOWS = ['ai-qa-events.yml', 'ai-qa-schedules.yml'];
 const PLACEHOLDER_OWNER = 'YOUR_ORG_OR_USER';
+const ALLOWED_SECRETS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'COST_WEBHOOK_URL', 'COST_WEBHOOK_TOKEN', 'AUTOPILOT_PAT'];
 const TODO_MARKER = '<!-- TODO: Customize for your repository -->';
 
 /** Parse `key: value` lines from all ```autopilot fenced blocks (inline ` #` comments stripped). */
@@ -182,7 +183,11 @@ describe('templates/child-workflows', async () => {
           new RegExp(`^${PLACEHOLDER_OWNER}/repo-autopilot/\\.github/workflows/layer[1-5]-[a-z0-9-]+\\.yml@main$`),
           `job ${j.id} uses "${uses}"`,
         );
-        assert.equal(scalar(j.props.get('secrets')), 'inherit', `job ${j.id} secrets`);
+        const secretsMap = keyed(j.props.get('secrets'));
+        assert.deepEqual([...secretsMap.keys()].sort(), [...ALLOWED_SECRETS].sort(), `job ${j.id} must forward exactly the allowed secrets`);
+        for (const name of ALLOWED_SECRETS) {
+          assert.equal(scalar(secretsMap.get(name)), `\${{ secrets.${name} }}`, `job ${j.id} secret ${name}`);
+        }
         assert.ok(j.props.has('permissions'), `job ${j.id} missing permissions`);
         const withMap = keyed(j.props.get('with'));
         assert.match(unq(scalar(withMap.get('repo_tier'))), /^[SAB]$/, `job ${j.id} repo_tier`);
@@ -200,7 +205,10 @@ describe('templates/child-workflows', async () => {
       assert.ok(owners.length > 0);
       for (const o of owners) assert.equal(o, PLACEHOLDER_OWNER);
       assert.doesNotMatch(yml, /(sk-proj-|sk-ant-|ghp_|gho_|github_pat_)[A-Za-z0-9_-]{6,}/);
-      assert.doesNotMatch(code, /\$\{\{\s*secrets\./, 'use `secrets: inherit` instead of explicit secret references');
+      assert.doesNotMatch(code, /secrets:\s*inherit/, 'never use `secrets: inherit`; forward explicit secrets');
+      const referenced = [...code.matchAll(/\$\{\{\s*secrets\.([A-Z][A-Z0-9_]*)\s*\}\}/g)].map((m) => m[1]);
+      assert.ok(referenced.length > 0);
+      for (const n of referenced) assert.ok(ALLOWED_SECRETS.includes(n), `unexpected forwarded secret ${n}`);
       assert.doesNotMatch(yml, /[A-Za-z]:\\|\/Users\/|\/home\/[a-z]/);
     });
   }
@@ -226,6 +234,10 @@ describe('templates/child-workflows', async () => {
 
     assert.ok(ifOf('product-prototype').includes("github.event.label.name == 'ai-prototype'"));
     assert.ok(ifOf('product-prototype').includes(FORK_GUARD));
+    // Public Issue label guard: only OWNER / MEMBER / COLLABORATOR authors may trigger paid write layers.
+    const ASSOC = `(github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))`;
+    assert.ok(ifOf('label-fix').includes(ASSOC), 'label-fix author_association guard');
+    assert.ok(ifOf('product-prototype').includes(ASSOC), 'product-prototype author_association guard');
     // Dedicated write-scoped entry point (ideation's layer5-product-evolve.yml stays read-only).
     assert.match(scalar(jobs['product-prototype'].get('uses')), /layer5-prototype\.yml@/);
     assert.equal(keyed(jobs['product-prototype'].get('with')).get('mode'), undefined);

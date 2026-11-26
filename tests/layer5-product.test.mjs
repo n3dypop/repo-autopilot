@@ -461,6 +461,122 @@ describe('prototype gates', () => {
   });
 });
 
+describe('REQ-020: non-goal phrases, forbidden_terms, contracts, author gate', () => {
+  const HEADROOM_NON_GOALS = [
+    'Never read, transmit, or store provider credentials, API keys, OAuth tokens, emails, account IDs, organization IDs, raw CLI output, or local file paths.',
+    'Never exceed Cloudflare Workers + D1 Free Plan daily read/write limits.',
+    'Never change pricing/billing.',
+  ];
+
+  test('nonGoalPhrases keeps REQ-013 behavior', () => {
+    const phrases = nonGoalPhrases('Never change pricing, billing, or payment flows.');
+    for (const p of ['change pricing billing or payment flows', 'pricing', 'billing', 'payment flows']) assert.ok(phrases.includes(p), p);
+    assert.deepEqual(nonGoalPhrases('TODO: e.g. "no enterprise sso"'), []);
+  });
+
+  test('compound verb prefixes are stripped and generic words never become standalone bans', () => {
+    const creds = nonGoalPhrases(HEADROOM_NON_GOALS[0]);
+    for (const p of ['provider credentials', 'api keys', 'oauth tokens', 'emails', 'account ids', 'organization ids', 'raw cli output', 'local file paths']) assert.ok(creds.includes(p), p);
+    for (const bad of ['read', 'transmit', 'store', 'or store provider credentials', 'paths', 'output']) assert.ok(!creds.includes(bad), `unexpected phrase ${bad}`);
+    const limits = nonGoalPhrases(HEADROOM_NON_GOALS[1]);
+    assert.ok(limits.includes('cloudflare workers d1 free plan daily read write limits'));
+    for (const bad of ['write limits', 'read', 'write', 'limits']) assert.ok(!limits.includes(bad), `unexpected phrase ${bad}`);
+  });
+
+  test('Headroom probe: harmless read proposal passes; token storage and pricing/billing are dropped', () => {
+    const mk = (title) => ({ title, implementation_sketch: 'x', touches_non_goal: false });
+    const ok = mk('Read existing config validity booleans');
+    const { kept, dropped } = filterCompliantProposals([ok, mk('Store OAuth tokens'), mk('Add pricing/billing page')], HEADROOM_NON_GOALS);
+    assert.deepEqual(kept, [ok]);
+    assert.equal(dropped.length, 2);
+  });
+
+  test('forbidden_terms: parsed from PRODUCT.md and enforced on title + sketch', () => {
+    const md = `${PRODUCT_MD}\n\`\`\`autopilot\nforbidden_terms:\n  - "telemetry upload"\n  - "TODO"\n\`\`\`\n`;
+    const contract = parseProductMdContract(md);
+    assert.deepEqual(contract.forbiddenTerms, ['telemetry upload']);
+    assert.deepEqual(parseProductMdContract(PRODUCT_MD).forbiddenTerms, []);
+    const ok = { title: 'Faster start', implementation_sketch: 'cache', touches_non_goal: false };
+    const bad = { title: 'Faster start', implementation_sketch: 'Add Telemetry Upload on boot', touches_non_goal: false };
+    const logs = [];
+    const { kept, dropped } = filterCompliantProposals([ok, bad], [], { forbiddenTerms: contract.forbiddenTerms, logger: { warn: (m) => logs.push(m) } });
+    assert.deepEqual(kept, [ok]);
+    assert.match(dropped[0].reason, /forbidden_terms "telemetry upload"/);
+    assert.equal(logs.length, 1);
+  });
+
+  test('runLayer5Product ideation applies forbidden_terms; --dry-run never calls OpenAI with a key', async () => {
+    const md = `${PRODUCT_MD}\n\`\`\`autopilot\nforbidden_terms:\n  - "dry run example"\n\`\`\`\n`;
+    const res = await runLayer5Product({
+      mode: 'pm-ideation', tier: 'S', productMdText: md, claudeReport: 'r', dryRun: true, env: { OPENAI_API_KEY: 'k' }, logger: quiet,
+      callResponsesApiImpl: async () => { throw new Error('live call in dry-run'); },
+    });
+    assert.equal(res.source, 'synthetic');
+    assert.equal(res.kept.length, 0);
+    assert.equal(res.dropped.length, 1);
+    assert.match(res.dropped[0].reason, /forbidden_terms/);
+  });
+
+  const norm = (p) => String(p).replace(/\\/g, '/');
+  const mkRead = (map) => async (p) => {
+    const k = norm(p);
+    if (map.has(k)) return map.get(k);
+    if (k.includes('/prompts/')) return readFile(p, 'utf8');
+    throw Object.assign(new Error('nf'), { code: 'ENOENT' });
+  };
+  const prep = (map, extra = {}) => {
+    const writes = new Map();
+    return runPrepare({
+      tier: 'S', runtime: 'node', workspace: '/w', overrides: { test_cmd: 'npm test' }, promptOut: '/o/p.md',
+      readFileImpl: mkRead(map), writeFileImpl: async (p, t) => { writes.set(p, t); }, mkdirImpl: async () => {},
+      logger: { log() {}, error() {}, warn() {} }, ...extra,
+    }).then((r) => ({ r, writes }));
+  };
+
+  test('runPrepare resolves .github/autopilot/{CLAUDE,PRODUCT}.md before root files', async () => {
+    const AP_PRODUCT = PRODUCT_MD.replace('bottleneck: activation', 'bottleneck: AUTOPILOT-BOTTLENECK');
+    const ROOT_PRODUCT = PRODUCT_MD.replace('bottleneck: activation', 'bottleneck: ROOT-BOTTLENECK');
+    const AP_CLAUDE = CLAUDE_MD.replace('npm test', 'npm run ap-test');
+    const { r } = await prep(new Map([
+      ['/w/.github/autopilot/PRODUCT.md', AP_PRODUCT], ['/w/PRODUCT.md', ROOT_PRODUCT],
+      ['/w/.github/autopilot/CLAUDE.md', AP_CLAUDE], ['/w/CLAUDE.md', CLAUDE_MD],
+    ]), { mode: 'ux-friction', overrides: {} });
+    assert.equal(r.contract.bottleneck, 'AUTOPILOT-BOTTLENECK');
+    assert.equal(r.outputs.test_cmd, 'npm run ap-test');
+    const rootOnly = await prep(new Map([['/w/PRODUCT.md', ROOT_PRODUCT], ['/w/CLAUDE.md', CLAUDE_MD]]), { mode: 'ux-friction', overrides: {} });
+    assert.equal(rootOnly.r.contract.bottleneck, 'ROOT-BOTTLENECK');
+    assert.equal(rootOnly.r.outputs.test_cmd, 'npm test');
+    const protoAp = await prep(new Map([['/w/.github/autopilot/PRODUCT.md', AP_PRODUCT], ['/w/.github/autopilot/CLAUDE.md', AP_CLAUDE]]), { mode: 'prototype', overrides: {}, event: { issue: { number: 1, title: 't', body: 'b' } } });
+    assert.equal(protoAp.r.outputs.test_cmd, 'npm run ap-test');
+  });
+
+  test('runPrepare skips every mode without PRODUCT.md (no prompt, no spend)', async () => {
+    for (const mode of ['ux-friction', 'pm-ideation']) {
+      const { r, writes } = await prep(new Map([['/w/CLAUDE.md', CLAUDE_MD]]), { mode });
+      assert.equal(r.run, false, mode);
+      assert.equal(r.outputs.run, false, mode);
+      assert.ok(!writes.has('/o/p.md'));
+    }
+    const { r } = await prep(new Map([['/w/PRODUCT.md', PRODUCT_MD], ['/w/CLAUDE.md', CLAUDE_MD]]), { mode: 'pm-ideation' });
+    assert.equal(r.run, true);
+  });
+
+  test('runPrepare skips ai-prototype for untrusted Issue authors only', async () => {
+    const files = new Map([['/w/PRODUCT.md', PRODUCT_MD], ['/w/CLAUDE.md', CLAUDE_MD]]);
+    const ev = (assoc) => ({ issue: { number: 3, title: 't', body: 'b', author_association: assoc } });
+    const warnings = [];
+    const logger = { log() {}, error() {}, warn: (m) => warnings.push(m) };
+    const bad = await prep(files, { mode: 'prototype', event: ev('NONE'), logger });
+    assert.equal(bad.r.run, false);
+    assert.ok(!bad.writes.has('/o/p.md'));
+    assert.ok(warnings.some((m) => /::warning::/.test(m)));
+    assert.equal((await prep(files, { mode: 'prototype', event: ev('OWNER') })).r.run, true);
+    assert.equal((await prep(files, { mode: 'prototype', event: { issue: { number: 3, title: 't', body: 'b' } } })).r.run, true);
+    // Author association never gates scheduled ideation.
+    assert.equal((await prep(files, { mode: 'ux-friction', event: ev('NONE') })).r.run, true);
+  });
+});
+
 describe('CLI --dry-run', () => {
   test('ux-friction and prototype run offline without API keys', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'layer5-'));

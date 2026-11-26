@@ -292,8 +292,9 @@ describe('runLayer1Audit', () => {
       captured = opts;
       return { parsed: audit([]), usage: { input_tokens: 10, cached_tokens: 0, output_tokens: 5 }, model: opts.model };
     };
+    const live = { repo: 'acme/app', prNumber: 1, upsertIssueCommentImpl: async (a) => ({ action: 'created', body: a.body }) };
     const deep = await runLayer1Audit({
-      tier: 'S', deepAudit: true, diffText: SAMPLE_DIFF, claudeRaw: CLAUDE_RAW, claudeMd: null, dryRun: true,
+      tier: 'S', deepAudit: true, diffText: SAMPLE_DIFF, claudeRaw: CLAUDE_RAW, claudeMd: null, ...live,
       env: { OPENAI_API_KEY: 'k' }, callResponsesApiImpl, logger: silent,
     });
     assert.equal(deep.tierConfig.claude.model, 'opus');
@@ -303,10 +304,10 @@ describe('runLayer1Audit', () => {
     assert.equal(captured.schemaName, 'layer1_openai_audit');
     assert.equal(captured.schema.additionalProperties, false);
     assert.match(deep.comment, /Tier S · deep-audit · Claude: opus · OpenAI: gpt-6\.2-astra \(xhigh\)/);
-    assert.equal(deep.upsert.action, 'dry-run');
+    assert.equal(deep.source, 'openai');
 
     const normal = await runLayer1Audit({
-      tier: 'S', diffText: SAMPLE_DIFF, claudeRaw: CLAUDE_RAW, claudeMd: null, dryRun: true,
+      tier: 'S', diffText: SAMPLE_DIFF, claudeRaw: CLAUDE_RAW, claudeMd: null, ...live,
       env: { OPENAI_API_KEY: 'k' }, callResponsesApiImpl, logger: silent,
     });
     assert.equal(normal.tierConfig.claude.model, 'sonnet');
@@ -411,6 +412,40 @@ describe('formatLayer1Comment', () => {
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
+
+describe('REQ-020: offline dry-run and child contract resolution', () => {
+  const ws = path.resolve('/ws');
+  const files = (entries) => async (p) => {
+    const hit = entries[path.relative(ws, path.resolve(String(p))).split(path.sep).join('/')];
+    if (hit !== undefined) return hit;
+    throw Object.assign(new Error('nf'), { code: 'ENOENT' });
+  };
+  const run = (extra) => runLayer1Audit({ tier: 'A', diffText: SAMPLE_DIFF, claudeRaw: CLAUDE_RAW, dryRun: true, env: {}, logger: silent, workspace: ws, ...extra });
+
+  test('--dry-run never calls OpenAI even when OPENAI_API_KEY is set', async () => {
+    const r = await run({ env: { OPENAI_API_KEY: 'k' }, callResponsesApiImpl: async () => { throw new Error('live call'); } });
+    assert.equal(r.source, 'synthetic');
+  });
+
+  test('prefers <workspace>/.github/autopilot/CLAUDE.md, then root CLAUDE.md', async () => {
+    const both = await run({ readFileImpl: files({ '.github/autopilot/CLAUDE.md': 'AUTOPILOT-CONTRACT', 'CLAUDE.md': 'ROOT-CONTRACT' }) });
+    assert.match(both.openaiInput, /AUTOPILOT-CONTRACT/);
+    assert.doesNotMatch(both.openaiInput, /ROOT-CONTRACT/);
+    const rootOnly = await run({ readFileImpl: files({ 'CLAUDE.md': 'ROOT-CONTRACT' }) });
+    assert.match(rootOnly.openaiInput, /ROOT-CONTRACT/);
+    const none = await run({ readFileImpl: files({}) });
+    assert.match(none.openaiInput, /CLAUDE\.md not found/);
+  });
+
+  test('a claudeMdPath pointing at a missing <workspace>/CLAUDE.md falls back; an existing explicit path wins', async () => {
+    const readFileImpl = files({ '.github/autopilot/CLAUDE.md': 'AUTOPILOT-CONTRACT', 'custom/other.md': 'EXPLICIT-CONTRACT', 'CLAUDE.md': 'ROOT-CONTRACT' });
+    const missingRoot = await run({ claudeMdPath: path.join(ws, 'CLAUDE.md'), readFileImpl: files({ '.github/autopilot/CLAUDE.md': 'AUTOPILOT-CONTRACT' }) });
+    assert.match(missingRoot.openaiInput, /AUTOPILOT-CONTRACT/);
+    const explicit = await run({ claudeMdPath: path.join(ws, 'custom', 'other.md'), readFileImpl });
+    assert.match(explicit.openaiInput, /EXPLICIT-CONTRACT/);
+    assert.doesNotMatch(explicit.openaiInput, /AUTOPILOT-CONTRACT/);
+  });
+});
 
 describe('run-layer1-audit CLI', () => {
   const cleanEnv = () => {

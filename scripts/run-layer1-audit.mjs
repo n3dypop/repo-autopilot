@@ -289,6 +289,7 @@ export async function runLayer1Audit(options = {}) {
     schemaPath = DEFAULT_SCHEMA_PATH,
     promptPath = DEFAULT_PROMPT_PATH,
     claudeModel = null,
+    workspace = env?.GITHUB_WORKSPACE ?? null,
     callResponsesApiImpl = callResponsesApi,
     upsertIssueCommentImpl = upsertIssueComment,
     fetchImpl = globalThis.fetch,
@@ -314,7 +315,26 @@ export async function runLayer1Audit(options = {}) {
   const claudeSource = claudeRaw !== undefined ? claudeRaw : await readOptional(claudeJsonPath, readFileImpl);
   const { review: claudeReview, plainText: claudePlainText } = parseClaudeExploration(claudeSource ?? '');
   if (!claudeReview) logger.warn?.('::warning::layer1: Claude exploration JSON unavailable; auditing the diff without it.');
-  const claudeMd = claudeMdInput !== undefined ? claudeMdInput : await readOptional(claudeMdPath, readFileImpl);
+  let claudeMd = claudeMdInput;
+  if (claudeMd === undefined) {
+    const wsRoot = workspace ? path.resolve(workspace) : null;
+    const rootClaude = wsRoot ? path.join(wsRoot, 'CLAUDE.md') : null;
+    const explicit = claudeMdPath ? path.resolve(claudeMdPath) : null;
+    const autopilotClaude = wsRoot ? path.join(wsRoot, '.github', 'autopilot', 'CLAUDE.md') : null;
+    const candidates = [];
+    if (explicit) {
+      // An explicit path that exists wins; a missing <workspace>/CLAUDE.md falls back to the autopilot contract.
+      candidates.push(claudeMdPath);
+      if (autopilotClaude && explicit === rootClaude) candidates.push(autopilotClaude);
+    } else if (wsRoot) {
+      candidates.push(autopilotClaude, rootClaude);
+    }
+    claudeMd = null;
+    for (const candidate of candidates) {
+      claudeMd = await readOptional(candidate, readFileImpl);
+      if (claudeMd !== null) break;
+    }
+  }
 
   // 3. OpenAI audit (mock > synthetic dry-run > live).
   const input = buildAuditInput({ repo, prNumber, tier, deepAudit: !!deepAudit, claudeMd, claudeReview, claudePlainText, diff });
@@ -327,7 +347,7 @@ export async function runLayer1Audit(options = {}) {
   if (mockData !== undefined) {
     source = 'mock';
     response = parseMockOpenAi(mockData, tierCfg.openai.model);
-  } else if (dryRun && !apiKey) {
+  } else if (dryRun) {
     source = 'synthetic';
     response = { parsed: buildSyntheticAudit(diff, claudeReview), usage: extractUsage({}), model: tierCfg.openai.model };
   } else {
@@ -425,6 +445,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'claude-json': { type: 'string' },
       'claude-md': { type: 'string' },
       'claude-model': { type: 'string' },
+      workspace: { type: 'string' },
       repo: { type: 'string' },
       'pr-number': { type: 'string' },
       'fail-on-critical': { type: 'boolean', default: false },
@@ -444,6 +465,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     claudeJsonPath: values['claude-json'] ?? null,
     claudeMdPath: values['claude-md'] ?? null,
     claudeModel: values['claude-model'] ?? null,
+    workspace: values.workspace ?? env.GITHUB_WORKSPACE ?? null,
     repo: values.repo ?? env.GITHUB_REPOSITORY ?? null,
     prNumber: values['pr-number'] ?? null,
     failOnCritical: values['fail-on-critical'],

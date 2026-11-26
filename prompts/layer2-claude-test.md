@@ -31,7 +31,8 @@ automatically unless they pass four mechanical gates:
 
 ## Procedure
 
-1. Read the child `CLAUDE.md` and `/tmp/ai-work/targets.json`. For each target, read the source file
+1. Read `.github/autopilot/CLAUDE.md` (or the root `CLAUDE.md` if that does not exist) and inspect the
+   `## Targets` JSON section provided inline in this prompt. For each target, read the source file
    and any existing tests for it.
 2. Write tests for the listed `scenarios_to_test`, prioritising currently uncovered branches and error
    paths. Assert on observable behaviour, not implementation details.

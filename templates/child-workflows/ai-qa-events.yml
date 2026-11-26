@@ -6,7 +6,10 @@
 #      Pin `@main` to a release tag or commit SHA for production use.
 #   3. Set `repo_tier` (S | A | B) and `runtime` (node | python | go) below.
 #   4. Add repository/organization secrets: ANTHROPIC_API_KEY, OPENAI_API_KEY
-#      (optional: COST_WEBHOOK_URL). They are forwarded via `secrets: inherit`.
+#      (optional: COST_WEBHOOK_URL, COST_WEBHOOK_TOKEN, AUTOPILOT_PAT). Each job forwards only these
+#      named secrets explicitly (least privilege); unrelated repository secrets are never passed on.
+#      Issue-label jobs (`ai-fix` / `ai-prototype`) additionally require the issue author to be an
+#      OWNER, MEMBER or COLLABORATOR (public issues from strangers never trigger paid AI runs).
 #   5. Settings > Actions > General: enable "Allow GitHub Actions to create and approve pull requests"
 #      so Layer 4/5 can open Draft PRs.
 #
@@ -43,14 +46,20 @@ jobs:
     with:
       repo_tier: 'A'      # S | A | B — see repo-autopilot config/tiers.json
       runtime: 'node'     # node | python | go
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
 
   # Layer 4: minimal-diff fix + OpenAI re-audit, triggered by the `ai-fix` label on an Issue or same-repo PR.
   label-fix:
     if: >-
       github.event.label.name == 'ai-fix' &&
       (github.event_name == 'issues' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     concurrency:
       group: ai-qa-label-fix-${{ github.event.issue.number || github.event.pull_request.number }}
       cancel-in-progress: true
@@ -62,14 +71,20 @@ jobs:
     with:
       repo_tier: 'A'
       runtime: 'node'
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
 
   # Layer 5: feature-flagged MVP Draft PR, triggered by the `ai-prototype` label on an Issue or same-repo PR.
   product-prototype:
     if: >-
       github.event.label.name == 'ai-prototype' &&
       (github.event_name == 'issues' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     concurrency:
       group: ai-qa-product-prototype-${{ github.event.issue.number || github.event.pull_request.number }}
       cancel-in-progress: true
@@ -81,4 +96,9 @@ jobs:
     with:
       repo_tier: 'A'
       runtime: 'node'
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}

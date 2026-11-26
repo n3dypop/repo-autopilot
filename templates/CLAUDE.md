@@ -1,5 +1,9 @@
 # CLAUDE.md — Engineering Contract for AI Agents
 
+> **Placement:** save this file as `.github/autopilot/CLAUDE.md` (recommended when your root `CLAUDE.md`
+> is gitignored or holds interactive local instructions) or as root `CLAUDE.md`. The
+> `.github/autopilot/` copy takes priority when both exist.
+
 <!-- TODO: Customize for your repository -->
 <!--
   This file is read by `repo-autopilot` reusable workflows (Layers 1–5) and by
@@ -39,6 +43,19 @@ test: npm test
 test_single: npx vitest run <file>
 test_coverage: npm run test:coverage
 coverage_output: coverage/coverage-summary.json   # Node: istanbul json-summary | Python: coverage.json (coverage json)
+```
+
+Coverage formats: Istanbul JSON (`coverage/coverage-summary.json`) and LCOV (`coverage/lcov.info`) are both
+supported. Native `node:test` projects can use LCOV, for example
+`test_coverage: node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info`
+with `coverage_output: coverage/lcov.info`.
+
+Optional: exclude files from Layer 2 coverage-target selection (globs, repo-relative POSIX paths):
+
+```autopilot
+coverage_exclude:
+  - "**/*.generated.*"
+  - src/vendor/**
 ```
 
 <!--

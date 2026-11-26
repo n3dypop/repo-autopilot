@@ -27,6 +27,10 @@ import {
   findUnreviewedFiles,
   runPreTestGate,
   runReportFailure,
+  isTrustedIssueAuthor,
+  TRUSTED_AUTHOR_ASSOCIATIONS,
+  CONTRACT_RE,
+  CI_CONFIG_RE,
   main,
   MARKER,
   SCHEMA_NAME,
@@ -367,6 +371,97 @@ describe('verdict & runLayer4Verify', () => {
     assert.match(writes.get('/tmp/ai-work/prompt.md'), /Minimal-Diff Bug Fix[\s\S]*src\/auth\/\*\*[\s\S]*ignore rules/);
     const off = await runPrepare({ tier: 'B', runtime: 'node', workspace: '/w', overrides: { test_cmd: 'npm test' }, readFileImpl: async () => { throw Object.assign(new Error(), { code: 'ENOENT' }); }, writeFileImpl: async () => {}, mkdirImpl: async () => {} });
     assert.equal(off.run, false);
+  });
+});
+
+describe('REQ-020: truncation guard, author gate, contract fallback, offline dry-run', () => {
+  test('a >60 KB fix diff is rejected before any OpenAI call', async () => {
+    const big = Array.from({ length: 2500 }, (_, i) => `+const v${i} = "${'x'.repeat(40)}";`).join('\n');
+    const bigDiff = `diff --git a/src/math.ts b/src/math.ts\n--- a/src/math.ts\n+++ b/src/math.ts\n@@ -0,0 +1,2500 @@\n${big}\n`;
+    let calls = 0;
+    const { opts } = baseOpts({
+      diffText: bigDiff,
+      env: { OPENAI_API_KEY: 'k', GH_TOKEN: 't' },
+      callResponsesApiImpl: async () => { calls++; return { parsed: APPROVE, usage: {}, model: 'm' }; },
+    });
+    const r = await runLayer4Verify(opts);
+    assert.equal(calls, 0);
+    assert.equal(r.approved, false);
+    assert.equal(r.source, 'skipped');
+    assert.ok(r.reasons.some((x) => /exceeded/.test(x)), r.reasons.join('; '));
+    assert.ok(!r.reasons.includes('OpenAI re-audit was not run'));
+  });
+
+  test('--dry-run never calls OpenAI even when OPENAI_API_KEY is set', async () => {
+    const { opts } = baseOpts({
+      dryRun: true,
+      env: { OPENAI_API_KEY: 'k' },
+      callResponsesApiImpl: async () => { throw new Error('live call in dry-run'); },
+    });
+    const r = await runLayer4Verify(opts);
+    assert.equal(r.source, 'synthetic');
+    assert.equal(r.approved, false);
+  });
+
+  test('isTrustedIssueAuthor gates on author_association with synthetic-fixture compatibility', () => {
+    assert.deepEqual([...TRUSTED_AUTHOR_ASSOCIATIONS], ['OWNER', 'MEMBER', 'COLLABORATOR']);
+    for (const a of ['OWNER', 'member', ' Collaborator ']) assert.equal(isTrustedIssueAuthor({ issue: { author_association: a } }), true, a);
+    for (const a of ['NONE', 'CONTRIBUTOR', 'FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'MANNEQUIN']) assert.equal(isTrustedIssueAuthor({ issue: { author_association: a } }), false, a);
+    assert.equal(isTrustedIssueAuthor({ issue: { number: 1 } }), true);
+    assert.equal(isTrustedIssueAuthor({ issue: { author_association: '  ' } }), true);
+    assert.equal(isTrustedIssueAuthor({ pull_request: { author_association: 'NONE' } }), true);
+    assert.equal(isTrustedIssueAuthor(null), true);
+  });
+
+  test('runPrepare skips an Issue opened by an untrusted author (no prompt generated)', async () => {
+    const writes = new Map();
+    const warnings = [];
+    const mk = (assoc) => runPrepare({
+      tier: 'S', runtime: 'node', workspace: '/w', overrides: { test_cmd: 'npm test' }, promptOut: '/o/prompt.md',
+      event: { issue: { number: 5, title: 'Bug', body: 'x', author_association: assoc } },
+      readFileImpl: async (p) => (String(p).replace(/\\/g, '/') === '/w/CLAUDE.md' ? CLAUDE_MD : readFile(p, 'utf8')),
+      writeFileImpl: async (p, t) => { writes.set(p, t); }, mkdirImpl: async () => {},
+      logger: { log() {}, error() {}, warn: (m) => warnings.push(m) },
+    });
+    const bad = await mk('NONE');
+    assert.equal(bad.run, false);
+    assert.equal(bad.outputs.run, false);
+    assert.ok(!writes.has('/o/prompt.md'));
+    assert.ok(warnings.some((m) => /::warning::/.test(m)));
+    const good = await mk('MEMBER');
+    assert.equal(good.run, true);
+    assert.ok(writes.has('/o/prompt.md'));
+  });
+
+  test('runPrepare / runLayer4Verify resolve .github/autopilot/CLAUDE.md before root CLAUDE.md', async () => {
+    const norm = (p) => String(p).replace(/\\/g, '/');
+    const AP = ['```autopilot', 'test: npm run autopilot-test', 'security_critical_paths:', '  - "ap/secret/**"', '```', ''].join('\n');
+    const RT = ['```autopilot', 'test: npm run root-test', 'security_critical_paths:', '  - "root/secret/**"', '```', ''].join('\n');
+    const mkRead = (map) => async (p) => {
+      const k = norm(p);
+      if (map.has(k)) return map.get(k);
+      if (k.includes('/prompts/') || k.endsWith('.json')) return readFile(p, 'utf8');
+      throw Object.assign(new Error('nf'), { code: 'ENOENT' });
+    };
+    const both = new Map([['/w/.github/autopilot/CLAUDE.md', AP], ['/w/CLAUDE.md', RT]]);
+    const prep = await runPrepare({ tier: 'S', runtime: 'node', workspace: '/w', readFileImpl: mkRead(both), writeFileImpl: async () => {}, mkdirImpl: async () => {} });
+    assert.equal(prep.outputs.test_cmd, 'npm run autopilot-test');
+    assert.deepEqual(prep.securityPaths, ['ap/secret/**']);
+    const rootOnly = await runPrepare({ tier: 'S', runtime: 'node', workspace: '/w', readFileImpl: mkRead(new Map([['/w/CLAUDE.md', RT]])), writeFileImpl: async () => {}, mkdirImpl: async () => {} });
+    assert.equal(rootOnly.outputs.test_cmd, 'npm run root-test');
+    // Verify: a gate violation under the autopilot-declared path proves the same resolution.
+    const { opts } = baseOpts({ claudeMdText: undefined, workspace: '/w', readFileImpl: mkRead(both), porcelainText: ' M ap/secret/key.ts\n' });
+    const r = await runLayer4Verify(opts);
+    assert.equal(r.approved, false);
+    assert.deepEqual(r.securityPaths, ['ap/secret/**']);
+  });
+
+  test('contract files stay forbidden for AI edits (CLAUDE / AGENTS / PRODUCT anywhere, .github/autopilot/**)', () => {
+    for (const f of ['CLAUDE.md', 'PRODUCT.md', 'AGENTS.md', 'sub/PRODUCT.md', 'pkg/CLAUDE.md', '.claude/settings.json']) assert.ok(CONTRACT_RE.test(f), f);
+    for (const f of ['.github/autopilot/CLAUDE.md', '.github/autopilot/PRODUCT.md']) assert.ok(CI_CONFIG_RE.test(f), f);
+    const res = checkForbiddenFixPaths(['.github/autopilot/PRODUCT.md', 'docs/PRODUCT.md'], []);
+    assert.equal(res.ok, false);
+    assert.equal(res.violations.length, 2);
   });
 });
 

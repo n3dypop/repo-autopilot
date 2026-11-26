@@ -132,6 +132,17 @@ cp templates/CLAUDE.md  /path/to/child-repo/CLAUDE.md
 cp templates/PRODUCT.md /path/to/child-repo/PRODUCT.md
 ```
 
+**Preferred placement:** put the contracts at `.github/autopilot/CLAUDE.md` and
+`.github/autopilot/PRODUCT.md`. This avoids collisions when the root `CLAUDE.md` is gitignored or holds
+interactive local instructions. The root `CLAUDE.md` / `PRODUCT.md` remains a supported fallback;
+the `.github/autopilot/` copy wins when both exist.
+
+```bash
+mkdir -p /path/to/child-repo/.github/autopilot
+cp templates/CLAUDE.md  /path/to/child-repo/.github/autopilot/CLAUDE.md
+cp templates/PRODUCT.md /path/to/child-repo/.github/autopilot/PRODUCT.md
+```
+
 Then fill in every `TODO`:
 
 - **`CLAUDE.md`:**
@@ -157,7 +168,7 @@ cp templates/child-workflows/ai-qa-schedules.yml /path/to/child-repo/.github/wor
 In both files:
 
 1. Replace every `YOUR_ORG_OR_USER` with the GitHub owner that hosts your copy of `repo-autopilot`.
-   For production, pin `@main` to a release tag or commit SHA.
+   For production, pin `@main` to an immutable release tag or commit SHA.
 2. Set `repo_tier` to `S`, `A` or `B` (see the [Tier Matrix](#6-tier-matrix--customization-reference)).
    Also set `runtime` to `node`, `python` or `go`.
 3. Keep the same-repository fork guards and the per-job `concurrency` / minimal `permissions` blocks
@@ -232,8 +243,10 @@ when it runs inside `repo-autopilot` itself, it needs no PAT.
 
 ## 4. Organization / Repository Secrets Setup
 
-The caller templates pass secrets with `secrets: inherit`. You can define them per repository or once
-as **organization secrets** that are visible to the selected repositories.
+The caller templates forward secrets explicitly (`secrets:` with the five names below, each as
+`${{ secrets.NAME }}`) instead of `secrets: inherit`, so unrelated repository secrets are never handed to
+the reusable workflows. You can define them per repository or once as **organization secrets** that are
+visible to the selected repositories.
 
 | Secret | Required | Used by | Purpose |
 |---|---|---|---|
@@ -351,11 +364,11 @@ table is the fallback when that field is missing.
 | Workflow | Inputs (`workflow_call`) |
 |---|---|
 | `layer1-pr-review.yml` | `repo_tier`, `runtime`, `fail_on_critical`, `autopilot_ref` |
-| `layer2-nightly-tests.yml` | `repo_tier`, `runtime`, `max_targets`, `test_file_regex`, `install_cmd`, `typecheck_cmd`, `test_cmd`, `test_single_cmd`, `coverage_cmd`, `coverage_file`, `autopilot_ref` |
+| `layer2-nightly-tests.yml` | `repo_tier`, `runtime`, `max_targets`, `test_file_regex`, `install_cmd`, `typecheck_cmd`, `test_cmd`, `test_single_cmd`, `coverage_cmd`, `coverage_file`, `node_version`, `autopilot_ref` |
 | `layer3-weekly-audit.yml` | `repo_tier`, `runtime`, `autopilot_ref` |
-| `layer4-label-fix.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `autopilot_ref` |
+| `layer4-label-fix.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `node_version`, `autopilot_ref` |
 | `layer5-product-evolve.yml` | `repo_tier`, `runtime`, `mode`, `discussion_category`, `autopilot_ref` |
-| `layer5-prototype.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `autopilot_ref` |
+| `layer5-prototype.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `node_version`, `autopilot_ref` |
 | `monthly-cost-report.yml` | `month`, `anthropic_budget_usd`, `openai_budget_usd`, `flagship_repos`, `autopilot_ref` |
 | `self-test.yml` | — (not reusable) |
 
@@ -369,6 +382,20 @@ table is the fallback when that field is missing.
 - `monthly-cost-report.yml` budget inputs fall back to the `MONTHLY_ANTHROPIC_BUDGET_USD` /
   `MONTHLY_OPENAI_BUDGET_USD` repository variables, then to `50`.
 - An empty `autopilot_ref` (the default) pins the engine to the exact commit of the reusable workflow.
+- `node_version` (Layers 2, 4 and 5; optional) overrides the child Node.js version when `runtime` is
+  `node`. Empty falls back to the `node_version` key in the child contract, then to `22`. The engine and
+  config resolution always run on Node 22; only the child's install/typecheck/test steps use the
+  resolved version (set up in the read-only first job, never in the publishing job).
+- **Contract placement:** each workflow reads `.github/autopilot/CLAUDE.md` first and falls back to the
+  root `CLAUDE.md`; likewise `.github/autopilot/PRODUCT.md` before root `PRODUCT.md`. On PR runs the
+  trusted copy comes from the base branch.
+- **Coverage formats:** Istanbul `coverage/coverage-summary.json` and LCOV (`coverage/lcov.info`) are both
+  supported, so native `node:test` works with
+  `node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info`.
+  An optional `coverage_exclude:` list in the contract drops files from target selection.
+- **Public Issue protection:** an `issues` event labeled `ai-fix` or `ai-prototype` runs only when the
+  issue author's `author_association` is `OWNER`, `MEMBER` or `COLLABORATOR`; other authors never start
+  a paid write run.
 
 ---
 

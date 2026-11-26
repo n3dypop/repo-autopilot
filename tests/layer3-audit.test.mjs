@@ -24,6 +24,7 @@ import {
   extractFindingFingerprints,
   selectContextFiles,
   buildAuditContext,
+  isTrustedAuditIssue,
   main,
   SCHEMA_NAME,
   AUDIT_LABEL,
@@ -89,7 +90,9 @@ describe('schema & workflow', () => {
       '--tools "Read,Grep,Glob,Edit,Write"', '--allowedTools "Read,Grep,Glob,Edit(README.md),Edit(CHANGELOG.md),Edit(docs/**),Write(README.md),Write(CHANGELOG.md),Write(docs/**)"','< /tmp/ai-work/claude-doc-prompt.md']) {
       assert.ok(claude.includes(flag), `missing ${flag}`);
     }
-    assert.doesNotMatch(claude, /--add-dir|Bash|git/);
+    // `\bgit` would still match `.git` (dot is a non-word char), so exclude a preceding dot explicitly.
+    assert.doesNotMatch(claude, /--add-dir|Bash|(?<!\.)\bgit\b/);
+    assert.match(claude, /Edit\(\.git\/\*\*\)/);
     assert.match(yml, /--phase audit/);
     assert.match(yml, /--phase verify-docs/);
     assert.match(yml, /ai\/doc-sync-\$\{RUN_ID\}/);
@@ -129,12 +132,94 @@ describe('REQ-017: layer3 Claude CLI pin', () => {
   });
 });
 
+describe('REQ-020: offline dry-run, context expansion, authenticated dedup', () => {
+  test('--dry-run never calls OpenAI even when OPENAI_API_KEY is present', async () => {
+    const r = await runLayer3Audit(baseOpts({
+      tier: 'S', dryRun: true, env: { OPENAI_API_KEY: 'k' },
+      callResponsesApiImpl: async () => { throw new Error('must not call OpenAI in dry-run'); },
+    }));
+    assert.equal(r.source, 'synthetic');
+  });
+
+  test('selectContextFiles includes nested manifests, child contracts, critical globs and entrypoints in priority order', () => {
+    const tracked = [
+      'package.json', 'agent/package.json', 'wrangler.toml', 'worker/wrangler.jsonc', '.github/autopilot/CLAUDE.md', '.github/autopilot/PRODUCT.md',
+      '.github/dependabot.yml', 'README.md', 'agent/src/providers/codex.ts', 'src/util/auth-helper.ts', 'src/index.ts', 'src/other.ts',
+    ];
+    const r = selectContextFiles(tracked, { securityCriticalGlobs: ['agent/src/providers/**'] });
+    for (const f of ['package.json', 'agent/package.json', 'wrangler.toml', 'worker/wrangler.jsonc', '.github/autopilot/CLAUDE.md', '.github/autopilot/PRODUCT.md', '.github/dependabot.yml']) {
+      assert.ok(r.config.includes(f), `${f} should be config`);
+    }
+    assert.deepEqual(r.docs, ['README.md']);
+    assert.deepEqual(r.critical, ['agent/src/providers/codex.ts']);
+    assert.deepEqual(r.security, ['src/util/auth-helper.ts']);
+    assert.deepEqual(r.entrypoints, ['src/index.ts']);
+    assert.deepEqual(selectContextFiles(['src/auth/a.ts']).critical, []);
+  });
+
+  test('buildAuditContext prefers .github/autopilot/CLAUDE.md and orders critical paths ahead of heuristics', async () => {
+    const files = new Map([
+      ['.github/autopilot/CLAUDE.md', '```autopilot\nsecurity_critical_paths:\n  - "agent/src/providers/**"\n```\n'],
+      ['CLAUDE.md', 'ROOT FALLBACK'],
+    ]);
+    const tracked = ['src/auth/a.ts', 'agent/src/providers/codex.ts', '.github/autopilot/CLAUDE.md', 'CLAUDE.md', 'src/main.ts'];
+    const execImpl = async (_c, args) => (args[0] === 'ls-files' ? `${tracked.join('\0')}\0` : '');
+    const ctx = await buildAuditContext({
+      cwd: '/w', repo: 'acme/app', tier: 'S', execImpl,
+      readFileImpl: async (p) => files.get(path.relative(path.resolve('/w'), path.resolve(p)).split(path.sep).join('/')) ?? 'body',
+      lstatImpl: async () => ({ isSymbolicLink: () => false, isFile: () => true }),
+      realpathImpl: async (p) => path.resolve(p),
+    });
+    const idx = (f) => ctx.includedFiles.indexOf(f);
+    assert.ok(idx('agent/src/providers/codex.ts') >= 0);
+    assert.ok(idx('agent/src/providers/codex.ts') < idx('src/auth/a.ts'), 'critical before security heuristic');
+    assert.ok(idx('src/auth/a.ts') < idx('src/main.ts'), 'security before entrypoints');
+    assert.equal(ctx.trackedCount, tracked.length);
+  });
+
+  test('isTrustedAuditIssue: bot / OWNER / MEMBER / COLLABORATOR trusted; strangers and PRs rejected; bare fixtures compat', () => {
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'github-actions[bot]', type: 'Bot' } }), true);
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'GitHub-Actions[bot]', type: 'Bot' } }), true);
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'app/github-actions', type: 'Bot' } }), true);
+    // The bot exception requires user.type === 'Bot'; a bot-shaped `User` (or untyped) account is rejected.
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'github-actions[bot]', type: 'User' } }), false);
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'github-actions[bot]' } }), false);
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'dev' }, author_association: 'collaborator' }), true);
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'mallory', type: 'User' } }), false);
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'mallory' }, author_association: 'NONE' }), false);
+    assert.equal(isTrustedAuditIssue({ number: 1, author_association: 'CONTRIBUTOR' }), false);
+    assert.equal(isTrustedAuditIssue({ number: 1, user: { login: 'github-actions[bot]' }, pull_request: {} }), false);
+    assert.equal(isTrustedAuditIssue(null), false);
+    assert.equal(isTrustedAuditIssue({ number: 1, body: 'x' }), true);
+    assert.equal(isTrustedAuditIssue({ number: 1, body: 'x' }, { requireAuthor: true }), false);
+  });
+
+  test('dedup ignores finding markers planted by an untrusted Issue author', () => {
+    const findings = [{ fingerprint: 'a-b', severity: 'low', category: 'security', title: 't' }];
+    const planted = [{ number: 9, body: '<!-- finding:a-b -->', user: { login: 'mallory' }, author_association: 'NONE' }];
+    assert.equal(deduplicateFindingsAgainstOpenIssues(findings, planted).fresh.length, 1);
+    const trusted = [{ number: 10, body: '<!-- finding:a-b -->', user: { login: 'github-actions[bot]', type: 'Bot' } }];
+    assert.equal(deduplicateFindingsAgainstOpenIssues(findings, trusted).suppressed.length, 1);
+    const bare = [{ number: 11, body: '<!-- finding:a-b -->' }];
+    assert.equal(deduplicateFindingsAgainstOpenIssues(findings, bare).suppressed.length, 1);
+    assert.equal(deduplicateFindingsAgainstOpenIssues(findings, bare, { requireAuthor: true }).fresh.length, 1);
+  });
+
+  test('Issue footer reports audited/tracked file counts when provided', () => {
+    const body = formatWeeklyAuditIssueBody(normalizeAudit(AUDIT).audit, { weekKey: WEEK, tier: 'S', includedCount: 18, trackedCount: 106 });
+    assert.match(body, /audited 18\/106 tracked files/);
+    assert.doesNotMatch(formatWeeklyAuditIssueBody(normalizeAudit(AUDIT).audit, { weekKey: WEEK, tier: 'S' }), /audited \d+\//);
+  });
+});
+
 describe('tier resolution & schedule', () => {
   test('Tier S uses gpt-6.2-astra/xhigh; Tier B gpt-6.2-sol/medium', async () => {
     const calls = [];
     const fake = async (o) => { calls.push(o); return { parsed: AUDIT, usage: { input_tokens: 1, cached_tokens: 0, output_tokens: 1 }, model: o.model }; };
-    await runLayer3Audit(baseOpts({ tier: 'S', dryRun: true, env: { OPENAI_API_KEY: 'k' }, callResponsesApiImpl: fake }));
-    await runLayer3Audit(baseOpts({ tier: 'B', dryRun: true, env: { OPENAI_API_KEY: 'k' }, eventName: 'workflow_dispatch', callResponsesApiImpl: fake }));
+    const fetchImpl = async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ number: 1, html_url: 'https://example.test/1' }) });
+    const live = { mockOpenIssues: [], env: { OPENAI_API_KEY: 'k', GH_TOKEN: 't' }, fetchImpl, callResponsesApiImpl: fake };
+    await runLayer3Audit(baseOpts({ tier: 'S', ...live }));
+    await runLayer3Audit(baseOpts({ tier: 'B', eventName: 'workflow_dispatch', ...live }));
     assert.equal(calls[0].model, 'gpt-6.2-astra');
     assert.equal(calls[0].reasoningEffort, 'xhigh');
     assert.equal(calls[0].schemaName, 'layer3_weekly_audit');

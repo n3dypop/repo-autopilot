@@ -149,6 +149,8 @@ export class OpenAIRefusalError extends Error {
   }
 }
 
+export const DEFAULT_MAX_OUTPUT_TOKENS = 16384;
+
 export class OpenAIApiError extends Error {
   constructor(message, { status = null, retryable = false, body = '', cause } = {}) {
     super(message, cause ? { cause } : undefined);
@@ -159,12 +161,23 @@ export class OpenAIApiError extends Error {
   }
 }
 
+/** Throw OpenAIRefusalError when any assistant message part is a refusal (checked before any output_text). */
+function throwIfRefusal(responseData) {
+  for (const item of Array.isArray(responseData?.output) ? responseData.output : []) {
+    if (!item || typeof item !== 'object' || ('type' in item && item.type !== 'message')) continue;
+    for (const part of Array.isArray(item?.content) ? item.content : []) {
+      if (part?.type === 'refusal') throw new OpenAIRefusalError(part.refusal ?? part.text);
+    }
+  }
+}
+
 /**
  * Extract the model's text output from a Responses API payload.
  * Primary: `data.output_text`; fallback: concatenate `output[].content[]` parts
  * of type `output_text`. Throws on refusal or when no text is present.
  */
 export function extractOutputText(responseData) {
+  throwIfRefusal(responseData); // a nested refusal is never masked by a top-level output_text
   if (typeof responseData?.output_text === 'string' && responseData.output_text.trim() !== '') {
     return responseData.output_text;
   }
@@ -252,6 +265,7 @@ export async function callResponsesApi(options = {}) {
     schema,
     schemaName,
     extraBody = {},
+    maxOutputTokens = DEFAULT_MAX_OUTPUT_TOKENS,
     endpoint = DEFAULT_ENDPOINT,
     env = process.env,
     apiKey = env?.OPENAI_API_KEY,
@@ -282,7 +296,11 @@ export async function callResponsesApi(options = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
   if (!Number.isInteger(maxRetries) || maxRetries < 0) throw new TypeError('maxRetries must be a non-negative integer');
 
+  if (maxOutputTokens !== null && !(Number.isInteger(maxOutputTokens) && maxOutputTokens > 0)) {
+    throw new TypeError('maxOutputTokens must be a positive integer or null');
+  }
   const body = {
+    ...(maxOutputTokens !== null && !('max_output_tokens' in (extraBody ?? {})) ? { max_output_tokens: maxOutputTokens } : {}),
     ...(extraBody ?? {}),
     model,
     reasoning: { effort: reasoningEffort },
@@ -360,6 +378,19 @@ export async function callResponsesApi(options = {}) {
       }
       return err;
     };
+    // Refusals keep their dedicated error type regardless of status.
+    try {
+      throwIfRefusal(data);
+    } catch (err) {
+      throw attachUsage(err);
+    }
+    // Any present `status` must be exactly "completed" (null / numbers / "incomplete" / "failed" are rejected).
+    if (data && typeof data === 'object' && 'status' in data && data.status !== 'completed') {
+      const reason = data?.incomplete_details?.reason ? ` (reason: ${data.incomplete_details.reason})` : '';
+      throw attachUsage(new OpenAIApiError(`OpenAI response status is ${JSON.stringify(data.status)}${reason}`, {
+        status: res.status, retryable: false, body: rawBody.slice(0, 2000),
+      }));
+    }
     let rawText;
     try {
       rawText = extractOutputText(data);

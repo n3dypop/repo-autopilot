@@ -209,7 +209,8 @@ const fmtDelta = (v) => (typeof v === 'number' ? `${v > 0 ? '+' : ''}${v.toFixed
 const code = (s) => `\`${String(s ?? '').replace(/[`\r\n]/g, '')}\``;
 
 /** Render the Draft PR body (Markdown) for a passing (or failing, for logs) Gate 4 result. */
-export function formatPrBody({ selection, gain, testFiles = [], runtime = 'node', runId = null, consecutiveRuns = DEFAULT_CONSECUTIVE_RUNS }) {
+export function formatPrBody({ selection, gain, testFiles = [], runtime = 'node', runId = null, consecutiveRuns = DEFAULT_CONSECUTIVE_RUNS, gatesPassed = null }) {
+  const box = (gate) => (gatesPassed ? (gatesPassed[gate] ? '[x]' : '[ ]') : '[x]');
   const targets = Array.isArray(selection?.targets) ? selection.targets : [];
   const bySource = new Map(targets.map((t) => [t.source_file, t]));
   const lines = [PR_MARKER, '## 🤖 AI Nightly Tests', ''];
@@ -234,10 +235,10 @@ export function formatPrBody({ selection, gain, testFiles = [], runtime = 'node'
     '',
     '### Mechanical gates',
     '',
-    '- [x] Gate ① Only files matching `test_file_regex` were added/modified (no deletions)',
-    '- [x] Gate ② Typecheck + full test suite pass',
-    `- [x] Gate ③ Touched test files pass ${consecutiveRuns} consecutive runs`,
-    '- [x] Gate ④ Strict net line-coverage gain on target file(s), zero regressions',
+    `- ${box('gate1')} Gate ① Only files matching \`test_file_regex\` were added/modified (no deletions)`,
+    `- ${box('gate2')} Gate ② Typecheck + full test suite pass`,
+    `- ${box('gate3')} Gate ③ Touched test files pass ${consecutiveRuns} consecutive runs`,
+    `- ${box('gate4')} Gate ④ Strict net line-coverage gain on target file(s), zero regressions`,
     '',
     '> Review the assertions before marking ready: gates prove the tests are deterministic and add coverage, not that they assert the right behaviour.',
     '',

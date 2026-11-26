@@ -42,6 +42,11 @@ on:
         required: false
         type: string
         default: ''
+      node_version:
+        description: 'Override child Node.js version when runtime is node (defaults to CLAUDE.md node_version, then 22)'
+        required: false
+        type: string
+        default: ''
       autopilot_ref:
         description: 'Optional repo-autopilot branch, tag or commit SHA override. Empty (default) pins the engine to the exact commit of this reusable workflow (job.workflow_sha).'
         required: false
@@ -72,9 +77,11 @@ jobs:
   # -------------------------------------------------------------------------------------------------
   build-prototype:
     # Label guard: only `ai-prototype` (or a manual dispatch). Fork guard: same-repository PR heads only.
+    # Public-issue guard: issue-triggered runs only for OWNER / MEMBER / COLLABORATOR authors.
     if: >-
       (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-prototype') &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     permissions:
       contents: read
       issues: read
@@ -145,6 +152,8 @@ jobs:
           echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
           rm -rf /tmp/ai-work
           mkdir -p /tmp/ai-work/bundle
+          # Pin the Node 22 engine executable: the later child setup-node replaces `node` on PATH.
+          echo "ENGINE_NODE=$(command -v node)" >> "$GITHUB_ENV"
 
       # PR runs: the PR head is untrusted, so CLAUDE.md (security_critical_paths, commands) and PRODUCT.md
       # (Strict Non-Goals, flag convention) come from the trusted base branch.
@@ -162,7 +171,9 @@ jobs:
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
               fetch --no-tags --depth 1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             for f in CLAUDE.md PRODUCT.md; do
-              if git cat-file -e "origin/${BASE_REF}:${f}" 2>/dev/null; then
+              if git cat-file -e "origin/${BASE_REF}:.github/autopilot/${f}" 2>/dev/null; then
+                git show "origin/${BASE_REF}:.github/autopilot/${f}" > "/tmp/ai-work/baseline-${f}"
+              elif git cat-file -e "origin/${BASE_REF}:${f}" 2>/dev/null; then
                 git show "origin/${BASE_REF}:${f}" > "/tmp/ai-work/baseline-${f}"
               else
                 echo "::notice::Base branch ${BASE_REF} has no ${f}; using an empty baseline."
@@ -171,7 +182,9 @@ jobs:
             done
           else
             for f in CLAUDE.md PRODUCT.md; do
-              if [ -f "${GITHUB_WORKSPACE}/${f}" ]; then cp "${GITHUB_WORKSPACE}/${f}" "/tmp/ai-work/baseline-${f}"; else : > "/tmp/ai-work/baseline-${f}"; fi
+              if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/${f}" ]; then cp "${GITHUB_WORKSPACE}/.github/autopilot/${f}" "/tmp/ai-work/baseline-${f}"
+              elif [ -f "${GITHUB_WORKSPACE}/${f}" ]; then cp "${GITHUB_WORKSPACE}/${f}" "/tmp/ai-work/baseline-${f}"
+              else : > "/tmp/ai-work/baseline-${f}"; fi
             done
           fi
 
@@ -181,6 +194,7 @@ jobs:
         env:
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
           IN_TEST_CMD: ${{ inputs.test_cmd }}
+          IN_NODE_VERSION: ${{ inputs.node_version }}
         run: |
           set -euo pipefail
           node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase prepare \
@@ -196,6 +210,25 @@ jobs:
             --product-md /tmp/ai-work/product-md-baseline.md \
             --problem /tmp/ai-work/problem.md \
             --prompt-out /tmp/ai-work/claude-prompt.md
+          # Child Node.js version: workflow input, else the trusted baseline CLAUDE.md node_version, else 22.
+          node --input-type=module -e "
+            import { readFile } from 'node:fs/promises';
+            import { extractAutopilotConfigFromClaudeMd } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
+            let md = '';
+            try { md = await readFile('/tmp/ai-work/baseline-CLAUDE.md', 'utf8'); } catch {}
+            let v = (process.env.IN_NODE_VERSION || '').trim();
+            if (!v) { try { v = extractAutopilotConfigFromClaudeMd(md, { runtime: process.env.RUNTIME }).node_version || ''; } catch {} }
+            if (!v) v = '22';
+            if (!/^\d+(\.\d+){0,2}\$/.test(v)) { console.error('::error::node_version must look like 22 or 22.4'); process.exit(1); }
+            console.log('node_version=' + v);
+          " >> "$GITHUB_OUTPUT"
+
+      # Child runtime only: the engine and config resolution above always run on Node 22.
+      - name: Set up child Node.js
+        if: inputs.runtime == 'node' && steps.cfg.outputs.run == 'true' && steps.cfg.outputs.node_version != '' && steps.cfg.outputs.node_version != '22'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.cfg.outputs.node_version }}
 
       # Runner isolation: child install/typecheck/test code runs with the workflow-command files pointed at
       # /dev/null and without any token/API key. This job only holds read tokens; Job 2 re-verifies.
@@ -253,7 +286,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write,Bash" \
             --allowedTools "$CLAUDE_ALLOWED_TOOLS" \
-            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**),Edit(.git/*),Write(.git/*),Edit(.git/**),Write(.git/**),Edit(//.git/**),Write(//.git/**)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 
       # Protected-path gate BEFORE any child command runs: a prototype touching CI, contracts, lockfiles
@@ -264,7 +297,7 @@ jobs:
         if: steps.cfg.outputs.run == 'true'
         run: |
           set -euo pipefail
-          node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase gate \
+          "${ENGINE_NODE:-node}" /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase gate \
             --workspace "$GITHUB_WORKSPACE" \
             --claude-md /tmp/ai-work/claude-md-baseline.md \
             --manifest /tmp/ai-work/touched-manifest.json
@@ -301,7 +334,7 @@ jobs:
             if [ -f "/tmp/ai-work/${f}" ]; then cp -- "/tmp/ai-work/${f}" "/tmp/ai-work/bundle/${f}"; fi
           done
           export TESTS_PASSED GATE_PASSED
-          node -e "
+          "${ENGINE_NODE:-node}" -e "
             const e = process.env;
             const meta = { tests_passed: e.TESTS_PASSED === 'true', gate_passed: e.GATE_PASSED === 'true',
               head_sha: e.GITHUB_SHA, run_id: e.GITHUB_RUN_ID, run_attempt: e.GITHUB_RUN_ATTEMPT };
@@ -326,7 +359,8 @@ jobs:
     if: >-
       always() &&
       (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-prototype') &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     permissions:
       contents: write
       issues: write
@@ -398,7 +432,9 @@ jobs:
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
               fetch --no-tags --depth 1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             for f in CLAUDE.md PRODUCT.md; do
-              if git cat-file -e "origin/${BASE_REF}:${f}" 2>/dev/null; then
+              if git cat-file -e "origin/${BASE_REF}:.github/autopilot/${f}" 2>/dev/null; then
+                git show "origin/${BASE_REF}:.github/autopilot/${f}" > "/tmp/ai-work/baseline-${f}"
+              elif git cat-file -e "origin/${BASE_REF}:${f}" 2>/dev/null; then
                 git show "origin/${BASE_REF}:${f}" > "/tmp/ai-work/baseline-${f}"
               else
                 echo "::notice::Base branch ${BASE_REF} has no ${f}; using an empty baseline."
@@ -407,7 +443,9 @@ jobs:
             done
           else
             for f in CLAUDE.md PRODUCT.md; do
-              if [ -f "${GITHUB_WORKSPACE}/${f}" ]; then cp "${GITHUB_WORKSPACE}/${f}" "/tmp/ai-work/baseline-${f}"; else : > "/tmp/ai-work/baseline-${f}"; fi
+              if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/${f}" ]; then cp "${GITHUB_WORKSPACE}/.github/autopilot/${f}" "/tmp/ai-work/baseline-${f}"
+              elif [ -f "${GITHUB_WORKSPACE}/${f}" ]; then cp "${GITHUB_WORKSPACE}/${f}" "/tmp/ai-work/baseline-${f}"
+              else : > "/tmp/ai-work/baseline-${f}"; fi
             done
           fi
 

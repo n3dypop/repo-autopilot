@@ -191,11 +191,14 @@ jobs:
           CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
         run: |
           set -euo pipefail
+          # Contract priority: .github/autopilot/CLAUDE.md, then root CLAUDE.md.
+          CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/CLAUDE.md"
+          if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md" ]; then CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md"; fi
           ARGS=(
             --tier "$REPO_TIER"
             --diff-file /tmp/ai-work/pr.diff
             --claude-json /tmp/ai-work/claude-raw.json
-            --claude-md "${GITHUB_WORKSPACE}/CLAUDE.md"
+            --claude-md "$CLAUDE_MD_PATH"
             --claude-model "$CLAUDE_MODEL"
             --repo "$GITHUB_REPOSITORY"
             --pr-number "$PR_NUMBER"

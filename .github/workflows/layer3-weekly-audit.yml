@@ -188,7 +188,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write" \
             --allowedTools "Read,Grep,Glob,Edit(README.md),Edit(CHANGELOG.md),Edit(docs/**),Write(README.md),Write(CHANGELOG.md),Write(docs/**)" \
-            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**),Edit(.git/*),Write(.git/*),Edit(.git/**),Write(.git/**),Edit(//.git/**),Write(//.git/**)" \
             < /tmp/ai-work/claude-doc-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: Doc-only gate
