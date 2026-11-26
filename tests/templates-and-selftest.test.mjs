@@ -226,8 +226,9 @@ describe('templates/child-workflows', async () => {
 
     assert.ok(ifOf('product-prototype').includes("github.event.label.name == 'ai-prototype'"));
     assert.ok(ifOf('product-prototype').includes(FORK_GUARD));
-    assert.match(scalar(jobs['product-prototype'].get('uses')), /layer5-product-evolve\.yml@/);
-    assert.equal(unq(scalar(keyed(jobs['product-prototype'].get('with')).get('mode'))), 'prototype');
+    // Dedicated write-scoped entry point (ideation's layer5-product-evolve.yml stays read-only).
+    assert.match(scalar(jobs['product-prototype'].get('uses')), /layer5-prototype\.yml@/);
+    assert.equal(keyed(jobs['product-prototype'].get('with')).get('mode'), undefined);
 
     for (const [id, props] of Object.entries(jobs)) {
       const c = keyed(props.get('concurrency'));

@@ -30,6 +30,7 @@ const execFileP = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = path.join(ROOT, 'scripts', 'run-layer5-product.mjs');
 const WORKFLOW = '.github/workflows/layer5-product-evolve.yml';
+const PROTO_WORKFLOW = '.github/workflows/layer5-prototype.yml';
 const read = async (rel) => (await readFile(path.join(ROOT, rel), 'utf8')).replace(/\r\n?/g, '\n');
 const readJson = async (rel) => JSON.parse(await read(rel));
 const keyed = (node) => new Map((node?.children ?? []).filter((c) => !c.item && c.key !== null).map((c) => [c.key, c]));
@@ -138,32 +139,44 @@ describe('Layer 5 schema & workflow', () => {
     assert.ok(!JSON.stringify(schema).match(/temperature|top_p/));
   });
 
-  test('workflow passes validateWorkflowYaml', async () => {
+  test('workflows pass validateWorkflowYaml', async () => {
     assert.deepEqual(validateWorkflowYaml(await read(WORKFLOW), 'layer5-product-evolve.yml'), []);
+    assert.deepEqual(validateWorkflowYaml(await read(PROTO_WORKFLOW), 'layer5-prototype.yml'), []);
   });
 
-  test('workflow: top-level permissions {}, concurrency, per-job permissions and guards', async () => {
-    const yml = await read(WORKFLOW);
-    const tree = parseYamlTree(yml);
-    assert.match(yml, /^permissions: \{\}$/m);
-    assert.match(yml, /group: layer5-\$\{\{ inputs\.mode \}\}-\$\{\{ github\.repository \}\}/);
-    assert.match(yml, /cancel-in-progress: true/);
-    assert.doesNotMatch(yml, /pull_request_target/);
-    const ideation = dig(tree, 'jobs', 'product-ideation');
-    const proto = dig(tree, 'jobs', 'product-prototype');
+  test('workflows: split by permission envelope, top-level permissions {}, concurrency and guards', async () => {
+    const ideationPart = await read(WORKFLOW);
+    const protoPart = await read(PROTO_WORKFLOW);
     const perms = (job) => Object.fromEntries([...keyed(dig(job, 'permissions')).entries()].map(([k, v]) => [k, v.value]));
+    const ideationJobs = keyed(dig(parseYamlTree(ideationPart), 'jobs'));
+    const protoJobs = keyed(dig(parseYamlTree(protoPart), 'jobs'));
+    assert.deepEqual([...ideationJobs.keys()], ['product-ideation']);
+    assert.deepEqual([...protoJobs.keys()], ['product-prototype']);
+    const ideation = ideationJobs.get('product-ideation');
+    const proto = protoJobs.get('product-prototype');
+    for (const yml of [ideationPart, protoPart]) {
+      assert.match(yml, /^permissions: \{\}$/m);
+      assert.match(yml, /cancel-in-progress: true/);
+      assert.doesNotMatch(yml, /pull_request_target/);
+    }
+    assert.match(ideationPart, /group: layer5-\$\{\{ inputs\.mode \}\}-\$\{\{ github\.repository \}\}/);
+    assert.match(protoPart, /group: layer5-prototype-\$\{\{ github\.repository \}\}/);
     assert.deepEqual(perms(ideation), { contents: 'read', discussions: 'write' });
     assert.deepEqual(perms(proto), { contents: 'write', issues: 'write', 'pull-requests': 'write' });
     assert.equal(dig(ideation, 'timeout-minutes').value, '25');
     assert.equal(dig(proto, 'timeout-minutes').value, '35');
-    const [ideationPart, protoPart] = yml.split(/^  product-prototype:$/m);
     assert.match(ideationPart, /inputs\.mode != 'prototype'/);
-    assert.match(protoPart, /inputs\.mode == 'prototype'/);
+    assert.match(protoPart, /github\.event\.label\.name == 'ai-prototype'/);
     assert.match(protoPart, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+    // Touched-file SHA-256 snapshot at the gate, re-verified in the verify step; marker-upserted fallback.
+    assert.match(protoPart, /--phase gate[\s\S]*--manifest \/tmp\/ai-work\/touched-manifest\.json/);
+    assert.match(protoPart, /--manifest-in \/tmp\/ai-work\/touched-manifest\.json/);
+    assert.match(protoPart, /--phase report-failure/);
+    assert.doesNotMatch(protoPart, /gh issue comment/);
     // Read-only ideation: no Edit/Write tools and no extra directories for Claude.
     assert.match(ideationPart, /--tools "Read,Grep,Glob,Bash"/);
     assert.match(ideationPart, /--allowedTools "Read,Grep,Glob,Bash\(git diff \*\),Bash\(git log \*\)"/);
-    assert.doesNotMatch(yml, /--add-dir/);
+    for (const part of [ideationPart, protoPart]) assert.doesNotMatch(part, /--add-dir/);
     for (const part of [ideationPart, protoPart]) {
       for (const flag of ['--permission-mode dontAsk', '--setting-sources user', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd', 'Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*)']) assert.ok(part.includes(flag), flag);
       assert.match(part, /job\.workflow_sha/);
@@ -175,25 +188,27 @@ describe('Layer 5 schema & workflow', () => {
     assert.match(protoPart, /baseline-PRODUCT\.md/);
   });
 
-  for (const [caller, jobIds, expectedPerms] of [
-    ['templates/child-workflows/ai-qa-schedules.yml', ['ux-friction', 'pm-ideation'], { contents: 'read', discussions: 'write' }],
-    ['templates/child-workflows/ai-qa-events.yml', ['product-prototype'], { contents: 'write', issues: 'write', 'pull-requests': 'write' }],
+  for (const [caller, jobIds, expectedPerms, workflow, optionalInputs] of [
+    ['templates/child-workflows/ai-qa-schedules.yml', ['ux-friction', 'pm-ideation'], { contents: 'read', discussions: 'write' }, WORKFLOW, ['discussion_category', 'autopilot_ref']],
+    ['templates/child-workflows/ai-qa-events.yml', ['product-prototype'], { contents: 'write', issues: 'write', 'pull-requests': 'write' }, PROTO_WORKFLOW, ['typecheck_cmd', 'test_cmd', 'autopilot_ref']],
   ]) {
     test(`compatible with ${path.basename(caller)} (${jobIds.join(', ')})`, async () => {
-      const wf = parseYamlTree(await read(WORKFLOW));
+      const wf = parseYamlTree(await read(workflow));
       const inputs = keyed(dig(wf, 'on', 'workflow_call', 'inputs'));
       const secrets = [...keyed(dig(wf, 'on', 'workflow_call', 'secrets')).keys()].sort();
       assert.deepEqual(secrets, ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
-      for (const name of ['discussion_category', 'typecheck_cmd', 'test_cmd', 'autopilot_ref']) assert.equal(dig(inputs.get(name), 'required')?.value, 'false', name);
+      for (const name of optionalInputs) assert.equal(dig(inputs.get(name), 'required')?.value, 'false', name);
       const tree = parseYamlTree(await read(caller));
       for (const id of jobIds) {
         const job = dig(tree, 'jobs', id);
-        assert.match(dig(job, 'uses').value, /layer5-product-evolve\.yml@/);
+        assert.equal(dig(job, 'uses').value.match(/\/\.github\/workflows\/([^@]+)@/)?.[1], path.basename(workflow));
         const withKeys = [...keyed(dig(job, 'with')).keys()];
         for (const k of withKeys) assert.ok(inputs.has(k), `caller passes unknown input ${k}`);
         for (const [k, node] of inputs) if (dig(node, 'required')?.value === 'true') assert.ok(withKeys.includes(k), `caller misses required input ${k}`);
-        const mode = String(dig(job, 'with', 'mode').value).replace(/^'|'$/g, '');
-        assert.ok(['ux-friction', 'pm-ideation', 'prototype'].includes(mode));
+        if (workflow === WORKFLOW) {
+          const mode = String(dig(job, 'with', 'mode').value).replace(/^'|'$/g, '');
+          assert.ok(['ux-friction', 'pm-ideation'].includes(mode));
+        }
         const callerPerms = Object.fromEntries([...keyed(dig(job, 'permissions')).entries()].map(([k, v]) => [k, v.value]));
         assert.deepEqual(callerPerms, expectedPerms);
       }
@@ -211,14 +226,16 @@ describe('PRODUCT.md contract', () => {
     assert.equal(c.feature_flag_mechanism, 'env');
     assert.equal(c.feature_flag_pattern, 'FEATURE_AI_<SNAKE_CASE_NAME>');
     assert.equal(c.feature_flag_default, 'off');
-    assert.equal(c.nonGoals.length, 6);
+    // The template's TODO placeholder bullet is excluded from the parsed policy.
+    assert.equal(c.nonGoals.length, 5);
+    assert.ok(c.nonGoals.every((g) => !/\bTODO\b/i.test(g)));
     assert.match(c.nonGoals[0], /^Never add features that require collecting additional personal data/);
     assert.match(c.nonGoals[1], /pricing, billing, or payment flows/);
   });
 
   test('non-goals stop at the horizontal rule; flag pattern -> regex', () => {
     const c = parseProductMdContract(PRODUCT_MD);
-    assert.equal(c.nonGoals.length, 3);
+    assert.equal(c.nonGoals.length, 2); // TODO placeholder bullet excluded
     assert.ok(!c.nonGoals.includes('not a non-goal'));
     assert.equal(String(featureFlagPatternToRegExp('FEATURE_AI_<SNAKE_CASE_NAME>')), '/^FEATURE_AI_[A-Z0-9_]+$/');
     assert.equal(String(featureFlagPatternToRegExp('^ff_[a-z]+$')), '/^ff_[a-z]+$/');
@@ -456,5 +473,69 @@ describe('CLI --dry-run', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('REQ-013 fixes', async () => {
+  const mod = await import('../scripts/run-layer5-product.mjs');
+
+  test('compound non-goals split into word-bounded sub-items; full phrase kept', () => {
+    const phrases = mod.nonGoalPhrases('Never change pricing, billing, or payment flows.');
+    for (const p of ['change pricing billing or payment flows', 'pricing', 'billing', 'payment flows']) assert.ok(phrases.includes(p), p);
+    const ok = { title: 'Rebuild onboarding checklist', implementation_sketch: 'Guide new users', touches_non_goal: false };
+    const bad = { title: 'Payment flows revamp', implementation_sketch: 'x', touches_non_goal: false };
+    const { kept, dropped } = mod.filterCompliantProposals([ok, bad], ['Never change pricing, billing, or payment flows.']);
+    assert.deepEqual(kept, [ok]);
+    assert.equal(dropped.length, 1);
+    // Word-bounded: "billings" / "repricing" do not match "billing" / "pricing".
+    assert.equal(mod.filterCompliantProposals([{ title: 'repricing billings', implementation_sketch: '', touches_non_goal: false }], ['No pricing or billing']).dropped.length, 0);
+  });
+
+  test('Discussion body never republishes dropped proposal titles', () => {
+    const body = mod.formatDiscussionBody({ mode: 'pm-ideation', output: {}, kept: [], dropped: [{ proposal: { title: 'Secret billing idea' }, reason: 'r' }] });
+    assert.doesNotMatch(body, /Secret billing idea/);
+    assert.match(body, /1 proposal\(s\) were filtered/);
+  });
+
+  test('isDefaultOffContract accepts off / false / omitted only', () => {
+    assert.ok(mod.isDefaultOffContract({}));
+    assert.ok(mod.isDefaultOffContract({ feature_flag_default: 'FALSE' }));
+    assert.ok(!mod.isDefaultOffContract({ feature_flag_default: 'on' }));
+    assert.equal(mod.parseProductMdContract('```autopilot\nfeature_flag_default: Off\n```').feature_flag_default, 'off');
+  });
+
+  test('prototype run rejects a touched file rewritten after the gate snapshot (SHA-256)', async () => {
+    const st = { isFile: () => true, isSymbolicLink: () => false };
+    const content = new Map([['src/onboarding.ts', 'v1'], ['tests/onboarding.test.ts', 't1']]);
+    const deps = { lstatImpl: async () => st, readImpl: async (abs) => content.get(path.relative('/nonexistent', abs).split(path.sep).join('/')) };
+    const { buildChangeManifest } = await import('../scripts/run-layer4-verify.mjs');
+    const manifest = await buildChangeManifest({ porcelainText: PORCELAIN_OK, cwd: '/nonexistent', ...deps });
+    const good = await mod.runLayer5Product(protoOpts({ manifest, ...deps }).opts);
+    assert.equal(good.approved, true, good.reasons?.join('; '));
+    assert.equal(good.manifestCheck.ok, true);
+    content.set('src/onboarding.ts', 'rewritten by tests');
+    const { opts, calls } = protoOpts({ manifest, ...deps });
+    const bad = await mod.runLayer5Product(opts);
+    assert.equal(bad.approved, false);
+    assert.match(bad.reasons.join('\n'), /Touched-file integrity: .*SHA-256 mismatch/);
+    assert.equal(calls.length, 0);
+    const missing = await mod.runLayer5Product(protoOpts({ manifest: null, ...deps }).opts);
+    assert.equal(missing.approved, false);
+  });
+
+  test('prototype run fails closed for a default-on contract', async () => {
+    const res = await mod.runLayer5Product(protoOpts({ productMdText: `${PRODUCT_MD}\n\`\`\`autopilot\nfeature_flag_default: on\n\`\`\`\n` }).opts);
+    assert.equal(res.approved, false);
+    assert.match(res.reasons.join('\n'), /feature_flag_default/);
+  });
+
+  test('report-failure upserts the ai-prototype marker comment (no duplicates on retry)', async () => {
+    const posted = [];
+    const res = await mod.runReportFailure({ repo: 'acme/app', number: 7, reason: 'verify crashed', env: { GH_TOKEN: 't' }, upsertIssueCommentImpl: async (o) => { posted.push(o); return { action: 'updated' }; } });
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].marker, mod.MARKER);
+    assert.equal(posted[0].issueNumber, 7);
+    assert.match(res.body, /verify crashed/);
+    assert.equal((await mod.runReportFailure({ repo: 'acme/app', number: null })).comment.action, 'skipped');
   });
 });

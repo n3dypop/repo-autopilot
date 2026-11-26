@@ -14,7 +14,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { roundUsd, redactUrls, VALID_LAYERS } from './lib/cost-tracker.mjs';
-import { buildMarkedComment, findOpenIssueByMarker, DEFAULT_API_BASE_URL } from './lib/github-comment.mjs';
+import { buildMarkedComment, DEFAULT_API_BASE_URL } from './lib/github-comment.mjs';
 
 export const REPORT_LABEL = 'ai-cost-report';
 export const DEFAULT_BUDGET_USD = 50;
@@ -49,7 +49,7 @@ export function daysRemainingInMonth(month, now = new Date()) {
   const start = Date.UTC(Number(y), Number(m) - 1, 1);
   const end = Date.UTC(Number(y), Number(m), 1);
   const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  if (today >= end) return 0;
+  if (month < currentUtcMonth(now) || today >= end) return 0;
   return Math.round((end - Math.max(today, start)) / 86400000);
 }
 
@@ -142,6 +142,8 @@ export function normalizeWebhookSummary(data, month) {
   if (typeof data.month === 'string' && month && data.month !== month) {
     throw new Error(`collector returned month ${data.month} but ${month} was requested`);
   }
+  const KNOWN_KEYS = ['providers', 'anthropic_usd', 'claude_usd', 'anthropic', 'openai_usd', 'openai', 'total_usd', 'by_repo', 'repositories', 'by_layer', 'layers'];
+  if (!KNOWN_KEYS.some((k) => k in data)) throw new Error('collector summary has an unrecognized shape (no provider totals, by_repo or by_layer)');
   const providers = isPlainObject(data.providers) ? data.providers : data;
   const anthropicUsd = toUsd(providers.anthropic_usd ?? providers.claude_usd ?? providers.anthropic?.usd ?? providers.anthropic);
   const openaiUsd = toUsd(providers.openai_usd ?? providers.openai?.usd ?? providers.openai);
@@ -152,6 +154,7 @@ export function normalizeWebhookSummary(data, month) {
     aggregate: {
       anthropicUsd: roundUsd(anthropicUsd),
       openaiUsd: roundUsd(openaiUsd),
+      unattributedUsd: roundUsd(Math.max(0, toUsd(providers.total_usd ?? data.total_usd) - anthropicUsd - openaiUsd)),
       byRepo: mapTotals(data.by_repo ?? data.repositories),
       byLayer: mapTotals(data.by_layer ?? data.layers, normalizeLayer),
     },
@@ -252,17 +255,18 @@ export async function fetchMonthlyCostData({
 // Balance & utilization menu
 // ---------------------------------------------------------------------------
 
-function addTo(map, key, anthropicUsd, openaiUsd) {
-  const cur = map.get(key) ?? { anthropicUsd: 0, openaiUsd: 0, totalUsd: 0 };
+function addTo(map, key, anthropicUsd, openaiUsd, unattributedUsd = 0) {
+  const cur = map.get(key) ?? { anthropicUsd: 0, openaiUsd: 0, unattributedUsd: 0, totalUsd: 0 };
   cur.anthropicUsd += anthropicUsd;
   cur.openaiUsd += openaiUsd;
-  cur.totalUsd += anthropicUsd + openaiUsd;
+  cur.unattributedUsd += unattributedUsd;
+  cur.totalUsd += anthropicUsd + openaiUsd + unattributedUsd;
   map.set(key, cur);
 }
 
 const finalizeMap = (map) =>
   [...map.entries()]
-    .map(([key, v]) => ({ key, anthropicUsd: roundUsd(v.anthropicUsd), openaiUsd: roundUsd(v.openaiUsd), totalUsd: roundUsd(v.totalUsd) }))
+    .map(([key, v]) => ({ key, anthropicUsd: roundUsd(v.anthropicUsd), openaiUsd: roundUsd(v.openaiUsd), unattributedUsd: roundUsd(v.unattributedUsd), totalUsd: roundUsd(v.totalUsd) }))
     .sort((a, b) => b.totalUsd - a.totalUsd || a.key.localeCompare(b.key));
 
 /** Utilization actions with conservative per-run cost estimates (USD) and their primary billing provider(s). */
@@ -310,13 +314,14 @@ export const UTILIZATION_ACTIONS = Object.freeze([
  * @param {{ month: string, records?: object[], aggregates?: object[], budgets?: { anthropic?: number, openai?: number },
  *   flagshipRepos?: string[], now?: Date }} input
  */
-export function computeCreditBalanceAndMenu({ month, records = [], aggregates = [], budgets = {}, flagshipRepos = [], now = new Date() } = {}) {
+export function computeCreditBalanceAndMenu({ month, records = [], aggregates = [], budgets = {}, flagshipRepos = [], now = new Date(), spendUnknown = false } = {}) {
   assertMonth(month);
   const budget = {
     anthropic: parseBudget(budgets.anthropic, DEFAULT_BUDGET_USD, 'anthropic budget'),
     openai: parseBudget(budgets.openai, DEFAULT_BUDGET_USD, 'openai budget'),
   };
   const spent = { anthropic: 0, openai: 0 };
+  let unattributed = 0;
   const byRepo = new Map();
   const byLayer = new Map();
 
@@ -332,8 +337,10 @@ export function computeCreditBalanceAndMenu({ month, records = [], aggregates = 
     if (!isPlainObject(a)) continue;
     spent.anthropic += toUsd(a.anthropicUsd);
     spent.openai += toUsd(a.openaiUsd);
-    for (const [k, v] of a.byRepo ?? []) addTo(byRepo, k, v.anthropicUsd, v.openaiUsd + Math.max(0, v.totalUsd - v.anthropicUsd - v.openaiUsd));
-    for (const [k, v] of a.byLayer ?? []) addTo(byLayer, k, v.anthropicUsd, v.openaiUsd + Math.max(0, v.totalUsd - v.anthropicUsd - v.openaiUsd));
+    unattributed += toUsd(a.unattributedUsd);
+    // Total-only entries cannot be attributed to a provider: keep them in an `unattributedUsd` bucket.
+    for (const [k, v] of a.byRepo ?? []) addTo(byRepo, k, v.anthropicUsd, v.openaiUsd, Math.max(0, v.totalUsd - v.anthropicUsd - v.openaiUsd));
+    for (const [k, v] of a.byLayer ?? []) addTo(byLayer, k, v.anthropicUsd, v.openaiUsd, Math.max(0, v.totalUsd - v.anthropicUsd - v.openaiUsd));
   }
 
   const providers = {};
@@ -347,11 +354,16 @@ export function computeCreditBalanceAndMenu({ month, records = [], aggregates = 
     };
   }
   const totalBudget = budget.anthropic + budget.openai;
-  const totalSpent = roundUsd(spent.anthropic + spent.openai);
-  const totalRemaining = roundUsd(providers.anthropic.remainingUsd + providers.openai.remainingUsd);
+  const unattributedUsd = roundUsd(unattributed);
+  const totalSpent = roundUsd(spent.anthropic + spent.openai + unattributedUsd);
+  // Per-provider credit (one provider's overspend never eats the other's); unattributed spend is deducted.
+  const totalRemaining = roundUsd(Math.max(0, providers.anthropic.remainingUsd + providers.openai.remainingUsd - unattributedUsd));
   const spentRatio = totalBudget > 0 ? totalSpent / totalBudget : totalSpent > 0 ? Infinity : 0;
   const nearCap = spentRatio >= NEAR_CAP_RATIO;
-  const mode = totalRemaining >= SURPLUS_THRESHOLD_USD && !nearCap ? 'utilize' : 'conserve';
+  const daysRemaining = daysRemainingInMonth(month, now);
+  const expired = daysRemaining === 0;
+  // Unknown spend (collector failure) or an expired month never advertises spendable credit.
+  const mode = spendUnknown ? 'unknown' : expired ? 'expired' : totalRemaining >= SURPLUS_THRESHOLD_USD && !nearCap ? 'utilize' : 'conserve';
 
   const repos = parseRepoList(flagshipRepos);
   const menu = [];
@@ -360,14 +372,16 @@ export function computeCreditBalanceAndMenu({ month, records = [], aggregates = 
       // Every provider the action bills must hold the action's minimum cost and must not be near its own cap.
       const affordable = action.providers.every((p) => providers[p].remainingUsd >= action.minUsd && providers[p].spentRatio < NEAR_CAP_RATIO);
       if (!affordable) continue;
-      const budgetForAction = Math.min(...action.providers.map((p) => providers[p].remainingUsd));
+      const budgetForAction = Math.min(totalRemaining, ...action.providers.map((p) => providers[p].remainingUsd));
+      const maxRuns = Math.floor(budgetForAction / action.maxUsd);
+      if (maxRuns < 1) continue;
       menu.push({
         id: action.id,
         title: action.title,
         detail: action.detail,
         providers: [...action.providers],
         estimateUsd: { min: action.minUsd, max: action.maxUsd },
-        maxRuns: Math.floor(budgetForAction / action.maxUsd),
+        maxRuns,
         commands: repos.map((repo) => action.command(repo)),
       });
     }
@@ -377,13 +391,16 @@ export function computeCreditBalanceAndMenu({ month, records = [], aggregates = 
     month,
     providers,
     total: { budgetUsd: totalBudget, spentUsd: totalSpent, remainingUsd: totalRemaining, spentRatio },
+    unattributedUsd,
+    spendUnknown: !!spendUnknown,
+    expired,
     byRepo: finalizeMap(byRepo),
     byLayer: finalizeMap(byLayer),
     nearCap,
     mode: mode === 'utilize' && menu.length === 0 ? 'conserve' : mode,
     menu,
     flagshipRepos: repos,
-    daysRemaining: daysRemainingInMonth(month, now),
+    daysRemaining,
   };
 }
 
@@ -398,7 +415,11 @@ const PROVIDER_LABEL = { anthropic: 'Anthropic (Claude)', openai: 'OpenAI' };
 
 export function formatMonthlyReportIssue(report, { collector = null, sources = [], warnings = [], generatedAt = new Date() } = {}) {
   const r = report;
-  const title = `AI Cost Report ${r.month} — ${usd(r.total.remainingUsd)} credit remaining`;
+  const title = r.spendUnknown
+    ? `AI Cost Report ${r.month} — spend unknown (collector unavailable)`
+    : r.expired
+      ? `AI Cost Report ${r.month} — month closed`
+      : `AI Cost Report ${r.month} — ${usd(r.total.remainingUsd)} credit remaining`;
   const lines = [
     `## 💳 AI Cost Report — ${r.month} (month to date)`,
     '',
@@ -411,9 +432,12 @@ export function formatMonthlyReportIssue(report, { collector = null, sources = [
     const v = r.providers[p];
     lines.push(`| ${PROVIDER_LABEL[p]} | ${usd(v.budgetUsd)} | ${usd(v.spentUsd)} | ${pct(v.spentRatio)} | ${usd(v.remainingUsd)} |`);
   }
+  if (r.unattributedUsd > 0) lines.push(`| Unattributed (total-only records) | — | ${usd(r.unattributedUsd)} | — | — |`);
   lines.push(`| **Total** | **${usd(r.total.budgetUsd)}** | **${usd(r.total.spentUsd)}** | **${pct(r.total.spentRatio)}** | **${usd(r.total.remainingUsd)}** |`);
 
-  if (collector && !collector.configured) {
+  if (r.spendUnknown) {
+    lines.push('', `> ⚠️ Collector summary unavailable (${cell(collector?.error ?? 'unknown error')}); month-to-date spend is **unknown**, so the figures above are incomplete and no surplus runs are recommended.`);
+  } else if (collector && !collector.configured) {
     lines.push('', '> ℹ️ Cost collector not configured (`COST_WEBHOOK_URL` unset) — spend shown is only what local records report (**$0.00** when none).');
   } else if (collector?.attempted && !collector.ok) {
     lines.push('', `> ⚠️ Cost collector summary unavailable (${cell(collector.error)}); collector spend is omitted, so the remaining credit may be overstated.`);
@@ -432,7 +456,11 @@ export function formatMonthlyReportIssue(report, { collector = null, sources = [
   } else lines.push('_No spend recorded._');
 
   lines.push('', '### Surplus credit utilization', '');
-  if (r.mode === 'utilize') {
+  if (r.mode === 'unknown') {
+    lines.push('⚠️ **Spend unknown:** the cost collector summary is unavailable, so surplus dispatch recommendations are withheld. Re-run once the collector is healthy.');
+  } else if (r.mode === 'expired') {
+    lines.push(`ℹ️ **Month closed:** ${r.month} is over; its credit has expired, so no surplus runs are recommended.`);
+  } else if (r.mode === 'utilize') {
     lines.push(`**${usd(r.total.remainingUsd)}** of this month's credit is still unused and expires at month end. Suggested runs (estimates per run):`, '');
     r.menu.forEach((m, i) => {
       lines.push(`${i + 1}. **${m.title}** — ~${usd(m.estimateUsd.min)}–${usd(m.estimateUsd.max)}/run (${m.providers.map((p) => PROVIDER_LABEL[p]).join(' + ')}; up to ${m.maxRuns} run(s) at the upper estimate)`);
@@ -488,13 +516,50 @@ async function githubJson(fetchImpl, url, { method = 'GET', token, body } = {}) 
  * Create the month's report Issue, or PATCH the open one carrying the month marker.
  * @returns {Promise<{ action: 'created'|'updated'|'skipped-incomplete-scan', issueNumber: number|null, url: string|null, labeled?: boolean }>}
  */
-export async function upsertMonthlyReportIssue({ owner, repo, month, title, body, token, fetchImpl = globalThis.fetch, apiBaseUrl = DEFAULT_API_BASE_URL, logger = console }) {
+export const MAX_ISSUE_SCAN_PAGES = 10;
+
+/**
+ * Whether an Issue author may own the report: a bot / automation account, or `expectedAuthor`.
+ * Lightweight mocks without `user` stay compatible.
+ */
+export function isTrustedReportAuthor(user, expectedAuthor = null) {
+  if (user === undefined || user === null) return true;
+  if (!isPlainObject(user)) return false;
+  const login = typeof user.login === 'string' ? user.login : '';
+  if (expectedAuthor && login.toLowerCase() === String(expectedAuthor).toLowerCase()) return true;
+  return user.type === 'Bot' || login.endsWith('[bot]');
+}
+
+/** Paged open-Issue scan for the month marker, restricted to trusted (bot / expected) authors. */
+async function findReportIssue({ base, marker, token, fetchImpl, expectedAuthor, maxPages = MAX_ISSUE_SCAN_PAGES }) {
+  const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'repo-autopilot', Authorization: `Bearer ${token}` };
+  for (let page = 1; page <= maxPages; page++) {
+    const url = `${base}/issues?state=open&per_page=100&page=${page}`;
+    const res = await fetchImpl(url, { method: 'GET', headers });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) {
+      const err = new Error(`GitHub API GET ${new URL(url).pathname} failed with HTTP ${res.status}: ${text.slice(0, 300)}`);
+      err.status = res.status;
+      throw err;
+    }
+    const items = text ? JSON.parse(text) : [];
+    if (!Array.isArray(items)) throw new Error('GitHub API returned a non-array Issue list');
+    const hit = items.find((it) => isPlainObject(it) && !it.pull_request && typeof it.body === 'string' && it.body.includes(marker) && isTrustedReportAuthor(it.user, expectedAuthor));
+    if (hit) return hit;
+    if (!items.length || !/rel="next"/.test(String(res.headers?.get?.('link') ?? ''))) return null;
+  }
+  const err = new Error(`scanned ${maxPages} page(s) of open issues without finding the marker but more pages remain`);
+  err.code = 'INCOMPLETE_SCAN';
+  throw err;
+}
+
+export async function upsertMonthlyReportIssue({ owner, repo, month, title, body, token, expectedAuthor = null, fetchImpl = globalThis.fetch, apiBaseUrl = DEFAULT_API_BASE_URL, logger = console }) {
   if (!token) throw new Error('GitHub token is required (GITHUB_TOKEN / GH_TOKEN) unless --dry-run is set');
   const marker = monthlyReportMarker(month);
   const base = `${String(apiBaseUrl).replace(/\/+$/, '')}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   let existing;
   try {
-    existing = await findOpenIssueByMarker({ owner, repo, marker, token, fetchImpl, apiBaseUrl });
+    existing = await findReportIssue({ base, marker, token, fetchImpl, expectedAuthor });
   } catch (err) {
     if (err?.code === 'INCOMPLETE_SCAN') {
       logger.warn?.(`::warning::monthly-cost-report: open-Issue scan incomplete; not creating a possibly duplicate ${month} report Issue.`);
@@ -555,6 +620,7 @@ export async function runMonthlyCostReport(options = {}) {
     budgets: { anthropic: parseBudget(anthropicBudgetUsd, DEFAULT_BUDGET_USD, '--anthropic-budget-usd'), openai: parseBudget(openaiBudgetUsd, DEFAULT_BUDGET_USD, '--openai-budget-usd') },
     flagshipRepos,
     now: at,
+    spendUnknown: data.collector.attempted && !data.collector.ok,
   });
   const { title, body } = formatMonthlyReportIssue(report, { collector: data.collector, sources: data.sources, warnings: data.warnings, generatedAt: at });
 

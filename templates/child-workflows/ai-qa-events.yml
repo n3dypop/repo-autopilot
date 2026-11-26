@@ -77,9 +77,8 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
-    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer5-product-evolve.yml@main
+    uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer5-prototype.yml@main
     with:
       repo_tier: 'A'
       runtime: 'node'
-      mode: 'prototype'
     secrets: inherit

@@ -196,6 +196,50 @@ describe('MTD aggregation & utilization menu', () => {
     assert.deepEqual(r.menu.map((m) => m.id), ['layer5-pm-ideation']);
   });
 
+  test('REQ-013: spend unknown / historical month withhold the menu; unattributed totals not billed to OpenAI', async () => {
+    const unknown = computeCreditBalanceAndMenu({ month: MONTH, now: NOW, spendUnknown: true });
+    assert.deepEqual(unknown.menu, []);
+    assert.equal(unknown.mode, 'unknown');
+    assert.match(formatMonthlyReportIssue(unknown, { collector: { configured: true, attempted: true, ok: false, error: 'HTTP 503' } }).body, /summary unavailable/i);
+    const past = computeCreditBalanceAndMenu({ month: '2026-10', now: NOW });
+    assert.equal(past.daysRemaining, 0);
+    assert.equal(past.mode, 'expired');
+    assert.equal(daysRemainingInMonth('2026-10', new Date('2026-11-01T00:00:00Z')), 0);
+    const agg = computeCreditBalanceAndMenu({ month: MONTH, now: NOW, aggregates: [{ anthropicUsd: 0, openaiUsd: 0, unattributedUsd: 7, byRepo: [['a/b', { anthropicUsd: 0, openaiUsd: 0, totalUsd: 7 }]], byLayer: [] }] });
+    assert.equal(agg.providers.openai.spentUsd, 0);
+    assert.equal(agg.unattributedUsd, 7);
+    assert.equal(agg.byRepo[0].openaiUsd, 0);
+    assert.equal(agg.byRepo[0].unattributedUsd, 7);
+    assert.equal(agg.total.spentUsd, 7);
+    // Every advertised action is affordable at least once.
+    const tight = computeCreditBalanceAndMenu({ month: MONTH, now: NOW, budgets: { anthropic: 2.9, openai: 1.4 } });
+    for (const m of tight.menu) assert.ok(m.maxRuns >= 1, m.id);
+  });
+
+  test('REQ-013: unrecognized collector shape marks the collector failed', async () => {
+    const res = await fetchMonthlyCostData({ month: MONTH, webhookSummaryUrl: 'https://c.example.invalid', fetchImpl: async () => ({ ok: true, status: 200, text: async () => '{"hello":1}' }) });
+    assert.equal(res.collector.ok, false);
+    assert.match(res.collector.error, /unrecognized/);
+  });
+
+  test('REQ-013: a marker Issue by a non-bot author is never updated', async () => {
+    const { upsertMonthlyReportIssue, isTrustedReportAuthor } = await import('../scripts/run-monthly-cost-report.mjs');
+    assert.ok(isTrustedReportAuthor(undefined));
+    assert.ok(isTrustedReportAuthor({ login: 'ci-user', type: 'User' }, 'ci-user'));
+    assert.ok(!isTrustedReportAuthor({ login: 'mallory', type: 'User' }));
+    const methods = [];
+    const r = await upsertMonthlyReportIssue({
+      owner: 'o', repo: 'r', month: MONTH, title: 't', body: 'b', token: 'x', logger: quiet,
+      fetchImpl: async (_u, { method = 'GET' } = {}) => {
+        methods.push(method);
+        const data = method === 'GET' ? [{ number: 3, body: monthlyReportMarker(MONTH), user: { login: 'mallory', type: 'User' } }] : { number: 4 };
+        return { ok: true, status: method === 'POST' ? 201 : 200, headers: { get: () => null }, text: async () => JSON.stringify(data) };
+      },
+    });
+    assert.deepEqual(methods, ['GET', 'POST']);
+    assert.equal(r.issueNumber, 4);
+  });
+
   test('overspend never yields negative remaining credit', () => {
     const r = computeCreditBalanceAndMenu({ month: MONTH, records: [{ month: MONTH, provider: 'openai', usd: 80 }], now: NOW });
     assert.equal(r.providers.openai.remainingUsd, 0);

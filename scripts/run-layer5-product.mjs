@@ -28,6 +28,9 @@ import {
   extractClaudeSummary,
   extractProblemFromEvent,
   runPreTestGate,
+  runSnapshot,
+  buildChangeManifest,
+  compareChangeManifests,
 } from './run-layer4-verify.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -100,9 +103,16 @@ export function parseProductMdContract(markdown) {
     north_star_metric: str('north_star_metric'),
     feature_flag_mechanism: str('feature_flag_mechanism') ?? 'env',
     feature_flag_pattern: str('feature_flag_pattern') ?? DEFAULT_FLAG_PATTERN,
-    feature_flag_default: str('feature_flag_default') ?? 'off',
-    nonGoals: extractStrictNonGoals(markdown),
+    feature_flag_default: (str('feature_flag_default') ?? 'off').toLowerCase(),
+    // TODO / placeholder template bullets never enter the policy (or any model prompt).
+    nonGoals: extractStrictNonGoals(markdown).filter((g) => !isPlaceholderNonGoal(g)),
   };
+}
+
+/** Prototypes require a default-off flag contract (`feature_flag_default` omitted, `off` or `false`). */
+export function isDefaultOffContract(contract) {
+  const v = String(contract?.feature_flag_default ?? 'off').trim().toLowerCase();
+  return v === 'off' || v === 'false';
 }
 
 /**
@@ -136,14 +146,30 @@ export function isPlaceholderNonGoal(bullet) {
   return !b || /\bTODO\b|\bTBD\b|<[^>]+>/i.test(b) || /^e\.?g\.?\b/i.test(b);
 }
 
-/** Phrases a non-goal bullet forbids: the bullet minus its "Never / No / Do not" lead, plus quoted sub-phrases. */
+const NON_GOAL_LEAD = /^\s*(never|no|do not|don't|dont|must not|we will not|we won't|avoid)\s+(ever\s+)?/i;
+const NON_GOAL_VERB = /^\s*(change|changing|add|adding|introduce|introducing|build|building|ship|shipping|modify|modifying|touch|touching|implement|implementing|create|creating|support|supporting|offer|offering|alter|altering|redesign|redesigning)\s+/i;
+const SUB_ITEM_STOPWORDS = new Set(['any', 'the', 'other', 'more', 'with', 'that', 'this', 'such', 'etc', 'things', 'stuff', 'changes', 'existing', 'features', 'feature']);
+
+/**
+ * Phrases a non-goal bullet forbids: the full bullet minus its "Never / No / Do not" lead, quoted
+ * sub-phrases, and the individual items of a compound rule
+ * ("Never change pricing, billing, or payment flows." -> "pricing", "billing", "payment flows").
+ */
 export function nonGoalPhrases(bullet) {
   if (isPlaceholderNonGoal(bullet)) return [];
-  const b = String(bullet).trim();
-  const strip = (s) => normalizePhrase(String(s).replace(/^\s*(never|no|do not|don't|dont|must not|we will not|we won't|avoid)\s+(ever\s+)?/i, ''));
-  const phrases = [strip(b.replace(/[.;:!]+\s*$/, ''))];
+  const b = String(bullet).trim().replace(/[.;:!]+\s*$/, '');
+  const strip = (s) => normalizePhrase(String(s).replace(NON_GOAL_LEAD, ''));
+  const phrases = [strip(b)];
   for (const m of b.matchAll(/["“`']([^"”`']{3,})["”`']/g)) phrases.push(strip(m[1]));
-  return [...new Set(phrases.filter((p) => p.length >= 4 && p.split(' ').length >= 2))];
+  const full = phrases.filter((p) => p.length >= 4 && p.split(' ').length >= 2);
+  // Compound sub-items: strip lead + verb, split on "," / " or " / " and " / "/".
+  const body = String(b).replace(NON_GOAL_LEAD, '').replace(NON_GOAL_VERB, '');
+  const items = body
+    .split(/,|;|\/|\s+or\s+|\s+and\s+|\s+nor\s+/i)
+    .map((s) => normalizePhrase(s).replace(/^(or|and|any|the|a|an|new)\s+/, '').trim())
+    .filter((p) => p.length >= 4 && !SUB_ITEM_STOPWORDS.has(p));
+  const compound = items.length >= 2 ? items : [];
+  return [...new Set([...full, ...compound])];
 }
 
 /**
@@ -333,11 +359,8 @@ export function formatDiscussionBody({ mode, output, kept = [], dropped = [], co
     lines.push('', `### ${i + 1}. ${t(p.title)}`, '');
     lines.push(`- **Hypothesis:** ${t(p.hypothesis)}`, `- **Target metric:** ${t(p.target_metric)}`, `- **Evidence:** ${t(p.problem_evidence)}`, `- **Implementation sketch:** ${t(p.implementation_sketch)}`, `- **Non-goal check:** ${t(p.non_goal_check_note)}`);
   }
-  if (dropped.length) {
-    lines.push('', '<details><summary>Filtered by Strict Non-Goals</summary>', '');
-    for (const d of dropped) lines.push(`- ${t(d.proposal?.title ?? '?')} — ${t(d.reason)}`);
-    lines.push('', '</details>');
-  }
+  // Dropped proposals are never republished (not even their titles); only the count is disclosed.
+  if (dropped.length) lines.push('', `_${dropped.length} proposal(s) were filtered by the Strict Non-Goals and are not shown (see the workflow log)._`);
   lines.push('', '---', `<sub>repo-autopilot Layer 5 (${mode}) · tier ${t(tier ?? '?')} · ${t(model ?? '?')}${runUrl ? ` · [workflow run](${runUrl})` : ''}. To build a proposal, open an Issue describing it and add the \`ai-prototype\` label.</sub>`);
   return lines.join('\n');
 }
@@ -593,6 +616,9 @@ export async function runPrepare(options = {}) {
   const claudeMd = (await readOptional(claudeMdSource || path.join(workspace, 'CLAUDE.md'), readFileImpl)) ?? '';
   const productMd = (await readOptional(productMdSource || path.join(workspace, 'PRODUCT.md'), readFileImpl)) ?? '';
   const contract = parseProductMdContract(productMd);
+  if (mode === 'prototype' && !isDefaultOffContract(contract)) {
+    throw new Error(`ai-prototype requires a default-off feature flag contract; PRODUCT.md sets feature_flag_default: ${JSON.stringify(contract.feature_flag_default)} (use "off")`);
+  }
   const cfg = extractAutopilotConfigFromClaudeMd(claudeMd, { runtime });
   for (const [input, key] of [['typecheck_cmd', 'typecheck'], ['test_cmd', 'test']]) {
     const v = overrides[input];
@@ -656,6 +682,7 @@ export async function runLayer5Product(options = {}) {
     discussionCategory = null,
     number = null, kind = 'issue', problem: problemInput, problemPath = null,
     testsPassed = false, porcelainText: porcelainInput, diffText: diffInput,
+    manifest: manifestInput, manifestPath = null, readImpl, lstatImpl,
     maxChangedLines = DEFAULT_MAX_CHANGED_LINES,
     out = null, openaiUsageOut = null, commentOut = null, filesOut = null, prBodyOut = null, discussionOut = null,
     runUrl = null, dryRun = false, mockOpenaiJsonPath = null, mockOpenaiJson,
@@ -730,6 +757,23 @@ export async function runLayer5Product(options = {}) {
     }
   }
   gate ??= runMechanicalGate(porcelain, securityPaths);
+  // Default-off flag contract (defense in depth; prepare already refuses a default-on PRODUCT.md).
+  if (gate.ok && !isDefaultOffContract(contract)) {
+    gate = { ...gate, ok: false, reason: `PRODUCT.md feature_flag_default must be "off" (got ${JSON.stringify(contract.feature_flag_default)})` };
+  }
+  // Touched-file integrity: the SHA-256 snapshot taken at the pre-test gate must still match after tests ran.
+  let manifestCheck = null;
+  let manifest = manifestInput;
+  if (manifest === undefined && manifestPath) {
+    try { manifest = JSON.parse((await readOptional(manifestPath, readFileImpl)) ?? 'null'); } catch { manifest = null; }
+  }
+  if (manifest !== undefined && porcelain !== null) {
+    const current = await buildChangeManifest({ porcelainText: porcelain, cwd: workspace, readImpl, lstatImpl });
+    manifestCheck = compareChangeManifests(manifest, current);
+    const odd = current.files.filter((f) => !/^[0-9a-f]{64}$/.test(f.sha256) && f.sha256 !== 'missing');
+    if (manifestCheck.ok && odd.length) manifestCheck = { ok: false, reason: `non-regular file(s): ${odd.map((f) => `${f.path} (${f.sha256})`).join(', ')}` };
+    if (!manifestCheck.ok && gate.ok) gate = { ...gate, ok: false, reason: `Touched-file integrity: ${manifestCheck.reason}` };
+  }
   const changedFiles = gate.files ?? [];
 
   let diff = '';
@@ -772,7 +816,7 @@ export async function runLayer5Product(options = {}) {
     : pre;
   const result = {
     ...base, skipped: false, approved: decision.approved, reasons: decision.reasons, warnings: decision.warnings,
-    gate, flagCheck, changedLines, changedFiles, liveFiles: gate.liveFiles ?? [], unreviewedFiles: [...new Set([...san.excludedFiles, ...unreviewedFiles])],
+    gate, manifestCheck, flagCheck, changedLines, changedFiles, liveFiles: gate.liveFiles ?? [], unreviewedFiles: [...new Set([...san.excludedFiles, ...unreviewedFiles])],
     securityPaths, contract, output, audit, source, usageRecord, model: usageRecord.model, number, kind,
   };
   const commentBody = formatPrototypeComment(result);
@@ -810,6 +854,21 @@ export async function runReportPr(options = {}) {
   if (dryRun || !owner || !Number.isInteger(n) || n <= 0) return { body, comment: { action: dryRun ? 'dry-run' : 'skipped' } };
   const comment = await upsertIssueCommentImpl({ owner, repo: name, issueNumber: n, marker: MARKER, body, token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '', fetchImpl, apiBaseUrl });
   return { body, comment };
+}
+
+/**
+ * report-failure: upsert a fail-closed `<!-- ai-prototype -->` rejection when verify never reported.
+ * Uses the marker upsert, so retries update the same comment instead of duplicating it.
+ */
+export async function runReportFailure(options = {}) {
+  const { repo = null, number = null, reason = '', tier = null, runUrl = null, dryRun = false, env = process.env, upsertIssueCommentImpl = upsertIssueComment, fetchImpl = globalThis.fetch, apiBaseUrl = DEFAULT_API_BASE_URL } = options;
+  const reasons = [String(reason || 'Layer 5 did not complete verification; changes discarded (fail-closed).')];
+  const body = formatPrototypeComment({ approved: false, reasons, tier, runUrl, dryRun });
+  const { owner, name } = splitRepo(repo);
+  const n = Number(number);
+  if (dryRun || !owner || !Number.isInteger(n) || n <= 0) return { body, reasons, comment: { action: dryRun ? 'dry-run' : 'skipped' } };
+  const comment = await upsertIssueCommentImpl({ owner, repo: name, issueNumber: n, marker: MARKER, body, token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '', fetchImpl, apiBaseUrl });
+  return { body, reasons, comment };
 }
 
 // ---------------------------------------------------------------------------
@@ -855,6 +914,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'pr-body-out': { type: 'string', default: '/tmp/ai-work/layer5-pr-body.md' },
       'discussion-out': { type: 'string', default: '/tmp/ai-work/layer5-discussion.md' },
       'pr-url': { type: 'string' },
+      manifest: { type: 'string' },
+      'manifest-in': { type: 'string' },
+      reason: { type: 'string', default: '' },
       'github-output': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       'mock-openai-json': { type: 'string' },
@@ -888,10 +950,24 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     return res;
   }
   if (values.phase === 'gate') {
-    const res = await runPreTestGate({ ...deps, workspace, claudeMdPath: values['claude-md'], porcelainText: values['porcelain-file'] ? await readFileImpl(values['porcelain-file'], 'utf8') : undefined, logger });
+    const porcelainText = values['porcelain-file'] ? await readFileImpl(values['porcelain-file'], 'utf8') : undefined;
+    const res = await runPreTestGate({ ...deps, workspace, claudeMdPath: values['claude-md'], porcelainText, logger });
     if (!res.ok) logger.warn(`::warning::layer5: pre-test path gate rejected the prototype — ${res.reason}; child commands will not run.`);
-    else logger.log(`layer5 gate: ok files=${res.files.length}`);
+    else {
+      // Snapshot SHA-256 of every touched file BEFORE child commands run; verify re-checks it.
+      if (values.manifest) {
+        const manifest = await runSnapshot({ ...deps, workspace, porcelainText, manifestOut: values.manifest });
+        res.manifest = manifest;
+        logger.log(`layer5 gate: snapshot of ${manifest.files.length} touched file(s) recorded`);
+      }
+      logger.log(`layer5 gate: ok files=${res.files.length}`);
+    }
     await emitOutputs({ ok: res.ok }, githubOutput, deps.appendFileImpl);
+    return res;
+  }
+  if (values.phase === 'report-failure') {
+    const res = await runReportFailure({ ...deps, repo, number, reason: values.reason, tier: values.tier ?? null, runUrl, dryRun: values['dry-run'], env });
+    logger.log(`layer5 report-failure: comment=${res.comment.action}`);
     return res;
   }
   if (values.phase === 'report-pr') {
@@ -899,7 +975,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     logger.log(`layer5 report-pr: comment=${res.comment.action}`);
     return res;
   }
-  if (values.phase !== 'run') throw new Error(`--phase must be prepare, gate, run or report-pr (got ${JSON.stringify(values.phase)})`);
+  if (values.phase !== 'run') throw new Error(`--phase must be prepare, gate, run, report-pr or report-failure (got ${JSON.stringify(values.phase)})`);
   requireTier();
   assertMode(values.mode);
   const maxChangedLines = /^\d+$/.test(values['max-changed-lines']) ? Number(values['max-changed-lines']) : NaN;
@@ -921,6 +997,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     testsPassed: values['tests-passed'] === 'true',
     porcelainText: values['porcelain-file'] ? await readFileImpl(values['porcelain-file'], 'utf8') : undefined,
     diffText: values['diff-file'] ? await readFileImpl(values['diff-file'], 'utf8') : undefined,
+    manifestPath: values['manifest-in'] ?? null,
     maxChangedLines,
     out: values.out,
     openaiUsageOut: values['openai-usage-out'],

@@ -12,8 +12,8 @@
 | `M1` | Phase 1 | Configs, `scripts/lib/*`, child templates, `validate-repo.mjs`, `self-test.yml` | `accepted` |
 | `M2` | Phase 2 | Layer 1 (`layer1-pr-review.yml`) & Layer 2 (`layer2-nightly-tests.yml` + 4 gates) | `accepted` |
 | `M3` | Phase 3 | Layer 3 (`layer3-weekly-audit.yml`) & Layer 4 (`layer4-label-fix.yml`) | `accepted` |
-| `M4` | Phase 4 | Layer 5 (`layer5-product-evolve.yml`) & `monthly-cost-report.yml` | `in_progress` |
-| `M5` | Phase 5 | `README.md`, `docs/gcp-cost-collector.md`, and full release audit | `pending` |
+| `M4` | Phase 4 | Layer 5 (`layer5-product-evolve.yml`, `layer5-prototype.yml`) & `monthly-cost-report.yml` | `accepted` |
+| `M5` | Phase 5 | `README.md`, `docs/gcp-cost-collector.md`, and full release audit | `in_progress` |
 
 ---
 

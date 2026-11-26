@@ -16,7 +16,8 @@ repo-autopilot/
 │       ├── layer2-nightly-tests.yml      # Nightly coverage target selection & test Draft PR
 │       ├── layer3-weekly-audit.yml       # Weekly security, debt & spec-drift audit
 │       ├── layer4-label-fix.yml          # Autonomous fix & re-audit triggered by `ai-fix` label
-│       ├── layer5-product-evolve.yml     # Biweekly UX audit, monthly PM ideation & `ai-prototype` MVP
+│       ├── layer5-product-evolve.yml     # Biweekly UX audit & monthly PM ideation (Discussions)
+│       ├── layer5-prototype.yml          # Feature-flagged MVP Draft PR triggered by `ai-prototype` label
 │       ├── monthly-cost-report.yml       # 22nd-of-month balance summary & surplus credit Issue
 │       └── self-test.yml                 # Lint, schema validation & unit tests for repo-autopilot itself
 ├── config/
@@ -47,12 +48,14 @@ repo-autopilot/
 │   │   ├── cost-tracker.mjs              # Claude + OpenAI cost calculator, $GITHUB_STEP_SUMMARY writer, non-fatal Webhook POST
 │   │   ├── github-comment.mjs            # HTML marker-based PR/Issue comment Upsert helper
 │   │   └── coverage-parser.mjs           # Runtime-agnostic adapter for Node (json-summary) & Python (coverage.py JSON)
+│   ├── validate-repo.mjs                 # Zero-dependency schema, config & workflow static security validator
 │   ├── run-layer1-audit.mjs
 │   ├── select-coverage-targets.mjs
 │   ├── check-coverage-gain.mjs
 │   ├── run-layer3-audit.mjs
 │   ├── run-layer4-verify.mjs
-│   └── run-layer5-product.mjs
+│   ├── run-layer5-product.mjs
+│   └── run-monthly-cost-report.mjs
 ├── tests/                                # Unit & dry-run tests using built-in `node:test`
 ├── templates/
 │   ├── CLAUDE.md                         # Engineering conventions template for child repositories
