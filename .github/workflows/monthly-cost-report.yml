@@ -23,15 +23,15 @@ on:
         type: string
         default: ''
       anthropic_budget_usd:
-        description: 'Monthly Anthropic credit budget (USD)'
+        description: 'Monthly Anthropic credit budget (USD). Empty falls back to vars.MONTHLY_ANTHROPIC_BUDGET_USD, then 50.'
         required: false
         type: string
-        default: '50'
+        default: ''
       openai_budget_usd:
-        description: 'Monthly OpenAI credit budget (USD)'
+        description: 'Monthly OpenAI credit budget (USD). Empty falls back to vars.MONTHLY_OPENAI_BUDGET_USD, then 50.'
         required: false
         type: string
-        default: '50'
+        default: ''
       flagship_repos:
         description: 'Comma-separated Tier S repos (owner/name) for concrete dispatch suggestions'
         required: false
@@ -46,11 +46,11 @@ on:
       anthropic_budget_usd:
         required: false
         type: string
-        default: '50'
+        default: ''
       openai_budget_usd:
         required: false
         type: string
-        default: '50'
+        default: ''
       flagship_repos:
         required: false
         type: string

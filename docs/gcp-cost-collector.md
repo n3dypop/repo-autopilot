@@ -76,8 +76,9 @@ This is the exact body that `recordWorkflowCost()` sends:
 }
 ```
 
-The OpenAI amount follows `config/pricing.json` for `gpt-6.2-sol` (uncached input `$2.00/1M`,
-cached input `$0.10/1M`, output `$10.00/1M`):
+The OpenAI amount follows `config/pricing.json` (`gpt-6.2-sol`: uncached input `$2.00/1M`, cached
+input `$0.10/1M`, output `$10.00/1M`; `gpt-6.2-astra`: uncached input `$8.00/1M`, cached input
+`$0.40/1M`, output `$40.00/1M`):
 
 ```text
 uncached input  (52,000 − 12,000) × $2.00 / 1M  = $0.0800

@@ -106,12 +106,14 @@ also do the following:
 
 ### Operational notes
 
-1. **Draft PRs opened with `GITHUB_TOKEN` do not trigger CI.** GitHub does not start `pull_request`
-   workflows for PRs or pushes made with the default `GITHUB_TOKEN`. To run CI on an AI Draft PR,
-   do one of the following:
-   - Close and reopen the PR, or mark it **Ready for review**.
-   - Configure a fine-grained PAT or a GitHub App token for the publish step if you want CI to
-     start automatically on Draft PRs.
+1. **Draft PRs opened with `GITHUB_TOKEN` do not auto-run Layer 1 or `push` CI.** Events created
+   with the default `GITHUB_TOKEN` do not start `push` workflows, `layer1-pr-review.yml` skips
+   Draft PRs (`!github.event.pull_request.draft`), and any `pull_request` workflow runs created by
+   `GITHUB_TOKEN` may stay queued for manual approval depending on repository policy. To run full
+   CI and Layer 1 review on an AI PR, do one of the following:
+   - Mark the Draft PR **Ready for review** (or close and reopen it / approve the workflow run).
+   - Configure a fine-grained PAT or a GitHub App token for the publish step if you want `push` and
+     non-Draft `pull_request` workflows to start automatically without manual approval.
 2. **Public repositories and `ai-fix` / `ai-prototype`.** The Issue body becomes AI input. Always
    review an external Issue's body before you apply the `ai-fix` or `ai-prototype` label. Also
    enable **"Enforce a hard limit"** in OpenAI Billing settings, alongside the Anthropic spend
