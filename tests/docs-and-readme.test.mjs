@@ -271,7 +271,12 @@ describe('README: tier matrix & pricing match config', () => {
       for (const [key, rates] of Object.entries(PRICING[provider])) {
         const row = tableRow(README, `${provider === 'openai' ? 'OpenAI' : 'Anthropic'} | \`${key}\``);
         assert.equal(row[2], `\`${rates.model_id ?? key}\``);
-        assert.deepEqual(row.slice(3, 6), [`$${rates.input_per_1m}`, `$${rates.cached_input_per_1m}`, `$${rates.output_per_1m}`], `${provider}/${key}`);
+        const money = (v) => (v === undefined ? '—' : `$${v.toFixed(2)}`);
+        assert.deepEqual(
+          row.slice(3, 7),
+          [money(rates.input_per_1m), money(rates.cached_input_per_1m), money(rates.output_per_1m), money(rates.cache_write_per_1m)],
+          `${provider}/${key}`,
+        );
       }
     }
   });

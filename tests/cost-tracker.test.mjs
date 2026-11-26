@@ -31,20 +31,20 @@ async function withTmp(fn) {
 
 describe('calculateOpenAiCost', () => {
   test('bills cached input at the cached rate and the rest at the input rate', () => {
-    // gpt-6.2-sol: input 1.25, cached 0.125, output 10.0 per 1M
+    // gpt-6.2-sol: input 2.0, cached 0.1, output 10.0 per 1M
     const r = calculateOpenAiCost({ input_tokens: 1_000_000, input_tokens_details: { cached_tokens: 400_000 }, output_tokens: 100_000 }, 'gpt-6.2-sol', pricing);
     assert.equal(r.uncached_input_tokens, 600_000);
-    assert.equal(r.inputUsd, 0.75);
-    assert.equal(r.cachedUsd, 0.05);
+    assert.equal(r.inputUsd, 1.2);
+    assert.equal(r.cachedUsd, 0.04);
     assert.equal(r.outputUsd, 1);
-    assert.equal(r.usd, 1.8);
+    assert.equal(r.usd, 2.24);
     assert.equal(r.priced, true);
   });
 
   test('no cache: full input rate; astra pricing', () => {
     const r = calculateOpenAiCost({ input_tokens: 2000, output_tokens: 500 }, 'gpt-6.2-astra', pricing);
-    // 2000*15/1e6 + 500*60/1e6 = 0.03 + 0.03
-    assert.equal(r.usd, 0.06);
+    // 2000*8/1e6 + 500*40/1e6 = 0.016 + 0.02
+    assert.equal(r.usd, 0.036);
     assert.equal(r.cached_tokens, 0);
   });
 
@@ -52,12 +52,14 @@ describe('calculateOpenAiCost', () => {
     const r = calculateOpenAiCost({ input_tokens: 100, cached_tokens: 500, output_tokens: 0 }, 'gpt-6.2-sol', pricing);
     assert.equal(r.cached_tokens, 100);
     assert.equal(r.uncached_input_tokens, 0);
-    assert.equal(r.usd, 0.000013); // 100 * 0.125 / 1e6 = 0.0000125 -> rounded to 6 dp
+    assert.equal(r.usd, 0.00001); // 100 * 0.1 / 1e6 = 0.00001
   });
 
   test('rounds to 6 decimal places', () => {
     const r = calculateOpenAiCost({ input_tokens: 1, output_tokens: 1 }, 'gpt-6.2-sol', pricing);
-    assert.equal(r.usd, 0.000011); // 0.00000125 + 0.00001
+    assert.equal(r.usd, 0.000012); // 0.000002 + 0.00001
+    const astra = calculateOpenAiCost({ input_tokens: 3, cached_tokens: 1, output_tokens: 0 }, 'gpt-6.2-astra', pricing);
+    assert.equal(astra.usd, 0.000016); // 2*8/1e6 + 1*0.4/1e6 = 0.0000164 -> 6 dp
   });
 
   test('unknown model is priced at 0 and flagged; dated snapshot resolves by prefix', () => {
@@ -66,7 +68,7 @@ describe('calculateOpenAiCost', () => {
     assert.equal(unknown.usd, 0);
     const dated = calculateOpenAiCost({ input_tokens: 1_000_000 }, 'gpt-6.2-sol-2026-11-01', pricing);
     assert.equal(dated.priced, true);
-    assert.equal(dated.usd, 1.25);
+    assert.equal(dated.usd, 2);
   });
 
   test('findModelPricing resolves anthropic model_id', () => {
@@ -81,10 +83,21 @@ describe('extractClaudeCost', () => {
 
   test('falls back to usage × pricing (sonnet default)', () => {
     const raw = { usage: { input_tokens: 100_000, cache_creation_input_tokens: 100_000, cache_read_input_tokens: 1_000_000, output_tokens: 10_000 } };
-    // sonnet: 200k*3 + 1M*0.3 + 10k*15 per 1M = 0.6 + 0.3 + 0.15
-    assert.equal(extractClaudeCost(raw, pricing), 1.05);
-    // opus fallback model: 200k*5 + 1M*0.5 + 10k*25 = 1.0 + 0.5 + 0.25
-    assert.equal(extractClaudeCost(raw, pricing, 'opus'), 1.75);
+    // sonnet: 100k*3 + 100k*3.75 (cache write) + 1M*0.3 + 10k*15 per 1M = 0.3 + 0.375 + 0.3 + 0.15
+    assert.equal(extractClaudeCost(raw, pricing), 1.125);
+    // opus fallback model: 100k*5 + 100k*6.25 + 1M*0.5 + 10k*25 = 0.5 + 0.625 + 0.5 + 0.25
+    assert.equal(extractClaudeCost(raw, pricing, 'opus'), 1.875);
+  });
+
+  test('cache writes fall back to input_per_1m when cache_write_per_1m is absent', () => {
+    const noWriteRate = {
+      anthropic: { sonnet: { model_id: 'claude-sonnet-4-6', input_per_1m: 3.0, cached_input_per_1m: 0.3, output_per_1m: 15.0 } },
+    };
+    const raw = { usage: { input_tokens: 0, cache_creation_input_tokens: 1_000_000, output_tokens: 0 } };
+    assert.equal(extractClaudeCost(raw, noWriteRate), 3);
+    assert.equal(extractClaudeCost(raw, pricing), 3.75);
+    assert.equal(pricing.anthropic.sonnet.cache_write_per_1m, 3.75);
+    assert.equal(pricing.anthropic.opus.cache_write_per_1m, 6.25);
   });
 
   test('returns 0 for missing / null / invalid input', () => {
@@ -170,9 +183,9 @@ describe('formatCostSummaryMarkdown', () => {
       ],
       pricingData: pricing,
     });
-    assert.equal(summary.totalUsd, 2.36);
+    assert.equal(summary.totalUsd, 2.776);
     const md = formatCostSummaryMarkdown(summary);
-    for (const needle of ['acme/widget', 'layer1', '| Tier | S |', 'opus', '$0.5000', 'gpt-6.2-sol, gpt-6.2-astra', '1,002,000 / 400,000 / 100,500', '$1.8600', '**$2.3600**']) {
+    for (const needle of ['acme/widget', 'layer1', '| Tier | S |', 'opus', '$0.5000', 'gpt-6.2-sol, gpt-6.2-astra', '1,002,000 / 400,000 / 100,500', '$2.2760', '**$2.7760**']) {
       assert.ok(md.includes(needle), `missing ${needle}\n${md}`);
     }
   });
@@ -205,12 +218,12 @@ describe('recordWorkflowCost', () => {
         logger: silent,
       });
       assert.equal(r.summaryWritten, true);
-      assert.equal(r.summary.totalUsd, 0.25 + 1.25 + 1);
+      assert.equal(r.summary.totalUsd, 0.25 + 2 + 1);
       assert.equal(r.webhook.attempted, false);
       const written = await readFile(summaryPath, 'utf8');
       assert.ok(written.startsWith('# existing\n'), 'appends, does not overwrite');
       assert.match(written, /acme\/widget/);
-      assert.match(written, /\*\*\$2\.5000\*\*/);
+      assert.match(written, /\*\*\$3\.2500\*\*/);
     });
   });
 

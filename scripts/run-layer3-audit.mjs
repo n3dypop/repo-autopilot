@@ -17,7 +17,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { callResponsesApi, extractOutputText, extractUsage, truncateUtf8 } from './lib/openai-client.mjs';
+import { callResponsesApi, extractOutputText, extractUsage, truncateUtf8, usageRecordFromError } from './lib/openai-client.mjs';
 import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
 import { parsePorcelainPaths } from './lib/coverage-parser.mjs';
 import {
@@ -744,17 +744,24 @@ export async function runLayer3Audit(options = {}) {
     source = 'openai';
     const schema = JSON.parse(await readFileImpl(schemaPath, 'utf8'));
     const instructions = await readFileImpl(promptPath, 'utf8');
-    response = await callResponsesApiImpl({
-      model: tierCfg.openai.model,
-      reasoningEffort: tierCfg.openai.reasoningEffort,
-      instructions,
-      input,
-      schema,
-      schemaName: SCHEMA_NAME,
-      env,
-      apiKey,
-      fetchImpl,
-    });
+    try {
+      response = await callResponsesApiImpl({
+        model: tierCfg.openai.model,
+        reasoningEffort: tierCfg.openai.reasoningEffort,
+        instructions,
+        input,
+        schema,
+        schemaName: SCHEMA_NAME,
+        env,
+        apiKey,
+        fetchImpl,
+      });
+    } catch (err) {
+      // Refusal / invalid-JSON responses are still billed: record their usage before failing.
+      const billed = usageRecordFromError(err, tierCfg.openai.model);
+      if (billed) await writeOut(openaiUsageOut, `${JSON.stringify(billed, null, 2)}\n`, writeFileImpl, mkdirImpl);
+      throw err;
+    }
   }
   const { audit, dropped } = normalizeAudit(response.parsed);
   if (dropped.length) logger.warn?.(`::warning::layer3: dropped ${dropped.length} invalid/duplicate item(s): ${dropped.join(', ')}`);

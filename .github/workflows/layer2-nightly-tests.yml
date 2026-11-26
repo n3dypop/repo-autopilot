@@ -1,14 +1,19 @@
 # repo-autopilot — Layer 2: Nightly test factory (reusable workflow).
 #
 # OpenAI ranks under-tested production files (churn x coverage gap x criticality) -> Claude writes
-# tests (file tools + explicit test/typecheck commands only; no git) -> 4 mechanical gates -> Draft PR.
+# tests (file tools + wrapped test/typecheck commands only; no git) -> 4 mechanical gates -> Draft PR.
 #   Gate 1  only files matching test_file_regex changed (no deletions)
 #   Gate 2  child typecheck + full test suite pass
 #   Gate 3  touched test files pass 2 consecutive runs
 #   Gate 4  strict net line-coverage gain on the target file(s), zero regressions
-# Gate 1 records a SHA-256 manifest of the touched test files; Gate 4 re-hashes them so nothing run in
-# Gates 2-4 can swap or rewrite the gated tests. Any gate failure discards every change
-# (`git restore` + `git clean -fdx`, verified clean) and skips PR creation.
+#
+# Two-job privilege separation:
+#   Job 1 `generate-tests` (contents/pull-requests READ only) runs every piece of AI-authored and child
+#     code (install, coverage, Claude, Gates 1-3, post-edit coverage) and exports a candidate patch
+#     (temporary GIT_INDEX_FILE, binary diff incl. new files) + gate inputs as a short-lived artifact.
+#   Job 2 `verify-and-publish` (contents/pull-requests WRITE) runs on a fresh runner that NEVER executes
+#     child code: it applies the patch to a clean checkout, re-runs Gate 1 + Gate 4 (coverage-gain,
+#     Gate 1 SHA-256 binding, lstat regular-file check) and only then pushes a branch + Draft PR.
 #
 # Called from child repos via templates/child-workflows/ai-qa-schedules.yml (schedule /
 # workflow_dispatch only). The engine is fetched (pinned to job.workflow_sha) to /tmp/repo-autopilot
@@ -86,21 +91,27 @@ on:
       AUTOPILOT_PAT:
         required: false
 
-# A called workflow may only keep or reduce the caller's grant (contents: write, pull-requests: write).
-permissions:
-  contents: write
-  pull-requests: write
+# Deny by default; each job requests only what it needs (the caller grants contents/pull-requests write).
+permissions: {}
 
 concurrency:
   group: layer2-nightly-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
-  nightly-tests:
-    # Trusted triggers only: this job holds contents/pull-requests write and runs AI-authored code.
+  # -------------------------------------------------------------------------------------------------
+  # Job 1: read-only token. Every AI-authored / child command runs here; nothing here can push.
+  # -------------------------------------------------------------------------------------------------
+  generate-tests:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
+    outputs:
+      run: ${{ steps.guard.outputs.run }}
+      claude_model: ${{ steps.guard.outputs.claude_model }}
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}
@@ -164,7 +175,7 @@ jobs:
           git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
           echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
           rm -rf /tmp/ai-work
-          mkdir -p /tmp/ai-work
+          mkdir -p /tmp/ai-work/bundle
 
       - name: Check tier enablement and open nightly PR cap
         id: guard
@@ -227,8 +238,8 @@ jobs:
           " >> "$GITHUB_OUTPUT"
 
       # Runner isolation: every step that executes child install/typecheck/test/coverage code points the
-      # workflow-command files at /dev/null and runs the command through a clean env (no tokens/API keys),
-      # so child code cannot poison $GITHUB_ENV / $GITHUB_PATH for later verification/publish steps.
+      # workflow-command files at /dev/null and runs the command through a clean env (no tokens/API keys).
+      # This job only holds a read token anyway; Job 2 re-verifies everything on a fresh runner.
       - name: Install dependencies
         if: steps.guard.outputs.run == 'true' && steps.cfg.outputs.install_cmd != ''
         env:
@@ -306,7 +317,9 @@ jobs:
 
       - name: Install Claude Code CLI
         if: steps.guard.outputs.run == 'true' && steps.select.outputs.target_count != '0'
-        run: npm install -g @anthropic-ai/claude-code
+        env:
+          CLAUDE_CODE_VERSION: '2.1.330'
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude writes tests (no git access)
         if: steps.guard.outputs.run == 'true' && steps.select.outputs.target_count != '0'
@@ -329,6 +342,7 @@ jobs:
           esac
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
           # No extra directories: Claude must not read or tamper with the gate inputs in /tmp/ai-work.
+          # Child commands are allowed only via the secret-scrubbing run-child-cmd.mjs wrapper.
           claude -p \
             --permission-mode dontAsk \
             --setting-sources user \
@@ -339,9 +353,12 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write,Bash" \
             --allowedTools "$CLAUDE_ALLOWED_TOOLS" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 
-      - name: Mechanical gates (1-4)
+      # Gates 1-3 + the post-edit coverage run execute child code, so they live in this read-only job.
+      # Gate 4 (coverage-gain + Gate 1 hash binding) is re-run by Job 2 on an untainted runner.
+      - name: Mechanical gates (1-3) + post-edit coverage
         id: gates
         if: steps.guard.outputs.run == 'true' && steps.select.outputs.target_count != '0'
         env:
@@ -360,7 +377,7 @@ jobs:
           # and without any token or API key; only this script itself writes the gate result.
           CHILD_ENV=(env -u GITHUB_TOKEN -u GH_TOKEN -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u COST_WEBHOOK_URL -u COST_WEBHOOK_TOKEN -u AUTOPILOT_PAT -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV=/dev/null GITHUB_PATH=/dev/null GITHUB_OUTPUT=/dev/null GITHUB_STATE=/dev/null)
           discard() {
-            echo "::warning::Layer 2 gate failed: $1 — discarding all changes; no PR will be created."
+            echo "::warning::Layer 2 gate failed: $1 — discarding all changes; no candidate patch will be exported."
             echo "passed=false" >> "$GITHUB_OUTPUT"
             git restore --staged --worktree . && git clean -fdx -e node_modules -e .venv
             if [ -n "$(git status --porcelain -uall)" ]; then
@@ -380,18 +397,13 @@ jobs:
           echo "::group::Gate 3 - 2 consecutive runs of touched tests"
           "${CHILD_ENV[@]}" node "$GATE" --mode consecutive-test --runs 2 --cmd "$TEST_SINGLE_CMD" --files-from /tmp/ai-work/touched-tests.txt || discard "Gate 3 (2 consecutive runs)"
           echo "::endgroup::"
-          echo "::group::Gate 4 - strict net coverage gain"
+          echo "::group::Post-edit coverage (Gate 4 input)"
           # Never let a stale (pre-existing or AI-planted) report stand in for the post-change run.
           rm -f -- "$COVERAGE_FILE" /tmp/ai-work/coverage-after.json
           "${CHILD_ENV[@]}" bash -euo pipefail -c "$COVERAGE_CMD" || discard "Gate 4 (coverage run)"
           [ -f "$COVERAGE_FILE" ] || discard "Gate 4 (coverage output missing)"
           cp -- "$COVERAGE_FILE" /tmp/ai-work/coverage-after.json || discard "Gate 4 (copy coverage output)"
           if ! git ls-files --error-unmatch -- "$COVERAGE_FILE" >/dev/null 2>&1; then rm -f -- "$COVERAGE_FILE"; fi
-          node "$GATE" --mode coverage-gain --runtime "$RUNTIME" --test-file-regex "$TEST_FILE_REGEX" \
-            --before /tmp/ai-work/coverage-before.json --after /tmp/ai-work/coverage-after.json \
-            --targets /tmp/ai-work/targets.json --pr-body-out /tmp/ai-work/layer2-pr-body.md \
-            --manifest-in "$MANIFEST" \
-            --files-out /tmp/ai-work/touched-tests.txt || discard "Gate 4 (strict net coverage gain / Gate 1 hash binding)"
           echo "::endgroup::"
           echo "passed=true" >> "$GITHUB_OUTPUT"
 
@@ -406,8 +418,163 @@ jobs:
             exit 1
           fi
 
+      # The candidate patch is built with a throwaway index (the real .git/index is never touched), so
+      # new untracked test files are included; --binary keeps any non-text fixture byte-exact.
+      - name: Export candidate bundle
+        if: always()
+        env:
+          GATES_PASSED: ${{ steps.gates.outputs.passed }}
+          GUARD_RUN: ${{ steps.guard.outputs.run }}
+          TARGET_COUNT: ${{ steps.select.outputs.target_count }}
+          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ai-work/bundle
+          : > /tmp/ai-work/bundle/candidate.patch
+          if [ "${GATES_PASSED:-}" = "true" ] && [ -s /tmp/ai-work/touched-tests.txt ]; then
+            mapfile -t FILES < /tmp/ai-work/touched-tests.txt
+            cp .git/index /tmp/ai-work/tmp.index
+            GIT_INDEX_FILE=/tmp/ai-work/tmp.index git add -- "${FILES[@]}"
+            GIT_INDEX_FILE=/tmp/ai-work/tmp.index git diff --cached --binary --no-color --no-ext-diff --no-textconv HEAD > /tmp/ai-work/bundle/candidate.patch
+            rm -f /tmp/ai-work/tmp.index
+          fi
+          for f in coverage-before.json coverage-after.json targets.json gate1-manifest.json claude-raw.json openai-usage.json; do
+            if [ -f "/tmp/ai-work/${f}" ]; then cp -- "/tmp/ai-work/${f}" "/tmp/ai-work/bundle/${f}"; fi
+          done
+          export GATES_PASSED GUARD_RUN TARGET_COUNT CLAUDE_MODEL
+          node -e "
+            const e = process.env;
+            const meta = { guard_run: e.GUARD_RUN === 'true', target_count: Number(e.TARGET_COUNT || 0), gates_passed: e.GATES_PASSED === 'true',
+              claude_model: e.CLAUDE_MODEL || null, head_sha: e.GITHUB_SHA, run_id: e.GITHUB_RUN_ID, run_attempt: e.GITHUB_RUN_ATTEMPT };
+            require('fs').writeFileSync('/tmp/ai-work/bundle/meta.json', JSON.stringify(meta, null, 2) + '\n');
+          "
+          echo "candidate.patch: $(wc -c < /tmp/ai-work/bundle/candidate.patch) byte(s)"
+
+      - name: Upload candidate bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: layer2-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/ai-work/bundle
+          retention-days: 1
+          if-no-files-found: warn
+
+  # -------------------------------------------------------------------------------------------------
+  # Job 2: fresh runner with write tokens. NEVER installs or runs child code; it only applies the
+  # candidate patch, re-verifies it mechanically and publishes the Draft PR.
+  # -------------------------------------------------------------------------------------------------
+  verify-and-publish:
+    needs: generate-tests
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REPO_TIER: ${{ inputs.repo_tier }}
+      RUNTIME: ${{ inputs.runtime }}
+      NIGHTLY_LABEL: ai-nightly-tests
+    steps:
+      - name: Checkout child repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Clone repo-autopilot engine
+        env:
+          AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
+          ENGINE_REPO: ${{ job.workflow_repository || format('{0}/repo-autopilot', github.repository_owner) }}
+          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || 'main' }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/repo-autopilot
+          git init -q /tmp/repo-autopilot
+          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          if [ -n "${AUTOPILOT_PAT:-}" ]; then
+            AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
+            echo "::add-mask::${AUTH_B64}"
+            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+          else
+            git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
+          fi
+          git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
+          echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
+          rm -rf /tmp/ai-work
+          mkdir -p /tmp/ai-work/bundle
+
+      - name: Download candidate bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: layer2-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/ai-work/bundle
+
+      # test_file_regex is re-resolved here from the clean checkout (Job 1 outputs are not trusted).
+      - name: Resolve test_file_regex
+        id: cfg
+        env:
+          IN_TEST_FILE_REGEX: ${{ inputs.test_file_regex }}
+          IN_INSTALL_CMD: ${{ inputs.install_cmd }}
+          IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
+          IN_TEST_CMD: ${{ inputs.test_cmd }}
+          IN_TEST_SINGLE_CMD: ${{ inputs.test_single_cmd }}
+          IN_COVERAGE_CMD: ${{ inputs.coverage_cmd }}
+          IN_COVERAGE_FILE: ${{ inputs.coverage_file }}
+        run: |
+          set -euo pipefail
+          node --input-type=module -e "
+            import { readFile } from 'node:fs/promises';
+            import { resolveChildConfig } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
+            let md = '';
+            try { md = await readFile(process.env.GITHUB_WORKSPACE + '/CLAUDE.md', 'utf8'); } catch {}
+            const e = process.env;
+            const cfg = resolveChildConfig(md, e.RUNTIME, {
+              test_file_regex: e.IN_TEST_FILE_REGEX, install_cmd: e.IN_INSTALL_CMD, typecheck_cmd: e.IN_TYPECHECK_CMD,
+              test_cmd: e.IN_TEST_CMD, test_single_cmd: e.IN_TEST_SINGLE_CMD, coverage_cmd: e.IN_COVERAGE_CMD, coverage_file: e.IN_COVERAGE_FILE,
+            });
+            console.log('test_file_regex=' + cfg.test_file_regex);
+          " >> "$GITHUB_OUTPUT"
+
+      - name: Apply candidate patch and verify coverage gain (untainted runner)
+        id: verify
+        env:
+          TEST_FILE_REGEX: ${{ steps.cfg.outputs.test_file_regex }}
+        run: |
+          set -uo pipefail
+          B=/tmp/ai-work/bundle
+          if [ ! -s "$B/candidate.patch" ]; then
+            echo "::notice::No candidate patch from generate-tests (skipped, no targets, or a gate failed); nothing to publish."
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git apply --whitespace=nowarn "$B/candidate.patch"; then
+            echo "::warning::candidate.patch does not apply cleanly to ${GITHUB_SHA}; rejecting."
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Gate 1 (test files only) + Gate 4 (strict net coverage gain) + Gate 1 SHA-256 binding +
+          # lstat regular / non-executable / non-symlink check, all on this clean runner.
+          if node /tmp/repo-autopilot/scripts/check-coverage-gain.mjs --mode coverage-gain --runtime "$RUNTIME" --test-file-regex "$TEST_FILE_REGEX" \
+            --workspace-root "$GITHUB_WORKSPACE" \
+            --before "$B/coverage-before.json" --after "$B/coverage-after.json" \
+            --targets "$B/targets.json" --pr-body-out /tmp/ai-work/layer2-pr-body.md \
+            --manifest-in "$B/gate1-manifest.json" \
+            --files-out /tmp/ai-work/touched-tests.txt; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Layer 2 Gate 4 (strict net coverage gain / Gate 1 hash binding / file type) failed; no PR will be created."
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create Draft PR
-        if: steps.gates.outputs.passed == 'true'
+        if: steps.verify.outputs.passed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
@@ -421,6 +588,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"
           git add -- "${FILES[@]}"
+          if [ -n "$(git status --porcelain -uall | grep -v '^[AM] ' || true)" ]; then
+            git status --porcelain -uall
+            echo "::error::Working tree differs from the verified test file set; refusing to commit."
+            exit 1
+          fi
           git commit -m "test: AI nightly coverage tests (run ${RUN_ID})"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::${AUTH_B64}"
@@ -430,6 +602,17 @@ jobs:
             --label "$NIGHTLY_LABEL" --title "test: AI nightly coverage tests (run ${RUN_ID})" \
             --body-file /tmp/ai-work/layer2-pr-body.md
 
+      - name: Discard rejected changes
+        if: always() && steps.verify.outputs.passed != 'true'
+        run: |
+          set -euo pipefail
+          git restore --staged --worktree . && git clean -fd
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "::error::Working tree is still dirty after discarding the rejected Layer 2 patch."
+            exit 1
+          fi
+
       # Always leave a Markdown cost summary — including early skips (tier disabled, open-PR cap) and
       # failures before the engine was fetched (missing usage files count as zero cost).
       - name: Record AI cost
@@ -437,8 +620,8 @@ jobs:
         env:
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
           COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
-          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
-          GUARD_RUN: ${{ steps.guard.outputs.run }}
+          CLAUDE_MODEL: ${{ needs.generate-tests.outputs.claude_model }}
+          GUARD_RUN: ${{ needs.generate-tests.outputs.run }}
         run: |
           if [ "$GUARD_RUN" != "true" ]; then
             {
@@ -453,8 +636,8 @@ jobs:
               --layer layer2 \
               --tier "$REPO_TIER" \
               --claude-model "${CLAUDE_MODEL:-sonnet}" \
-              --claude-json /tmp/ai-work/claude-raw.json \
-              --openai-usage-json /tmp/ai-work/openai-usage.json \
+              --claude-json /tmp/ai-work/bundle/claude-raw.json \
+              --openai-usage-json /tmp/ai-work/bundle/openai-usage.json \
               || echo "::warning::cost tracker failed; see the summary above."
           elif [ "$GUARD_RUN" = "true" ]; then
             printf '### repo-autopilot Layer 2 — AI cost\n\nCost tracker unavailable (engine not fetched); cost not recorded.\n' >> "$GITHUB_STEP_SUMMARY"

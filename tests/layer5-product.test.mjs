@@ -151,9 +151,10 @@ describe('Layer 5 schema & workflow', () => {
     const ideationJobs = keyed(dig(parseYamlTree(ideationPart), 'jobs'));
     const protoJobs = keyed(dig(parseYamlTree(protoPart), 'jobs'));
     assert.deepEqual([...ideationJobs.keys()], ['product-ideation']);
-    assert.deepEqual([...protoJobs.keys()], ['product-prototype']);
+    assert.deepEqual([...protoJobs.keys()], ['build-prototype', 'verify-and-publish']);
     const ideation = ideationJobs.get('product-ideation');
-    const proto = protoJobs.get('product-prototype');
+    const build = protoJobs.get('build-prototype');
+    const proto = protoJobs.get('verify-and-publish');
     for (const yml of [ideationPart, protoPart]) {
       assert.match(yml, /^permissions: \{\}$/m);
       assert.match(yml, /cancel-in-progress: true/);
@@ -162,20 +163,41 @@ describe('Layer 5 schema & workflow', () => {
     assert.match(ideationPart, /group: layer5-\$\{\{ inputs\.mode \}\}-\$\{\{ github\.repository \}\}/);
     assert.match(protoPart, /group: layer5-prototype-\$\{\{ github\.repository \}\}/);
     assert.deepEqual(perms(ideation), { contents: 'read', discussions: 'write' });
+    // REQ-017: Job 1 (Claude + child code) holds ZERO write scopes; Job 2 (publish) never runs child code.
+    assert.deepEqual(perms(build), { contents: 'read', issues: 'read', 'pull-requests': 'read' });
     assert.deepEqual(perms(proto), { contents: 'write', issues: 'write', 'pull-requests': 'write' });
+    assert.equal(dig(proto, 'needs').value, 'build-prototype');
     assert.equal(dig(ideation, 'timeout-minutes').value, '25');
-    assert.equal(dig(proto, 'timeout-minutes').value, '35');
+    assert.equal(dig(build, 'timeout-minutes').value, '25');
+    assert.equal(dig(proto, 'timeout-minutes').value, '15');
+    const [buildPart, publishPart] = protoPart.replace(/\r\n?/g, '\n').split(/\n {2}verify-and-publish:\n/);
+    assert.ok(publishPart, 'verify-and-publish job block not found');
+    for (const part of [buildPart, publishPart]) assert.match(part, /\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)/);
+    assert.match(buildPart, /claude -p/);
+    assert.match(buildPart, /GIT_INDEX_FILE=\/tmp\/ai-work\/tmp\.index git diff --cached --binary [^\n]*HEAD > \/tmp\/ai-work\/bundle\/candidate\.patch/);
+    assert.match(buildPart, /uses: actions\/upload-artifact@v4[\s\S]*name: layer5-prototype-bundle-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}[\s\S]*retention-days: 1/);
+    assert.doesNotMatch(publishPart, /claude -p|-c\s+"\$\{?[A-Z_]*_CMD|CHILD_ENV|npm (ci|install)/, 'Job 2 must never run Claude or child commands');
+    assert.match(publishPart, /uses: actions\/download-artifact@v4/);
+    assert.match(publishPart, /git apply --whitespace=nowarn \/tmp\/ai-work\/bundle\/candidate\.patch/);
+    assert.match(publishPart, /run-layer5-product\.mjs --phase run \\\n\s+--mode prototype/);
+    assert.match(publishPart, /- name: Record AI cost\n\s+if: always\(\)/);
+    assert.match(protoPart, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
+    assert.match(protoPart, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
     assert.match(ideationPart, /inputs\.mode != 'prototype'/);
     assert.match(protoPart, /github\.event\.label\.name == 'ai-prototype'/);
     assert.match(protoPart, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
     // Touched-file SHA-256 snapshot at the gate, re-verified in the verify step; marker-upserted fallback.
     assert.match(protoPart, /--phase gate[\s\S]*--manifest \/tmp\/ai-work\/touched-manifest\.json/);
-    assert.match(protoPart, /--manifest-in \/tmp\/ai-work\/touched-manifest\.json/);
+    assert.match(protoPart, /--manifest-in \/tmp\/ai-work\/bundle\/touched-manifest\.json/);
     assert.match(protoPart, /--phase report-failure/);
     assert.doesNotMatch(protoPart, /gh issue comment/);
     // Read-only ideation: no Edit/Write tools and no extra directories for Claude.
     assert.match(ideationPart, /--tools "Read,Grep,Glob,Bash"/);
     assert.match(ideationPart, /--allowedTools "Read,Grep,Glob,Bash\(git diff \*\),Bash\(git log \*\)"/);
+    for (const deny of ['Bash(git diff *--output*)', 'Bash(git diff *-o *)', 'Bash(git diff *--ext-diff*)', 'Bash(git diff *--textconv*)', 'Bash(git log *--output*)']) {
+      assert.ok(ideationPart.includes(deny), `ideation --disallowedTools missing ${deny}`);
+    }
+    assert.match(ideationPart, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     for (const part of [ideationPart, protoPart]) assert.doesNotMatch(part, /--add-dir/);
     for (const part of [ideationPart, protoPart]) {
       for (const flag of ['--permission-mode dontAsk', '--setting-sources user', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd', 'Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*)']) assert.ok(part.includes(flag), flag);
@@ -430,7 +452,7 @@ describe('prototype gates', () => {
     const proto = await runPrepare({ ...common, mode: 'prototype', promptOut: '/o/p.md', event: { issue: { number: 7, title: 'Quick start', body: 'please' } } });
     assert.equal(proto.run, true);
     assert.doesNotMatch(proto.outputs.claude_allowed_tools, /git/);
-    assert.match(proto.outputs.claude_allowed_tools, /Bash\(npm test\)/);
+    assert.match(proto.outputs.claude_allowed_tools, /Bash\(node \/tmp\/repo-autopilot\/scripts\/run-child-cmd\.mjs npm test\)/);
     assert.match(writes.get('/o/p.md'), /Builder \(Part A\)/);
     const idea = await runPrepare({ ...common, mode: 'ux-friction' });
     assert.equal(idea.outputs.claude_allowed_tools, 'Read,Grep,Glob,Bash(git diff *),Bash(git log *)');

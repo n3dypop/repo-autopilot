@@ -168,11 +168,13 @@ export function extractClaudeCost(claudeRaw, pricingData, fallbackModel = 'sonne
   const found = findModelPricing(pricingData?.anthropic, raw.model ?? fallbackModel) ?? findModelPricing(pricingData?.anthropic, fallbackModel);
   if (!found) return 0;
   const rate = (k) => (Number.isFinite(found.rates[k]) ? found.rates[k] : 0);
-  // Cache writes are billed at (at least) the base input rate.
-  const input = toCount(usage.input_tokens) + toCount(usage.cache_creation_input_tokens);
+  // Cache writes use `cache_write_per_1m` when configured, else (at least) the base input rate.
+  const input = toCount(usage.input_tokens);
+  const cacheWrite = toCount(usage.cache_creation_input_tokens);
+  const cacheWriteRate = Number.isFinite(found.rates.cache_write_per_1m) ? found.rates.cache_write_per_1m : rate('input_per_1m');
   const cached = toCount(usage.cache_read_input_tokens ?? usage.cached_tokens);
   const output = toCount(usage.output_tokens);
-  return roundUsd((input * rate('input_per_1m') + cached * rate('cached_input_per_1m') + output * rate('output_per_1m')) / 1e6);
+  return roundUsd((input * rate('input_per_1m') + cacheWrite * cacheWriteRate + cached * rate('cached_input_per_1m') + output * rate('output_per_1m')) / 1e6);
 }
 
 // ---------------------------------------------------------------------------

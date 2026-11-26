@@ -5,6 +5,7 @@ import {
   upsertIssueComment,
   findOpenIssueByMarker,
   hasMarker,
+  isExpectedBotAuthor,
   MAX_COMMENT_CHARS,
 } from '../scripts/lib/github-comment.mjs';
 
@@ -128,6 +129,72 @@ describe('upsertIssueComment', () => {
       upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 1, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API }),
       (err) => err.status === 403,
     );
+  });
+});
+
+describe('isExpectedBotAuthor', () => {
+  test('accepts omitted users, bots, and [bot] logins; rejects humans', () => {
+    assert.equal(isExpectedBotAuthor(undefined), true);
+    assert.equal(isExpectedBotAuthor(null, 'someone'), true);
+    assert.equal(isExpectedBotAuthor({ login: 'github-actions[bot]', type: 'Bot' }), true);
+    assert.equal(isExpectedBotAuthor({ login: 'my-app[bot]', type: 'User' }), true);
+    assert.equal(isExpectedBotAuthor({ login: 'automation', type: 'Bot' }), true);
+    assert.equal(isExpectedBotAuthor({ login: 'alice', type: 'User' }), false);
+    assert.equal(isExpectedBotAuthor({}), false);
+  });
+
+  test('expectedAuthor requires an exact login match', () => {
+    assert.equal(isExpectedBotAuthor({ login: 'autopilot-pat-user', type: 'User' }, 'autopilot-pat-user'), true);
+    assert.equal(isExpectedBotAuthor({ login: 'github-actions[bot]', type: 'Bot' }, 'autopilot-pat-user'), false);
+    assert.equal(isExpectedBotAuthor({ login: 'alice', type: 'User' }, ''), false);
+  });
+});
+
+describe('upsertIssueComment author verification', () => {
+  const human = { login: 'alice', type: 'User' };
+  const bot = { login: 'github-actions[bot]', type: 'Bot' };
+
+  test('ignores a human comment that starts with the marker and PATCHes the bot comment', async () => {
+    const { impl, calls } = mockGitHub((method, url) => {
+      if (method === 'GET') return { json: [{ id: 10, body: `${MARKER}\nhuman copy`, user: human }, { id: 20, body: `${MARKER}\nbot`, user: bot }] };
+      if (method === 'PATCH' && url.pathname === '/repos/o/r/issues/comments/20') return { json: { id: 20 } };
+      return { status: 403 };
+    });
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(r.action, 'updated');
+    assert.equal(r.commentId, 20);
+    assert.equal(calls.some((c) => c.url.pathname.endsWith('/comments/10')), false);
+  });
+
+  test('creates a new bot comment when only a human comment carries the marker', async () => {
+    const { impl, calls } = mockGitHub((method) => {
+      if (method === 'GET') return { json: [{ id: 10, body: `${MARKER}\nhuman copy`, user: human }] };
+      if (method === 'POST') return { status: 201, json: { id: 30 } };
+      return { status: 403 };
+    });
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(r.action, 'created');
+    assert.equal(r.commentId, 30);
+    assert.equal(calls.filter((c) => c.method === 'PATCH').length, 0);
+  });
+
+  test('expectedAuthor selects the configured login only', async () => {
+    const { impl } = mockGitHub((method) => {
+      if (method === 'GET') return { json: [{ id: 20, body: MARKER, user: bot }, { id: 40, body: MARKER, user: { login: 'svc', type: 'User' } }] };
+      if (method === 'PATCH') return { json: { id: 40 } };
+      return { status: 403 };
+    });
+    const r = await upsertIssueComment({ owner: 'o', repo: 'r', issueNumber: 7, marker: MARKER, body: 'b', token: 't', fetchImpl: impl, apiBaseUrl: API, expectedAuthor: 'svc' });
+    assert.equal(r.commentId, 40);
+  });
+
+  test('findOpenIssueByMarker skips human-authored Issues carrying the marker', async () => {
+    const AUDIT = '<!-- ai-weekly-audit -->';
+    const { impl } = mockGitHub(() => ({ json: [{ number: 1, body: AUDIT, user: human }, { number: 2, body: AUDIT, user: bot }] }));
+    const issue = await findOpenIssueByMarker({ owner: 'o', repo: 'r', marker: AUDIT, token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(issue.number, 2);
+    const { impl: humanOnly } = mockGitHub(() => ({ json: [{ number: 1, body: AUDIT, user: human }] }));
+    assert.equal(await findOpenIssueByMarker({ owner: 'o', repo: 'r', marker: AUDIT, token: 't', fetchImpl: humanOnly, apiBaseUrl: API }), null);
   });
 });
 

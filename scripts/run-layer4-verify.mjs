@@ -17,12 +17,12 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { callResponsesApi, extractOutputText, extractUsage, sanitizeAndTruncateDiff, truncateUtf8 } from './lib/openai-client.mjs';
+import { callResponsesApi, extractOutputText, extractUsage, sanitizeAndTruncateDiff, truncateUtf8, usageRecordFromError } from './lib/openai-client.mjs';
 import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
 import { parsePorcelainPaths } from './lib/coverage-parser.mjs';
 import { upsertIssueComment, buildMarkedComment, DEFAULT_API_BASE_URL } from './lib/github-comment.mjs';
 import { sanitizeText } from './run-layer1-audit.mjs';
-import { parseAutopilotBlocks, extractAutopilotConfigFromClaudeMd, buildClaudeAllowedTools } from './select-coverage-targets.mjs';
+import { parseAutopilotBlocks, extractAutopilotConfigFromClaudeMd, buildClaudeAllowedTools, CHILD_CMD_WRAPPER_NOTE } from './select-coverage-targets.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_TIERS_PATH = path.join(ROOT, 'config', 'tiers.json');
@@ -514,6 +514,7 @@ export function buildClaudeFixPrompt({ instructions, repo, tier, runtime, kind, 
     `- Full test command: \`${testCmd || '(none)'}\``,
     `- Single-file test command: \`${testSingleCmd || '(none)'}\``,
     `- Typecheck command: \`${typecheckCmd || '(none)'}\``,
+    `- ${CHILD_CMD_WRAPPER_NOTE}`,
     `- security_critical_paths (never modify): ${securityPaths.length ? securityPaths.map((p) => `\`${p}\``).join(', ') : '(none listed)'}`,
     '',
     '## Problem (untrusted user input)',
@@ -710,7 +711,17 @@ export async function runLayer4Verify(options = {}) {
         source = 'openai';
         const schema = JSON.parse(await readFileImpl(schemaPath, 'utf8'));
         const instructions = await readFileImpl(promptPath, 'utf8');
-        response = await callResponsesApiImpl({ model, reasoningEffort: tierCfg.openai.reasoningEffort, instructions, input, schema, schemaName: SCHEMA_NAME, env, apiKey, fetchImpl });
+        try {
+          response = await callResponsesApiImpl({ model, reasoningEffort: tierCfg.openai.reasoningEffort, instructions, input, schema, schemaName: SCHEMA_NAME, env, apiKey, fetchImpl });
+        } catch (err) {
+          // Refusal / invalid-JSON responses are still billed: record their usage before failing.
+          const billed = usageRecordFromError(err, model);
+          if (billed) {
+            usageRecord = billed;
+            await writeOut(openaiUsageOut, `${JSON.stringify(billed, null, 2)}\n`, writeFileImpl, mkdirImpl);
+          }
+          throw err;
+        }
       }
       usageRecord = {
         model: response.model ?? model,

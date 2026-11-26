@@ -68,23 +68,23 @@ This is the exact body that `recordWorkflowCost()` sends:
       "input_tokens": 52000,
       "cached_tokens": 12000,
       "output_tokens": 4100,
-      "usd": 0.0925
+      "usd": 0.1222
     }
   ],
-  "openai_usd": 0.0925,
-  "total_usd": 0.5138
+  "openai_usd": 0.1222,
+  "total_usd": 0.5435
 }
 ```
 
-The OpenAI amount follows `config/pricing.json` for `gpt-6.2-sol` (uncached input `$1.25/1M`,
-cached input `$0.125/1M`, output `$10.00/1M`):
+The OpenAI amount follows `config/pricing.json` for `gpt-6.2-sol` (uncached input `$2.00/1M`,
+cached input `$0.10/1M`, output `$10.00/1M`):
 
 ```text
-uncached input  (52,000 − 12,000) × $1.25 / 1M  = $0.0500
-cached input     12,000           × $0.125 / 1M = $0.0015
+uncached input  (52,000 − 12,000) × $2.00 / 1M  = $0.0800
+cached input     12,000           × $0.10 / 1M  = $0.0012
 output            4,100           × $10.00 / 1M = $0.0410
-openai_usd                                       = $0.0925
-total_usd        0.4213 + 0.0925                 = $0.5138
+openai_usd                                       = $0.1222
+total_usd        0.4213 + 0.1222                 = $0.5435
 ```
 
 | Field | Type | Notes |

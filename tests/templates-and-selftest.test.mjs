@@ -61,7 +61,7 @@ describe('templates/CLAUDE.md', async () => {
     for (const re of [
       /Tech Stack & Runtime/,
       /Canonical Commands/,
-      /Test File Conventions & Gate 2 Regex/,
+      /Test File Conventions & Gate 1 \(Test-Files-Only\) Regex/,
       /Mocking & Determinism Policy/,
       /Security-Critical Paths/,
       /Per-Layer Bot Constraints/,
@@ -265,6 +265,29 @@ describe('templates/child-workflows', async () => {
     }
     assert.equal(unq(scalar(keyed(jobs['ux-friction'].get('with')).get('mode'))), 'ux-friction');
     assert.equal(unq(scalar(keyed(jobs['pm-ideation'].get('with')).get('mode'))), 'pm-ideation');
+  });
+
+  test('ai-qa-schedules.yml: optional max_targets dispatch input is forwarded to nightly-tests (REQ-018)', () => {
+    const yml = files['ai-qa-schedules.yml'];
+    const tree = keyed(parseYamlTree(yml));
+    const inputs = keyed(keyed(keyed(tree.get('on')).get('workflow_dispatch')).get('inputs'));
+    const mt = keyed(inputs.get('max_targets'));
+    assert.ok(inputs.has('max_targets'), 'workflow_dispatch.inputs.max_targets');
+    assert.equal(unq(scalar(mt.get('description'))), 'Max targets for nightly-tests');
+    assert.equal(scalar(mt.get('required')), 'false');
+    assert.equal(scalar(mt.get('type')), 'number');
+    assert.equal(scalar(mt.get('default')), '2');
+    const jobs = Object.fromEntries(jobsOf(yml).map((j) => [j.id, j.props]));
+    assert.equal(scalar(keyed(jobs['nightly-tests'].get('with')).get('max_targets')), '${{ inputs.max_targets || 2 }}');
+    for (const id of ['weekly-audit', 'ux-friction', 'pm-ideation']) {
+      assert.ok(!keyed(jobs[id].get('with')).has('max_targets'), `${id} must not receive max_targets`);
+    }
+  });
+
+  test('monthly-cost-report.yml: budgets fall back to repository variables, then 50 (REQ-018)', async () => {
+    const code = nonCommentText(await read('.github/workflows/monthly-cost-report.yml'));
+    assert.ok(code.includes("ANTHROPIC_BUDGET_USD: ${{ inputs.anthropic_budget_usd || vars.MONTHLY_ANTHROPIC_BUDGET_USD || '50' }}"));
+    assert.ok(code.includes("OPENAI_BUDGET_USD: ${{ inputs.openai_budget_usd || vars.MONTHLY_OPENAI_BUDGET_USD || '50' }}"));
   });
 
   test('validator rejects tampered templates (guards are load-bearing)', () => {

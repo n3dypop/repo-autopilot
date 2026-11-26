@@ -15,11 +15,11 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { callResponsesApi, extractOutputText, extractUsage, sanitizeAndTruncateDiff, truncateUtf8 } from './lib/openai-client.mjs';
+import { callResponsesApi, extractOutputText, extractUsage, sanitizeAndTruncateDiff, truncateUtf8, usageRecordFromError } from './lib/openai-client.mjs';
 import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
 import { upsertIssueComment, buildMarkedComment, DEFAULT_API_BASE_URL } from './lib/github-comment.mjs';
 import { sanitizeText } from './run-layer1-audit.mjs';
-import { parseAutopilotBlocks, extractAutopilotConfigFromClaudeMd, buildClaudeAllowedTools } from './select-coverage-targets.mjs';
+import { parseAutopilotBlocks, extractAutopilotConfigFromClaudeMd, buildClaudeAllowedTools, CHILD_CMD_WRAPPER_NOTE } from './select-coverage-targets.mjs';
 import {
   extractSecurityCriticalPaths,
   runMechanicalGate,
@@ -543,6 +543,7 @@ export function buildClaudePrompt({ instructions, mode, repo, tier, runtime, con
           `- Triggered by: ${kind ?? 'issue'} #${number ?? '?'}`,
           `- Full test command: \`${testCmd || '(none)'}\``,
           `- Typecheck command: \`${typecheckCmd || '(none)'}\``,
+          `- ${CHILD_CMD_WRAPPER_NOTE}`,
           `- security_critical_paths (never modify): ${securityPaths.length ? securityPaths.map((p) => `\`${p}\``).join(', ') : '(none listed)'}`,
         ]
       : []),
@@ -737,12 +738,25 @@ export async function runLayer5Product(options = {}) {
     await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
   };
   const modelArgs = { mode, model, tierCfg, dryRun, env, mockOpenaiJson, mockOpenaiJsonPath, contract, schemaPath, promptPath, callResponsesApiImpl, fetchImpl, readFileImpl };
+  /** callModel, but billed refusal / invalid-JSON usage (`err.usage`) is recorded before rethrowing. */
+  const callModelRecordingUsage = async (args) => {
+    try {
+      return await callModel(args);
+    } catch (err) {
+      const billed = usageRecordFromError(err, model);
+      if (billed) {
+        usageRecord = billed;
+        await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
+      }
+      throw err;
+    }
+  };
 
   // ----- ux-friction / pm-ideation --------------------------------------------------------------
   if (mode !== 'prototype') {
     if (!productMd.trim()) logger.warn?.('::warning::layer5: PRODUCT.md is missing or empty; proposals are not grounded in a strategy contract.');
     const input = buildOpenAiInput({ mode, repo, tier, contract, productMd, report });
-    const { source, response } = await callModel({ ...modelArgs, input });
+    const { source, response } = await callModelRecordingUsage({ ...modelArgs, input });
     await recordUsage(response);
     const output = normalizeLayer5Output(response.parsed, mode);
     const { kept, dropped } = filterCompliantProposals(output.proposals, contract.nonGoals, { logger });
@@ -818,7 +832,7 @@ export async function runLayer5Product(options = {}) {
     try {
       const problem = problemInput ?? (await readOptional(problemPath, readFileImpl)) ?? '';
       const input = buildOpenAiInput({ mode, repo, tier, contract, productMd, report, problem, diff: san.text, changedFiles, testsPassed, flagCheck, truncated: san.truncated });
-      const called = await callModel({ ...modelArgs, input });
+      const called = await callModelRecordingUsage({ ...modelArgs, input });
       source = called.source;
       await recordUsage(called.response);
       output = normalizeLayer5Output(called.response.parsed, mode);

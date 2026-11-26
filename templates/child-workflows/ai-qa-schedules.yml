@@ -36,6 +36,11 @@ on:
           - weekly-audit
           - ux-friction
           - pm-ideation
+      max_targets:
+        description: 'Max targets for nightly-tests'
+        required: false
+        type: number
+        default: 2
 
 # Deny by default; each job grants only what it needs.
 permissions: {}
@@ -56,6 +61,7 @@ jobs:
     with:
       repo_tier: 'A'      # S | A | B — see repo-autopilot config/tiers.json
       runtime: 'node'     # node | python | go
+      max_targets: ${{ inputs.max_targets || 2 }}
     secrets: inherit
 
   # Layer 3: OpenAI security/debt audit Issue + Claude doc-drift sync Draft PR.

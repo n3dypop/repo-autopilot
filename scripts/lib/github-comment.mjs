@@ -38,6 +38,20 @@ export function buildMarkedComment(marker, markdown) {
   return body;
 }
 
+/**
+ * True when `user` (a GitHub comment / Issue `user` object) is the automation account that
+ * owns marker comments. A human who pastes `<!-- ai-dual-review -->` must never be matched:
+ * PATCHing their comment would fail with 403 (or hijack it).
+ * - `user == null` (lightweight test mocks): accepted for backward compatibility.
+ * - `expectedAuthor` set: exact `login` match.
+ * - otherwise: `type === 'Bot'` or a `login` ending in `[bot]`.
+ */
+export function isExpectedBotAuthor(user, expectedAuthor) {
+  if (user == null) return true;
+  if (typeof expectedAuthor === 'string' && expectedAuthor) return user.login === expectedAuthor;
+  return user.type === 'Bot' || (typeof user.login === 'string' && user.login.endsWith('[bot]'));
+}
+
 function githubHeaders(token) {
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -117,6 +131,7 @@ export async function upsertIssueComment({
   apiBaseUrl = DEFAULT_API_BASE_URL,
   dryRun = false,
   maxPages = DEFAULT_MAX_PAGES,
+  expectedAuthor = null,
 } = {}) {
   const markedBody = buildMarkedComment(marker, body);
   if (dryRun) return { action: 'dry-run', commentId: null, body: markedBody };
@@ -130,7 +145,7 @@ export async function upsertIssueComment({
     token,
     maxPages,
     buildUrl: (page) => `${base}/issues/${Number(issueNumber)}/comments?per_page=${PER_PAGE}&page=${page}`,
-    match: (c) => hasMarker(c?.body, m),
+    match: (c) => hasMarker(c?.body, m) && isExpectedBotAuthor(c?.user, expectedAuthor),
   });
 
   // Never POST a possible duplicate when the marker could sit on an unscanned page.
@@ -157,6 +172,7 @@ export async function findOpenIssueByMarker({
   fetchImpl = globalThis.fetch,
   apiBaseUrl = DEFAULT_API_BASE_URL,
   maxPages = DEFAULT_MAX_PAGES,
+  expectedAuthor = null,
 } = {}) {
   const m = assertMarker(marker);
   const base = `${String(apiBaseUrl).replace(/\/+$/, '')}${repoPath(owner, repo)}`;
@@ -167,7 +183,7 @@ export async function findOpenIssueByMarker({
     token,
     maxPages,
     buildUrl: (page) => `${base}/issues?state=open&per_page=${PER_PAGE}&page=${page}${labelParam}`,
-    match: (item) => !item?.pull_request && hasMarker(item?.body, m),
+    match: (item) => !item?.pull_request && hasMarker(item?.body, m) && isExpectedBotAuthor(item?.user, expectedAuthor),
   });
   if (hit || !truncatedScan) return hit;
   // Absence is unproven: callers would otherwise open a duplicate Issue.

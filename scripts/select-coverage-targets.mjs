@@ -14,7 +14,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { callResponsesApi, extractOutputText, extractUsage, truncateUtf8 } from './lib/openai-client.mjs';
+import { callResponsesApi, extractOutputText, extractUsage, truncateUtf8, usageRecordFromError } from './lib/openai-client.mjs';
 import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
 import { parseCoverageReport, normalizeRepoPath, SUPPORTED_RUNTIMES } from './lib/coverage-parser.mjs';
 
@@ -168,17 +168,27 @@ export function resolveChildConfig(markdown, runtime, overrides = {}) {
   return cfg;
 }
 
+/** Secret-scrubbing wrapper every child test / typecheck command runs through (see run-child-cmd.mjs). */
+export const CHILD_CMD_WRAPPER = 'node /tmp/repo-autopilot/scripts/run-child-cmd.mjs';
+
+/** Prompt note telling Claude how to invoke child commands under the wrapped allowlist. */
+export const CHILD_CMD_WRAPPER_NOTE =
+  `Run every test / typecheck command through the secret-scrubbing wrapper: \`${CHILD_CMD_WRAPPER} <cmd>\` ` +
+  `(for example \`${CHILD_CMD_WRAPPER} npm test\`). Bare commands are not in the allowlist.`;
+
 /**
  * Build the `--allowedTools` value for `claude -p`: file tools plus exact Bash rules for the
  * child's test / single-test / typecheck commands. Never grants git or commands containing
- * characters that would break the comma-separated rule list.
+ * characters that would break the comma-separated rule list. With `useWrapper` (default) each
+ * rule is `Bash(node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>)` so the child runs
+ * without API keys / tokens in its environment.
  */
-export function buildClaudeAllowedTools(cfg) {
+export function buildClaudeAllowedTools(cfg, { useWrapper = true } = {}) {
   const tools = ['Read', 'Grep', 'Glob', 'Edit', 'Write'];
   const add = (cmd) => {
     const c = String(cmd ?? '').trim().replace(/\s+/g, ' ');
     if (!c || /[,()\r\n`$;&|<>]/.test(c) || /^(?:\S+\/)?git(\s|$)/.test(c) || /(^|\s)git\s/.test(c)) return;
-    const rule = `Bash(${c})`;
+    const rule = useWrapper ? `Bash(${CHILD_CMD_WRAPPER} ${c})` : `Bash(${c})`;
     if (!tools.includes(rule)) tools.push(rule);
   };
   if (cfg.test_single) {
@@ -474,17 +484,24 @@ export async function selectCoverageTargets(options = {}) {
       source = 'openai';
       const schema = JSON.parse(await readFileImpl(schemaPath, 'utf8'));
       const instructions = await readFileImpl(promptPath, 'utf8');
-      response = await callResponsesApiImpl({
-        model: tierCfg.openai.model,
-        reasoningEffort: tierCfg.openai.reasoningEffort,
-        instructions,
-        input,
-        schema,
-        schemaName: SCHEMA_NAME,
-        env,
-        apiKey,
-        fetchImpl,
-      });
+      try {
+        response = await callResponsesApiImpl({
+          model: tierCfg.openai.model,
+          reasoningEffort: tierCfg.openai.reasoningEffort,
+          instructions,
+          input,
+          schema,
+          schemaName: SCHEMA_NAME,
+          env,
+          apiKey,
+          fetchImpl,
+        });
+      } catch (err) {
+        // Refusal / invalid-JSON responses are still billed: record their usage before failing.
+        const billed = usageRecordFromError(err, tierCfg.openai.model);
+        if (billed) await writeOut(openaiUsageOut, `${JSON.stringify(billed, null, 2)}\n`, writeFileImpl, mkdirImpl);
+        throw err;
+      }
     }
     ({ selection, dropped } = normalizeSelection(response.parsed, { candidates, maxTargets: max, runtime, testFileRegex }));
     if (dropped.length) logger.warn?.(`::warning::layer2: dropped ${dropped.length} invalid/unknown target(s): ${dropped.join(', ')}`);

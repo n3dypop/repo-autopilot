@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
@@ -26,6 +26,7 @@ import {
   checkCoverageGainGate,
   buildTestFileManifest,
   verifyTestFileManifest,
+  verifyRegularTestFiles,
   main as gateMain,
   sha256,
   PR_MARKER,
@@ -90,18 +91,47 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.deepEqual(validateWorkflowYaml(yml, 'layer2-nightly-tests.yml'), []);
     assert.doesNotMatch(yml, /pull_request_target/);
     const tree = parseYamlTree(yml);
-    const perms = keyed(dig(tree, 'permissions'));
-    assert.equal(perms.get('contents').value, 'write');
-    assert.equal(perms.get('pull-requests').value, 'write');
-    assert.equal(perms.size, 2);
+    // REQ-017: deny-all at the top; Job 1 (AI + child code) read-only, Job 2 (publish) write.
+    assert.match(yml, /^permissions: \{\}$/m);
     const conc = keyed(dig(tree, 'concurrency'));
     assert.equal(conc.get('group').value, 'layer2-nightly-${{ github.repository }}');
     assert.equal(conc.get('cancel-in-progress').value, 'false');
-    const job = keyed(dig(tree, 'jobs', 'nightly-tests'));
+    assert.deepEqual([...keyed(dig(tree, 'jobs')).keys()], ['generate-tests', 'verify-and-publish']);
+    const perms = (id) => Object.fromEntries([...keyed(dig(tree, 'jobs', id, 'permissions')).entries()].map(([k, v]) => [k, v.value]));
+    assert.deepEqual(perms('generate-tests'), { contents: 'read', 'pull-requests': 'read' });
+    assert.deepEqual(perms('verify-and-publish'), { contents: 'write', 'pull-requests': 'write' });
+    const job = keyed(dig(tree, 'jobs', 'generate-tests'));
     assert.equal(job.get('runs-on').value, 'ubuntu-latest');
-    assert.equal(job.get('timeout-minutes').value, '35');
-
+    assert.equal(job.get('timeout-minutes').value, '30');
     assert.equal(job.get('if').value, "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'");
+    const pub = keyed(dig(tree, 'jobs', 'verify-and-publish'));
+    assert.equal(pub.get('runs-on').value, 'ubuntu-latest');
+    assert.equal(pub.get('timeout-minutes').value, '10');
+    assert.equal(pub.get('needs').value, 'generate-tests');
+    assert.equal(pub.get('if').value, "always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')");
+    const [genPart, publishPart] = yml.split(/\n {2}verify-and-publish:\n/);
+    assert.ok(publishPart, 'verify-and-publish job block not found');
+    // Job 1 exports the candidate via a throwaway index (untracked tests included) and uploads the bundle.
+    assert.match(genPart, /cp \.git\/index \/tmp\/ai-work\/tmp\.index\n\s+GIT_INDEX_FILE=\/tmp\/ai-work\/tmp\.index git add -- "\$\{FILES\[@\]\}"/);
+    assert.match(genPart, /GIT_INDEX_FILE=\/tmp\/ai-work\/tmp\.index git diff --cached --binary [^\n]*HEAD > \/tmp\/ai-work\/bundle\/candidate\.patch/);
+    for (const f of ['coverage-before.json', 'coverage-after.json', 'targets.json', 'gate1-manifest.json', 'claude-raw.json', 'openai-usage.json']) assert.ok(genPart.includes(f), f);
+    assert.match(genPart, /bundle\/meta\.json/);
+    assert.match(genPart, /uses: actions\/upload-artifact@v4\n\s+with:\n\s+name: layer2-bundle-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}\n\s+path: \/tmp\/ai-work\/bundle\n\s+retention-days: 1/);
+    assert.doesNotMatch(genPart, /gh pr create|git push|git commit/);
+    // Job 2 never runs Claude or any child command; it re-runs Gate 4 on the clean runner.
+    assert.doesNotMatch(publishPart, /claude -p|-c\s+"\$\{?[A-Z_]*_CMD|CHILD_ENV|npm (ci|install)|setup-python|setup-go/, 'Job 2 must never run child code');
+    assert.match(publishPart, /persist-credentials: false/);
+    assert.match(publishPart, /uses: actions\/download-artifact@v4\n\s+with:\n\s+name: layer2-bundle-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}\n\s+path: \/tmp\/ai-work\/bundle/);
+    assert.match(publishPart, /continue-on-error: true\n\s+uses: actions\/download-artifact@v4/);
+    assert.match(publishPart, /git apply --whitespace=nowarn "\$B\/candidate\.patch"/);
+    assert.match(publishPart, /check-coverage-gain\.mjs --mode coverage-gain/);
+    assert.match(publishPart, /--manifest-in "\$B\/gate1-manifest\.json"/);
+    assert.match(publishPart, /git restore --staged --worktree \. && git clean -fd\n/);
+    assert.match(publishPart, /--claude-json \/tmp\/ai-work\/bundle\/claude-raw\.json/);
+    assert.match(publishPart, /--openai-usage-json \/tmp\/ai-work\/bundle\/openai-usage\.json/);
+    assert.doesNotMatch(genPart, /--mode coverage-gain/);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     assert.match(yml, /ENGINE_REPO: \$\{\{ job\.workflow_repository \|\| format\('\{0\}\/repo-autopilot', github\.repository_owner\) \}\}/);
     assert.match(yml, /ENGINE_REF: \$\{\{ inputs\.autopilot_ref \|\| job\.workflow_sha \|\| 'main' \}\}/);
     assert.match(yml, /git init -q \/tmp\/repo-autopilot\n/);
@@ -128,19 +158,18 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.match(yml, /coverage-after\.json/);
     assert.match(yml, /--mode coverage-gain/);
     assert.match(yml, /--mode files-only [^\n]*--manifest-out "\$MANIFEST"/);
-    assert.match(yml, /--manifest-in "\$MANIFEST"/);
     assert.match(yml, /rm -f -- "\$COVERAGE_FILE" \/tmp\/ai-work\/coverage-after\.json\n\s+"\$\{CHILD_ENV\[@\]\}" bash -euo pipefail -c "\$COVERAGE_CMD"/);
     assert.match(yml, /cp -- "\$COVERAGE_FILE" \/tmp\/ai-work\/coverage-after\.json \|\| discard/);
-    assert.doesNotMatch(yml, /git clean -fd\n/);
-    const discards = yml.match(/git restore --staged --worktree \. && git clean -fdx -e node_modules -e \.venv\n\s+if \[ -n "\$\(git status --porcelain -uall\)" \]/g) ?? [];
+    assert.doesNotMatch(genPart, /git clean -fd\n/);
+    const discards = genPart.match(/git restore --staged --worktree \. && git clean -fdx -e node_modules -e \.venv\n\s+if \[ -n "\$\(git status --porcelain -uall\)" \]/g) ?? [];
     assert.equal(discards.length, 2, 'both discard paths must clean ignored files and verify a clean tree');
     assert.match(yml, /BRANCH="ai\/nightly-tests-\$\{RUN_ID\}"/);
     assert.match(yml, /RUN_ID: \$\{\{ github\.run_id \}\}/);
     assert.match(yml, /gh pr create [^\n]*--draft/);
     assert.match(yml, /--label "\$NIGHTLY_LABEL"/);
-    assert.match(yml, /if: steps\.gates\.outputs\.passed == 'true'/);
+    assert.match(publishPart, /- name: Create Draft PR\n\s+if: steps\.verify\.outputs\.passed == 'true'/);
     // The cost step runs unconditionally and writes a summary even when the run was skipped early.
-    assert.match(yml, /- name: Record AI cost\n\s+if: always\(\)\n[\s\S]*GUARD_RUN" != "true"[\s\S]*>> "\$GITHUB_STEP_SUMMARY"[\s\S]*cost-tracker\.mjs \\\n\s+--layer layer2/);
+    assert.match(publishPart, /- name: Record AI cost\n\s+if: always\(\)\n[\s\S]*GUARD_RUN: \$\{\{ needs\.generate-tests\.outputs\.run \}\}[\s\S]*GUARD_RUN" != "true"[\s\S]*>> "\$GITHUB_STEP_SUMMARY"[\s\S]*cost-tracker\.mjs \\\n\s+--layer layer2/);
     assert.doesNotMatch(yml, /GITHUB_WORKSPACE\}?\/[^\s'"]*(ai-work|repo-autopilot)/);
   });
 
@@ -162,8 +191,11 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.deepEqual([...secrets.keys()].sort(), ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_TOKEN', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
     assert.equal(keyed(callerJob).get('secrets').value, 'inherit');
     const callerPerms = keyed(dig(callerJob, 'permissions'));
-    for (const [scope, node] of keyed(dig(callee, 'permissions'))) {
-      if (node.value === 'write') assert.equal(callerPerms.get(scope)?.value, 'write', `caller must grant ${scope}: write`);
+    const rank = { none: 0, read: 1, write: 2 };
+    for (const [id, job] of keyed(dig(callee, 'jobs'))) {
+      for (const [scope, node] of keyed(dig(job, 'permissions'))) {
+        assert.ok(rank[callerPerms.get(scope)?.value ?? 'none'] >= rank[node.value], `caller must grant ${scope}: ${node.value} (job ${id})`);
+      }
     }
   });
 });
@@ -224,9 +256,10 @@ describe('child CLAUDE.md config extraction', () => {
   test('buildClaudeAllowedTools grants file tools + explicit test/typecheck commands and never git', () => {
     const tools = buildClaudeAllowedTools({ test_single: 'npx vitest run <file>', test: 'npm test', typecheck: 'npm run typecheck' }).split(',');
     assert.deepEqual(tools.slice(0, 5), ['Read', 'Grep', 'Glob', 'Edit', 'Write']);
-    assert.ok(tools.includes('Bash(npx vitest run *)'));
-    assert.ok(tools.includes('Bash(npm test)'));
-    assert.ok(tools.includes('Bash(npm run typecheck)'));
+    const wrap = 'node /tmp/repo-autopilot/scripts/run-child-cmd.mjs';
+    assert.ok(tools.includes(`Bash(${wrap} npx vitest run *)`));
+    assert.ok(tools.includes(`Bash(${wrap} npm test)`));
+    assert.ok(tools.includes(`Bash(${wrap} npm run typecheck)`));
     const evil = buildClaudeAllowedTools({ test_single: 'git commit -am x {file}', test: 'npm test && git push', typecheck: 'tsc, Bash(rm *)' });
     assert.equal(evil, 'Read,Grep,Glob,Edit,Write');
     assert.doesNotMatch(evil, /git/);
@@ -421,6 +454,51 @@ describe('Gate 4: strict net coverage gain', () => {
 });
 
 // ---------------------------------------------------------------------------
+describe('Gate 4: touched test files are regular, non-executable, non-symlink (lstat)', () => {
+  const stat = (kind, mode = 0o100644) => ({ isSymbolicLink: () => kind === 'link', isFile: () => kind === 'file', mode });
+  const fake = (table) => async (abs) => {
+    const key = Object.keys(table).find((k) => abs.replace(/\\/g, '/').endsWith(k));
+    if (!key) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    return table[key];
+  };
+
+  test('regular non-executable files pass', async () => {
+    const r = await verifyRegularTestFiles(['tests/a.test.ts', 'src/b.test.ts'], { cwd: '/ws', lstatImpl: fake({ '/tests/a.test.ts': stat('file'), '/src/b.test.ts': stat('file') }) });
+    assert.equal(r.ok, true, r.reason);
+  });
+
+  test('symlink, executable, directory, missing and unsafe paths fail closed', async () => {
+    const lstatImpl = fake({ '/tests/link.test.ts': stat('link', 0o120777), '/tests/exec.test.ts': stat('file', 0o100755), '/tests/dir.test.ts': stat('dir', 0o040755) });
+    for (const [file, issue] of [['tests/link.test.ts', /symlink/], ['tests/exec.test.ts', /executable/], ['tests/dir.test.ts', /not a regular file/], ['tests/gone.test.ts', /lstat failed/], ['../escape.test.ts', /unsafe path/], ['/abs.test.ts', /unsafe path/]]) {
+      const r = await verifyRegularTestFiles([file], { cwd: '/ws', lstatImpl });
+      assert.equal(r.ok, false, file);
+      assert.match(r.reason, issue, file);
+    }
+    assert.equal((await verifyRegularTestFiles([], { lstatImpl })).ok, false);
+  });
+
+  test('gate main (coverage-gain) rejects a symlinked test file even when coverage gains', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'layer2-lstat-'));
+    try {
+      const f = (n) => path.join(dir, n);
+      await writeFile(f('before.json'), JSON.stringify(BEFORE));
+      await writeFile(f('after.json'), JSON.stringify(AFTER_GAIN));
+      await writeFile(f('targets.json'), JSON.stringify(SELECTION));
+      await writeFile(f('ok.porcelain'), '?? src/billing/invoice.test.ts\n');
+      const args = ['--mode', 'coverage-gain', '--runtime', 'node', '--test-file-regex', TEST_RE, '--porcelain-file', f('ok.porcelain'), '--before', f('before.json'),
+        '--after', f('after.json'), '--targets', f('targets.json'), '--pr-body-out', f('body.md'), '--cwd', dir];
+      const ok = await gateMain(args, {}, { logger: quiet, lstatImpl: async () => stat('file') });
+      assert.equal(ok.ok, true, ok.reason);
+      const bad = await gateMain(args, {}, { logger: quiet, lstatImpl: async () => stat('link', 0o120777) });
+      assert.equal(bad.ok, false);
+      assert.match(bad.reason, /symlink/);
+      assert.equal(bad.prBody, null);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('CLI dry-run execution', () => {
   test('select-coverage-targets + all gate modes run end-to-end offline', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'layer2-'));
@@ -452,6 +530,11 @@ describe('CLI dry-run execution', () => {
       assert.match(g3.stdout, /gate 3 .*PASS/);
       await assert.rejects(node([GATE, '--mode', 'consecutive-test', '--cmd', `"${process.execPath}" -e "process.exit(1)" --`, '--files', 'tests/a.test.ts']), (e) => e.code === 1);
 
+      // Gate 4 lstat-checks every touched test file: they must exist as regular files under cwd.
+      await mkdir(path.join(dir, 'src', 'billing'), { recursive: true });
+      await mkdir(path.join(dir, 'tests', 'auth'), { recursive: true });
+      await writeFile(path.join(dir, 'src', 'billing', 'invoice.test.ts'), 'test("x", () => {});\n');
+      await writeFile(path.join(dir, 'tests', 'auth', 'session.test.ts'), 'test("y", () => {});\n');
       const common = ['--mode', 'coverage-gain', '--runtime', 'node', '--test-file-regex', TEST_RE, '--porcelain-file', f('ok.porcelain'), '--before', f('before.json'), '--targets', f('targets.json'), '--pr-body-out', f('body.md')];
       const g4 = await node([GATE, ...common, '--after', f('after.json')]);
       assert.match(g4.stdout, /gate 4 .*PASS/);

@@ -73,9 +73,18 @@ ever written inside `$GITHUB_WORKSPACE`, so AI artifacts cannot leak into a comm
 
 ### Runner isolation (child code execution)
 
+#### 2-Job Privilege Separation (Layers 2, 4 and Layer 5 `prototype`)
+
 Layers 2, 4 and the Layer 5 prototype run child-controlled code (`install`, `typecheck`, `test`,
-`test_single`, `coverage`) on the same runner that later verifies the change and publishes the PR.
-To stop that code from hijacking later steps:
+`test_single`, `coverage`). Each of these workflows is split into two jobs:
+
+| Job | Workflow job names | Permissions | Responsibility |
+|---|---|---|---|
+| **Job 1** (untrusted execution) | `generate-tests` (L2), `prepare-and-test` (L4), `build-prototype` (L5) | `contents: read` only | Runs the AI (Claude / OpenAI) and the child's install/typecheck/test/coverage commands. Every child command goes through `scripts/run-child-cmd.mjs`, which scrubs secrets and neutralizes workflow-command files. Hands its diff to Job 2 as an artifact. |
+| **Job 2** (trusted publish) | `verify-and-publish` (all three) | write permissions (`contents: write`, `pull-requests: write`, plus `issues: write` where needed) | Starts on a **fresh, untainted runner**, re-checks the mechanical gates on the handed-off diff, then pushes the branch and opens the Draft PR. |
+
+Child code therefore never shares a runner with a write-scoped token. Inside Job 1, the following
+also applies:
 
 - Every child command runs through a clean env wrapper that sets `GITHUB_ENV`, `GITHUB_PATH`,
   `GITHUB_OUTPUT` and `GITHUB_STATE` to `/dev/null`. Child code therefore cannot inject environment
@@ -87,14 +96,26 @@ To stop that code from hijacking later steps:
 - The Claude step needs `ANTHROPIC_API_KEY`, so child tests that Claude runs can still read that
   key. Its step-level workflow-command files are `/dev/null`.
 
-**Residual risk.** This is a mitigation, not a sandbox. Child code still shares the runner's
-filesystem and user with later steps. For high-assurance repositories, also do the following:
+**Residual risk.** Inside Job 1, child code still shares the runner's filesystem and user with the
+AI step, and the diff it produces is untrusted input to Job 2. For high-assurance repositories,
+also do the following:
 
 - Keep the same-repository fork guards.
 - Protect `CLAUDE.md`, `PRODUCT.md` and the CI files with CODEOWNERS.
 - Review every AI Draft PR before you mark it ready.
 
-Running child commands in a separate unprivileged job or container is tracked as future hardening.
+### Operational notes
+
+1. **Draft PRs opened with `GITHUB_TOKEN` do not trigger CI.** GitHub does not start `pull_request`
+   workflows for PRs or pushes made with the default `GITHUB_TOKEN`. To run CI on an AI Draft PR,
+   do one of the following:
+   - Close and reopen the PR, or mark it **Ready for review**.
+   - Configure a fine-grained PAT or a GitHub App token for the publish step if you want CI to
+     start automatically on Draft PRs.
+2. **Public repositories and `ai-fix` / `ai-prototype`.** The Issue body becomes AI input. Always
+   review an external Issue's body before you apply the `ai-fix` or `ai-prototype` label. Also
+   enable **"Enforce a hard limit"** in OpenAI Billing settings, alongside the Anthropic spend
+   caps (see [§5](#5-mandatory-api-console-hard-limit-checklist-billing-accident-prevention)).
 
 ---
 
@@ -258,7 +279,8 @@ can stop a runaway bill.** Complete this checklist before enabling any schedule:
   - Issue `ANTHROPIC_API_KEY` from that workspace only.
 - [ ] **OpenAI Platform**
   - Use a dedicated project.
-  - Set a **monthly budget hard limit** under Limits.
+  - Set a **monthly budget hard limit** under Limits and turn on **"Enforce a hard limit"** in
+    Billing settings.
   - Turn **auto-recharge OFF** under Billing.
   - Issue `OPENAI_API_KEY` as a project key restricted to that project.
 - [ ] **GitHub Actions**
@@ -272,8 +294,10 @@ can stop a runaway bill.** Complete this checklist before enabling any schedule:
     (100%) per month.
   - Commands are in [`docs/gcp-cost-collector.md`](docs/gcp-cost-collector.md#7-billing-budget-alert-5--10).
 - [ ] **Monthly review**
-  - Read the `ai-cost-report` Issue opened on the 22nd. Use `anthropic_budget_usd` /
-    `openai_budget_usd` to match your real monthly caps.
+  - Read the `ai-cost-report` Issue opened on the 22nd. To match your real monthly caps, pass
+    `anthropic_budget_usd` / `openai_budget_usd` on a manual run. For scheduled runs, set the
+    optional Repository or Organization Variables `MONTHLY_ANTHROPIC_BUDGET_USD` /
+    `MONTHLY_OPENAI_BUDGET_USD`. Precedence is dispatch input, then variable, then `50`.
 
 ---
 
@@ -310,12 +334,12 @@ Layer 5 `pm-ideation`), then the tier default.
 Source: [`config/pricing.json`](config/pricing.json). Prices are USD per 1M tokens. Update this file
 when provider prices change. Unknown models are counted as $0 and flagged with a warning.
 
-| Provider | Model key | Model ID | Input | Cached input | Output |
-|---|---|---|---|---|---|
-| OpenAI | `gpt-6.2-sol` | `gpt-6.2-sol` | $1.25 | $0.125 | $10 |
-| OpenAI | `gpt-6.2-astra` | `gpt-6.2-astra` | $15 | $1.5 | $60 |
-| Anthropic | `sonnet` | `claude-sonnet-4-6` | $3 | $0.3 | $15 |
-| Anthropic | `opus` | `claude-opus-4-6` | $5 | $0.5 | $25 |
+| Provider | Model key | Model ID | Input | Cached input | Output | Cache write |
+|---|---|---|---|---|---|---|
+| OpenAI | `gpt-6.2-sol` | `gpt-6.2-sol` | $2.00 | $0.10 | $10.00 | — |
+| OpenAI | `gpt-6.2-astra` | `gpt-6.2-astra` | $8.00 | $0.40 | $40.00 | — |
+| Anthropic | `sonnet` | `claude-sonnet-4-6` | $3.00 | $0.30 | $15.00 | $3.75 |
+| Anthropic | `opus` | `claude-opus-4-6` | $5.00 | $0.50 | $25.00 | $6.25 |
 
 Claude cost comes from `total_cost_usd` in the `claude -p --output-format json` result. The pricing
 table is the fallback when that field is missing.
@@ -337,6 +361,11 @@ table is the fallback when that field is missing.
   they appear.
 - Command inputs such as `test_cmd` or `coverage_cmd` override the canonical commands declared in
   the child's `CLAUDE.md`.
+- The child template `ai-qa-schedules.yml` has an optional `max_targets` dispatch input (number,
+  default `2`) and forwards it to `layer2-nightly-tests.yml`. Example:
+  `gh workflow run ai-qa-schedules.yml -R <owner/repo> -f layer=nightly-tests -f max_targets=5`.
+- `monthly-cost-report.yml` budget inputs fall back to the `MONTHLY_ANTHROPIC_BUDGET_USD` /
+  `MONTHLY_OPENAI_BUDGET_USD` repository variables, then to `50`.
 - An empty `autopilot_ref` (the default) pins the engine to the exact commit of the reusable workflow.
 
 ---

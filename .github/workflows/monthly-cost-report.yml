@@ -110,8 +110,8 @@ jobs:
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
           COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
           REPORT_MONTH: ${{ inputs.month || '' }}
-          ANTHROPIC_BUDGET_USD: ${{ inputs.anthropic_budget_usd || '50' }}
-          OPENAI_BUDGET_USD: ${{ inputs.openai_budget_usd || '50' }}
+          ANTHROPIC_BUDGET_USD: ${{ inputs.anthropic_budget_usd || vars.MONTHLY_ANTHROPIC_BUDGET_USD || '50' }}
+          OPENAI_BUDGET_USD: ${{ inputs.openai_budget_usd || vars.MONTHLY_OPENAI_BUDGET_USD || '50' }}
           FLAGSHIP_REPOS: ${{ inputs.flagship_repos || vars.AUTOPILOT_FLAGSHIP_REPOS || '' }}
         run: |
           set -euo pipefail

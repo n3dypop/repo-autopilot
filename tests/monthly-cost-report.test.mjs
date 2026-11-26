@@ -154,7 +154,7 @@ describe('MTD aggregation & utilization menu', () => {
     assert.deepEqual(l2.estimateUsd, { min: 1.5, max: 3 });
     assert.equal(l2.maxRuns, Math.floor(45.75 / 3));
     assert.deepEqual(r.flagshipRepos, ['acme/app']);
-    assert.match(l2.commands[0], /gh workflow run ai-qa-schedules\.yml -R acme\/app -f layer=nightly-tests/);
+    assert.equal(l2.commands[0], 'gh workflow run ai-qa-schedules.yml -R acme/app -f layer=nightly-tests -f max_targets=5');
     const { body, title } = formatMonthlyReportIssue(r, { generatedAt: NOW });
     assert.match(title, /AI Cost Report 2026-11 — \$92\.00 credit remaining/);
     assert.match(body, /max_targets=5/);

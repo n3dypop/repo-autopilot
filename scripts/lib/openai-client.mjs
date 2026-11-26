@@ -10,6 +10,10 @@ export const VALID_REASONING_EFFORTS = Object.freeze(['medium', 'high', 'xhigh']
 export const FORBIDDEN_SAMPLING_KEYS = Object.freeze(['temperature', 'top_p']);
 export const DEFAULT_MAX_DIFF_BYTES = 61440;
 export const TRUNCATION_NOTICE = '\n...[TRUNCATED_TO_60KB]';
+/** Per-attempt HTTP timeout (3 minutes). */
+export const DEFAULT_TIMEOUT_MS = 180_000;
+/** Total deadline across all attempts and backoff sleeps (5 minutes). */
+export const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
 
 const FILE_HEADER = 'diff --git ';
 
@@ -195,6 +199,16 @@ export function extractUsage(responseData) {
   return { input_tokens, cached_tokens, output_tokens, total_tokens };
 }
 
+/**
+ * Usage record (`{ model, input_tokens, cached_tokens, output_tokens, total_tokens }`) for an
+ * error thrown by `callResponsesApi` after a billed HTTP 200 (refusal / invalid JSON output),
+ * or null when the error carries no usage (network / HTTP failures are not billed).
+ */
+export function usageRecordFromError(err, fallbackModel = null) {
+  if (!err || typeof err !== 'object' || !err.usage || typeof err.usage !== 'object') return null;
+  return { model: err.model ?? fallbackModel ?? null, ...err.usage };
+}
+
 // ---------------------------------------------------------------------------
 // HTTP client
 // ---------------------------------------------------------------------------
@@ -246,9 +260,12 @@ export async function callResponsesApi(options = {}) {
     maxRetries = 3,
     baseDelayMs = 1000,
     maxDelayMs = 60000,
-    timeoutMs = 600000,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS,
     now = Date.now,
   } = options;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('timeoutMs must be a positive number');
+  if (!Number.isFinite(totalTimeoutMs) || totalTimeoutMs <= 0) throw new TypeError('totalTimeoutMs must be a positive number');
 
   if (!ALLOWED_MODELS.includes(model)) {
     throw new TypeError(`model must be one of ${ALLOWED_MODELS.join(', ')} (got ${JSON.stringify(model)})`);
@@ -276,20 +293,38 @@ export async function callResponsesApi(options = {}) {
   for (const key of FORBIDDEN_SAMPLING_KEYS) delete body[key];
   const payload = JSON.stringify(body);
 
+  // Total deadline across every attempt and backoff so retries never outlive the workflow job.
+  const deadline = now() + totalTimeoutMs;
+  const remaining = () => deadline - now();
+  const deadlineError = () =>
+    new OpenAIApiError(
+      `OpenAI request exceeded total deadline of ${totalTimeoutMs} ms${lastError ? ` (last error: ${lastError.message})` : ''}`,
+      { status: lastError?.status ?? null, retryable: false, cause: lastError },
+    );
+  /** Sleep before a retry, capped at the remaining budget; false when no budget is left. */
+  const backoffSleep = async (ms) => {
+    const left = remaining();
+    if (left <= 0) return false;
+    await sleepImpl(Math.min(ms, left));
+    return remaining() > 0;
+  };
+
   let lastError;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+    const left = remaining();
+    if (left <= 0) throw deadlineError();
     let res;
     try {
       res = await fetchImpl(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: payload,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, left))),
       });
     } catch (err) {
       lastError = new OpenAIApiError(`OpenAI request failed: ${err?.message ?? err}`, { retryable: true, cause: err });
-      if (attempt < maxRetries) await sleepImpl(backoff);
+      if (attempt < maxRetries && !(await backoffSleep(backoff))) throw deadlineError();
       continue;
     }
 
@@ -303,7 +338,7 @@ export async function callResponsesApi(options = {}) {
       if (!retryable) throw lastError;
       if (attempt < maxRetries) {
         const retryAfter = parseRetryAfter(res.headers?.get?.('retry-after'), now());
-        await sleepImpl(Math.min(maxDelayMs, retryAfter ?? backoff));
+        if (!(await backoffSleep(Math.min(maxDelayMs, retryAfter ?? backoff)))) throw deadlineError();
       }
       continue;
     }
@@ -314,14 +349,30 @@ export async function callResponsesApi(options = {}) {
     } catch (err) {
       throw new OpenAIApiError(`OpenAI API returned non-JSON body: ${err.message}`, { status: res.status, body: rawBody.slice(0, 2000) });
     }
-    const rawText = extractOutputText(data);
+    // HTTP 200 JSON is billed: capture usage before anything that can throw so callers can
+    // still record refusal / parse-failure tokens (`err.usage`, `err.model`).
+    const usage = extractUsage(data);
+    const billedModel = data?.model ?? model;
+    const attachUsage = (err) => {
+      if (err && typeof err === 'object') {
+        err.usage = usage;
+        err.model = billedModel;
+      }
+      return err;
+    };
+    let rawText;
+    try {
+      rawText = extractOutputText(data);
+    } catch (err) {
+      throw attachUsage(err);
+    }
     let parsed;
     try {
       parsed = JSON.parse(rawText);
     } catch (err) {
-      throw new OpenAIApiError(`OpenAI output_text is not valid JSON: ${err.message}`, { status: res.status, body: rawText.slice(0, 2000) });
+      throw attachUsage(new OpenAIApiError(`OpenAI output_text is not valid JSON: ${err.message}`, { status: res.status, body: rawText.slice(0, 2000) }));
     }
-    return { parsed, rawText, usage: extractUsage(data), model: data.model ?? model, responseId: data.id ?? null };
+    return { parsed, rawText, usage, model: billedModel, responseId: data?.id ?? null };
   }
   throw lastError;
 }

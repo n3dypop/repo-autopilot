@@ -5,11 +5,16 @@
 # the read-only ideation workflow (layer5-product-evolve.yml). Caller: templates/child-workflows/
 # ai-qa-events.yml (`product-prototype` job) granting { contents: write, issues: write, pull-requests: write }.
 #
-#   Claude (file tools + explicit test/typecheck commands; no git) builds a default-off feature-flagged MVP
-#   -> pre-test protected-path gate + SHA-256 snapshot of every touched file -> child typecheck + tests
-#   -> run-layer5-product.mjs (snapshot re-verified, paths / diff size / flag in production AND tests /
-#   unreviewed files / OpenAI prototype audit). Approved -> branch + Draft PR labeled ai-prototype.
-#   Rejected -> every change discarded and the rationale upserted in the `<!-- ai-prototype -->` comment.
+# Two-job privilege separation:
+#   Job 1 `build-prototype` (contents/issues/pull-requests READ only): Claude (file tools + wrapped
+#     test/typecheck commands; no git) builds a default-off feature-flagged MVP -> pre-test protected-path
+#     gate + SHA-256 snapshot of every touched file -> child typecheck + tests -> candidate.patch
+#     (temporary GIT_INDEX_FILE binary diff) + claude-raw.json + meta.json artifact.
+#   Job 2 `verify-and-publish` (contents/issues/pull-requests WRITE) runs on a fresh runner that NEVER
+#     executes child code: it applies the patch to a clean checkout and runs run-layer5-product.mjs
+#     (snapshot re-verified, paths / diff size / flag in production AND tests / unreviewed files / OpenAI
+#     prototype audit). Approved -> branch + Draft PR labeled ai-prototype. Rejected -> every change
+#     discarded and the rationale upserted in the `<!-- ai-prototype -->` comment.
 #
 # The engine is fetched (pinned to job.workflow_sha) to /tmp/repo-autopilot and all scratch files live in
 # /tmp/ai-work. Claude runs with --setting-sources user and is never given /tmp/ai-work.
@@ -54,7 +59,7 @@ on:
       AUTOPILOT_PAT:
         required: false
 
-# Deny by default; the single job requests exactly what its caller grants.
+# Deny by default; each job requests only what it needs.
 permissions: {}
 
 concurrency:
@@ -62,17 +67,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  product-prototype:
+  # -------------------------------------------------------------------------------------------------
+  # Job 1: read-only token. Claude and every child command run here; nothing here can push or comment.
+  # -------------------------------------------------------------------------------------------------
+  build-prototype:
     # Label guard: only `ai-prototype` (or a manual dispatch). Fork guard: same-repository PR heads only.
     if: >-
       (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-prototype') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
-      contents: write
-      issues: write
-      pull-requests: write
+      contents: read
+      issues: read
+      pull-requests: read
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
+    outputs:
+      run: ${{ steps.cfg.outputs.run }}
+      claude_model: ${{ steps.cfg.outputs.claude_model }}
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}
@@ -133,7 +144,7 @@ jobs:
           git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
           echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
           rm -rf /tmp/ai-work
-          mkdir -p /tmp/ai-work
+          mkdir -p /tmp/ai-work/bundle
 
       # PR runs: the PR head is untrusted, so CLAUDE.md (security_critical_paths, commands) and PRODUCT.md
       # (Strict Non-Goals, flag convention) come from the trusted base branch.
@@ -187,8 +198,7 @@ jobs:
             --prompt-out /tmp/ai-work/claude-prompt.md
 
       # Runner isolation: child install/typecheck/test code runs with the workflow-command files pointed at
-      # /dev/null and without any token/API key, so it cannot poison $GITHUB_ENV / $GITHUB_PATH for the
-      # later verify and PR-publishing steps.
+      # /dev/null and without any token/API key. This job only holds read tokens; Job 2 re-verifies.
       - name: Install dependencies
         if: steps.cfg.outputs.run == 'true' && steps.cfg.outputs.install_cmd != ''
         env:
@@ -209,7 +219,9 @@ jobs:
 
       - name: Install Claude Code CLI
         if: steps.cfg.outputs.run == 'true'
-        run: npm install -g @anthropic-ai/claude-code
+        env:
+          CLAUDE_CODE_VERSION: '2.1.330'
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude builds a feature-flagged MVP (no git access)
         if: steps.cfg.outputs.run == 'true'
@@ -230,6 +242,7 @@ jobs:
           case ",$CLAUDE_ALLOWED_TOOLS," in
             *"Bash(git"*|*"/git "*) echo "::error::git must never be granted to Claude in ai-prototype"; exit 1 ;;
           esac
+          # Child commands are allowed only via the secret-scrubbing run-child-cmd.mjs wrapper.
           claude -p \
             --permission-mode dontAsk \
             --setting-sources user \
@@ -245,7 +258,7 @@ jobs:
 
       # Protected-path gate BEFORE any child command runs: a prototype touching CI, contracts, lockfiles
       # or security_critical_paths is never executed. On success it snapshots the SHA-256 of every touched
-      # file so the verify step can prove the test run did not rewrite the reviewed prototype.
+      # file so Job 2 can prove the test run did not rewrite the reviewed prototype.
       - name: Pre-test protected-path gate + touched-file snapshot (SHA-256)
         id: pregate
         if: steps.cfg.outputs.run == 'true'
@@ -271,14 +284,188 @@ jobs:
           echo "passed=${PASSED}" >> "$GITHUB_OUTPUT"
           echo "Child typecheck + full test suite passed: ${PASSED}"
 
-      # Re-verifies the gate-time SHA-256 snapshot (after tests, right before the audit / gh pr create).
+      # Throwaway index: the real .git/index is never touched; new untracked files are included.
+      - name: Export candidate bundle
+        if: always() && steps.cfg.outputs.run == 'true'
+        env:
+          TESTS_PASSED: ${{ steps.tests.outputs.passed == 'true' }}
+          GATE_PASSED: ${{ steps.pregate.outputs.ok == 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ai-work/bundle
+          cp .git/index /tmp/ai-work/tmp.index
+          GIT_INDEX_FILE=/tmp/ai-work/tmp.index git add -A -- .
+          GIT_INDEX_FILE=/tmp/ai-work/tmp.index git diff --cached --binary --no-color --no-ext-diff --no-textconv HEAD > /tmp/ai-work/bundle/candidate.patch
+          rm -f /tmp/ai-work/tmp.index
+          for f in claude-raw.json touched-manifest.json; do
+            if [ -f "/tmp/ai-work/${f}" ]; then cp -- "/tmp/ai-work/${f}" "/tmp/ai-work/bundle/${f}"; fi
+          done
+          export TESTS_PASSED GATE_PASSED
+          node -e "
+            const e = process.env;
+            const meta = { tests_passed: e.TESTS_PASSED === 'true', gate_passed: e.GATE_PASSED === 'true',
+              head_sha: e.GITHUB_SHA, run_id: e.GITHUB_RUN_ID, run_attempt: e.GITHUB_RUN_ATTEMPT };
+            require('fs').writeFileSync('/tmp/ai-work/bundle/meta.json', JSON.stringify(meta, null, 2) + '\n');
+          "
+          echo "candidate.patch: $(wc -c < /tmp/ai-work/bundle/candidate.patch) byte(s)"
+
+      - name: Upload candidate bundle
+        if: always() && steps.cfg.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: layer5-prototype-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/ai-work/bundle
+          retention-days: 1
+          if-no-files-found: warn
+
+  # -------------------------------------------------------------------------------------------------
+  # Job 2: fresh runner with write tokens. NEVER installs or runs child code.
+  # -------------------------------------------------------------------------------------------------
+  verify-and-publish:
+    needs: build-prototype
+    if: >-
+      always() &&
+      (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-prototype') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REPO_TIER: ${{ inputs.repo_tier }}
+      RUNTIME: ${{ inputs.runtime }}
+      MODE: prototype
+      TARGET_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+      TARGET_KIND: ${{ github.event.pull_request.number && 'pull_request' || 'issue' }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          case "$REPO_TIER" in S|A|B) ;; *) echo "::error::repo_tier must be S, A or B"; exit 1 ;; esac
+          case "$RUNTIME" in node|python|go) ;; *) echo "::error::runtime must be node, python or go"; exit 1 ;; esac
+          case "$TARGET_NUMBER" in
+            ''|*[!0-9]*) echo "::error::ai-prototype must be triggered by an Issue or PR labeled ai-prototype"; exit 1 ;;
+          esac
+
+      - name: Checkout child repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || '' }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Clone repo-autopilot engine
+        env:
+          AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
+          ENGINE_REPO: ${{ job.workflow_repository || format('{0}/repo-autopilot', github.repository_owner) }}
+          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || 'main' }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/repo-autopilot
+          git init -q /tmp/repo-autopilot
+          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          if [ -n "${AUTOPILOT_PAT:-}" ]; then
+            AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
+            echo "::add-mask::${AUTH_B64}"
+            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+          else
+            git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
+          fi
+          git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
+          echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
+          rm -rf /tmp/ai-work
+          mkdir -p /tmp/ai-work/bundle
+
+      # The policy baselines are re-read from the trusted base branch on this runner (never from Job 1).
+      - name: Read trusted CLAUDE.md / PRODUCT.md baselines
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PR_NUMBER:-}" ]; then
+            if [ -z "${BASE_REF:-}" ]; then echo "::error::PR run without a base ref"; exit 1; fi
+            AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            echo "::add-mask::${AUTH_B64}"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              fetch --no-tags --depth 1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            for f in CLAUDE.md PRODUCT.md; do
+              if git cat-file -e "origin/${BASE_REF}:${f}" 2>/dev/null; then
+                git show "origin/${BASE_REF}:${f}" > "/tmp/ai-work/baseline-${f}"
+              else
+                echo "::notice::Base branch ${BASE_REF} has no ${f}; using an empty baseline."
+                : > "/tmp/ai-work/baseline-${f}"
+              fi
+            done
+          else
+            for f in CLAUDE.md PRODUCT.md; do
+              if [ -f "${GITHUB_WORKSPACE}/${f}" ]; then cp "${GITHUB_WORKSPACE}/${f}" "/tmp/ai-work/baseline-${f}"; else : > "/tmp/ai-work/baseline-${f}"; fi
+            done
+          fi
+
+      - name: Resolve tier and trusted policy
+        id: cfg
+        env:
+          IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
+          IN_TEST_CMD: ${{ inputs.test_cmd }}
+        run: |
+          set -euo pipefail
+          node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase prepare \
+            --mode prototype \
+            --tier "$REPO_TIER" \
+            --runtime "$RUNTIME" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --claude-md-source /tmp/ai-work/baseline-CLAUDE.md \
+            --product-md-source /tmp/ai-work/baseline-PRODUCT.md \
+            --typecheck-cmd "$IN_TYPECHECK_CMD" \
+            --test-cmd "$IN_TEST_CMD" \
+            --claude-md /tmp/ai-work/claude-md-baseline.md \
+            --product-md /tmp/ai-work/product-md-baseline.md \
+            --problem /tmp/ai-work/problem.md \
+            --prompt-out /tmp/ai-work/claude-prompt.md
+
+      - name: Download candidate bundle
+        if: steps.cfg.outputs.run == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: layer5-prototype-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/ai-work/bundle
+
+      - name: Apply candidate patch
+        id: apply
+        if: steps.cfg.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          if [ -s /tmp/ai-work/bundle/candidate.patch ]; then
+            git apply --whitespace=nowarn /tmp/ai-work/bundle/candidate.patch
+            echo "Applied candidate.patch to ${GITHUB_SHA}."
+          else
+            echo "::notice::No candidate patch from build-prototype; the verify step will reject an empty change."
+          fi
+          TESTS_PASSED=false
+          if [ -f /tmp/ai-work/bundle/meta.json ]; then
+            TESTS_PASSED="$(node -e "const m = JSON.parse(require('fs').readFileSync('/tmp/ai-work/bundle/meta.json', 'utf8')); process.stdout.write(m.tests_passed === true && m.gate_passed === true ? 'true' : 'false')" || echo false)"
+          fi
+          echo "tests_passed=${TESTS_PASSED}" >> "$GITHUB_OUTPUT"
+
+      # Untainted path / diff-size / flag gate + touched-file hashes vs the pre-test snapshot + OpenAI
+      # prototype audit + `<!-- ai-prototype -->` comment upsert.
       - name: Prototype gates + touched-file integrity + OpenAI prototype audit
         id: verify
         if: steps.cfg.outputs.run == 'true'
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GH_TOKEN: ${{ github.token }}
-          TESTS_PASSED: ${{ steps.tests.outputs.passed == 'true' }}
+          TESTS_PASSED: ${{ steps.apply.outputs.tests_passed == 'true' }}
         run: |
           set -euo pipefail
           node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase run \
@@ -288,11 +475,11 @@ jobs:
             --number "$TARGET_NUMBER" \
             --kind "$TARGET_KIND" \
             --tests-passed "$TESTS_PASSED" \
-            --manifest-in /tmp/ai-work/touched-manifest.json \
+            --manifest-in /tmp/ai-work/bundle/touched-manifest.json \
             --claude-md /tmp/ai-work/claude-md-baseline.md \
             --product-md /tmp/ai-work/product-md-baseline.md \
             --problem /tmp/ai-work/problem.md \
-            --claude-json /tmp/ai-work/claude-raw.json \
+            --claude-json /tmp/ai-work/bundle/claude-raw.json \
             --out /tmp/ai-work/layer5-result.json \
             --openai-usage-out /tmp/ai-work/openai-usage.json \
             --comment-out /tmp/ai-work/layer5-comment.md \
@@ -385,8 +572,8 @@ jobs:
         env:
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
           COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
-          CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
-          CFG_RUN: ${{ steps.cfg.outputs.run }}
+          CLAUDE_MODEL: ${{ needs.build-prototype.outputs.claude_model || steps.cfg.outputs.claude_model }}
+          CFG_RUN: ${{ needs.build-prototype.outputs.run }}
         run: |
           if [ "$CFG_RUN" != "true" ]; then
             printf '### repo-autopilot Layer 5 (prototype) — AI cost\n\nRun skipped before any AI call (tier `%s` disabled, PRODUCT.md missing / default-on, or setup failed). AI cost: **$0.00**.\n\n' "$REPO_TIER" >> "$GITHUB_STEP_SUMMARY"
@@ -396,7 +583,7 @@ jobs:
               --layer layer5 \
               --tier "$REPO_TIER" \
               --claude-model "${CLAUDE_MODEL:-sonnet}" \
-              --claude-json /tmp/ai-work/claude-raw.json \
+              --claude-json /tmp/ai-work/bundle/claude-raw.json \
               --openai-usage-json /tmp/ai-work/openai-usage.json \
               || echo "::warning::cost tracker failed; see the summary above."
           elif [ "$CFG_RUN" = "true" ]; then

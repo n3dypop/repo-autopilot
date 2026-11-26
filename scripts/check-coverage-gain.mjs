@@ -9,7 +9,7 @@
 //                                   target source files with zero regressions; writes the Draft PR body.
 //
 // Exit code 0 only when the gate passes; 1 on gate failure or error.
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, lstat } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -284,8 +284,40 @@ async function readFilesList(values) {
   return files;
 }
 
+/**
+ * Every touched test file must be a regular, non-executable, non-symlink file inside the workspace
+ * (checked with lstat, so a symlink is never followed). Fails closed on any lstat error.
+ * @returns {Promise<{ ok: boolean, reason: string, offending: { path: string, issue: string }[] }>}
+ */
+export async function verifyRegularTestFiles(files, { cwd = process.cwd(), lstatImpl = lstat } = {}) {
+  const list = [...(files ?? [])];
+  if (list.length === 0) return { ok: false, reason: 'no touched test files to verify', offending: [] };
+  const offending = [];
+  for (const rel of list) {
+    const p = String(rel ?? '');
+    if (!p || path.isAbsolute(p) || p.startsWith('/') || p.split(/[\\/]/).includes('..')) {
+      offending.push({ path: p, issue: 'unsafe path' });
+      continue;
+    }
+    let st;
+    try {
+      st = await lstatImpl(path.join(cwd, p));
+    } catch (err) {
+      offending.push({ path: p, issue: `lstat failed (${err?.code ?? err?.message ?? err})` });
+      continue;
+    }
+    if (st.isSymbolicLink()) offending.push({ path: p, issue: 'symlink' });
+    else if (!st.isFile()) offending.push({ path: p, issue: 'not a regular file' });
+    else if ((Number(st.mode) & 0o111) !== 0) offending.push({ path: p, issue: 'executable' });
+  }
+  if (offending.length) {
+    return { ok: false, reason: `non-regular test file(s): ${offending.map((o) => `${o.path} (${o.issue})`).join(', ')}`, offending };
+  }
+  return { ok: true, reason: `${list.length} regular non-executable test file(s)`, offending };
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
-  const { logger = console, porcelainImpl = gitPorcelain, execImpl = defaultExec, readImpl } = deps;
+  const { logger = console, porcelainImpl = gitPorcelain, execImpl = defaultExec, readImpl, lstatImpl } = deps;
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -362,6 +394,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       const binding = verifyTestFileManifest(manifest, current);
       result = { ...result, manifest: binding };
       if (!binding.ok) result = { ...result, ok: false, reason: `Gate 1 binding failed: ${binding.reason}`, prBody: null };
+    }
+    if (result.ok) {
+      const regular = await verifyRegularTestFiles(result.filesOnly.testFiles, { cwd, ...(lstatImpl ? { lstatImpl } : {}) });
+      result = { ...result, regularFiles: regular };
+      if (!regular.ok) result = { ...result, ok: false, reason: `Test file type check failed: ${regular.reason}`, prBody: null };
     }
     if (result.ok) {
       await writeOut(values['pr-body-out'], result.prBody);

@@ -66,6 +66,86 @@ describe('fix 1: GITHUB_ENV/PATH/OUTPUT/STATE are /dev/null for child command st
 });
 
 // ---------------------------------------------------------------------------
+// REQ-017: two-job privilege separation (Layers 2, 4, 5 prototype) + Claude CLI hardening
+// ---------------------------------------------------------------------------
+
+/** Split a workflow into `  <job-id>:` blocks under `jobs:` (2-space indented job keys). */
+function jobBlocks(yml) {
+  const text = yml.replace(/\r\n?/g, '\n');
+  const body = text.slice(text.indexOf('\njobs:\n') + 7);
+  const out = new Map();
+  const re = /^ {2}([A-Za-z0-9_-]+):\n/gm;
+  const marks = [...body.matchAll(re)];
+  marks.forEach((m, i) => out.set(m[1], body.slice(m.index, i + 1 < marks.length ? marks[i + 1].index : body.length)));
+  return out;
+}
+
+function jobPermissions(block) {
+  const m = block.match(/^ {4}permissions:\n((?: {6}[a-z-]+: [a-z]+\n)+)/m);
+  if (!m) return null;
+  return Object.fromEntries(m[1].trim().split('\n').map((l) => l.trim().split(/:\s*/)));
+}
+
+describe('REQ-017: two-job privilege separation', () => {
+  for (const [file, aiJob, publishJob, artifact] of [
+    ['layer2-nightly-tests.yml', 'generate-tests', 'verify-and-publish', 'layer2-bundle-'],
+    ['layer4-label-fix.yml', 'prepare-and-test', 'verify-and-publish', 'layer4-bundle-'],
+    ['layer5-prototype.yml', 'build-prototype', 'verify-and-publish', 'layer5-prototype-bundle-'],
+  ]) {
+    test(file, async () => {
+      const yml = (await read(`.github/workflows/${file}`)).replace(/\r\n?/g, '\n');
+      assert.match(yml, /^permissions: \{\}$/m, `${file}: top-level permissions must be {}`);
+      const jobs = jobBlocks(yml);
+      assert.deepEqual([...jobs.keys()], [aiJob, publishJob]);
+      const ai = jobs.get(aiJob);
+      const pub = jobs.get(publishJob);
+      // Job 1: ZERO write permissions, runs Claude + every child command, uploads the bundle.
+      const aiPerms = jobPermissions(ai);
+      assert.ok(aiPerms, `${file}: ${aiJob} must declare permissions`);
+      assert.deepEqual(Object.values(aiPerms).filter((v) => v !== 'read'), [], `${file}: ${aiJob} must hold no write scope`);
+      assert.ok(steps(ai).some((s) => /\bclaude -p\b/.test(s)));
+      assert.ok(steps(ai).some((s) => CHILD_EXEC_RE.test(s) && !/\bclaude -p\b/.test(s)), `${file}: child commands must run in ${aiJob}`);
+      assert.match(ai, /GIT_INDEX_FILE=\/tmp\/ai-work\/tmp\.index git diff --cached --binary [^\n]*HEAD > \/tmp\/ai-work\/bundle\/candidate\.patch/);
+      assert.match(ai, new RegExp(`uses: actions/upload-artifact@v4\\n\\s+with:\\n\\s+name: ${artifact}\\$\\{\\{ github\\.run_id \\}\\}-\\$\\{\\{ github\\.run_attempt \\}\\}\\n\\s+path: /tmp/ai-work/bundle\\n\\s+retention-days: 1`));
+      assert.doesNotMatch(ai, /gh pr create|git push|--phase verify|--phase run\b/, `${file}: ${aiJob} must never publish`);
+      // Job 2: write permissions, needs Job 1, never runs Claude or any child command.
+      const pubPerms = jobPermissions(pub);
+      assert.equal(pubPerms?.contents, 'write');
+      assert.equal(pubPerms?.['pull-requests'], 'write');
+      assert.match(pub, new RegExp(`^ {4}needs: ${aiJob}$`, 'm'));
+      assert.match(pub, /^ {4}if: (>-\n\s+)?always\(\) &&/m);
+      assert.deepEqual(steps(pub).filter((s) => CHILD_EXEC_RE.test(s) || /CHILD_ENV|npm (ci|install)/.test(s)).map((s) => s.split('\n')[0]), [], `${file}: ${publishJob} runs child code`);
+      assert.match(pub, /persist-credentials: false/);
+      assert.match(pub, /uses: actions\/download-artifact@v4/);
+      assert.match(pub, /git apply --whitespace=nowarn [^\n]*candidate\.patch/);
+      assert.match(pub, /git restore --staged --worktree \. && git clean -fd/);
+      assert.match(pub, /- name: Record AI cost\n\s+if: always\(\)/);
+      assert.match(pub, /gh pr create [^\n]*--draft|--draft --label ai-prototype|gh pr create --repo "\$GITHUB_REPOSITORY" --draft/);
+    });
+  }
+
+  test('every layer workflow pins @anthropic-ai/claude-code', async () => {
+    for (const file of ['layer1-pr-review.yml', 'layer2-nightly-tests.yml', 'layer3-weekly-audit.yml', 'layer4-label-fix.yml', 'layer5-product-evolve.yml', 'layer5-prototype.yml']) {
+      const yml = await read(`.github/workflows/${file}`);
+      const installs = yml.match(/npm install -g [^\n]*claude-code[^\n]*/g) ?? [];
+      assert.ok(installs.length >= 1, `${file}: no Claude Code install`);
+      for (const line of installs) assert.match(line, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/, `${file}: unpinned install: ${line}`);
+      assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/, file);
+    }
+  });
+
+  test('read-only git Claude sessions deny git diff/log output-writing and external-diff flags', async () => {
+    for (const file of ['layer1-pr-review.yml', 'layer5-product-evolve.yml']) {
+      const yml = await read(`.github/workflows/${file}`);
+      const deny = (yml.match(/--disallowedTools "([^"]*)"/)?.[1] ?? '').split(',');
+      for (const rule of ['Bash(git diff *--output*)', 'Bash(git diff *-o *)', 'Bash(git diff *--ext-diff*)', 'Bash(git diff *--textconv*)', 'Bash(git log *--output*)']) {
+        assert.ok(deny.includes(rule), `${file}: missing deny rule ${rule}`);
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Fix 2: cost-tracker Bearer auth, credential stripping, redaction, run_attempt
 // ---------------------------------------------------------------------------
 

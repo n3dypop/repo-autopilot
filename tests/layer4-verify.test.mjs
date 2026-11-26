@@ -100,11 +100,38 @@ describe('schema, prompts & workflow', () => {
     const yml = await read('.github/workflows/layer4-label-fix.yml');
     assert.deepEqual(validateWorkflowYaml(yml, 'layer4-label-fix.yml'), []);
     const tree = parseYamlTree(yml);
-    assert.deepEqual([...keyed(dig(tree, 'permissions')).keys()].sort(), ['contents', 'issues', 'pull-requests']);
+    // REQ-017: top-level deny-all; Job 1 (Claude + child code) read-only, Job 2 (publish) write.
+    assert.match(yml, /^permissions: \{\}$/m);
+    const jobs = keyed(dig(tree, 'jobs'));
+    assert.deepEqual([...jobs.keys()], ['prepare-and-test', 'verify-and-publish']);
+    const perms = (job) => Object.fromEntries([...keyed(dig(job, 'permissions')).entries()].map(([k, v]) => [k, v.value]));
+    assert.deepEqual(perms(jobs.get('prepare-and-test')), { contents: 'read', issues: 'read', 'pull-requests': 'read' });
+    assert.deepEqual(perms(jobs.get('verify-and-publish')), { contents: 'write', issues: 'write', 'pull-requests': 'write' });
+    assert.equal(dig(jobs.get('prepare-and-test'), 'timeout-minutes').value, '25');
+    assert.equal(dig(jobs.get('verify-and-publish'), 'timeout-minutes').value, '15');
+    assert.equal(dig(jobs.get('verify-and-publish'), 'needs').value, 'prepare-and-test');
+    const [testPart, publishPart] = yml.split(/\n {2}verify-and-publish:\n/);
+    assert.ok(publishPart, 'verify-and-publish job block not found');
+    for (const part of [testPart, publishPart]) {
+      assert.match(part, /\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)/);
+      assert.match(part, /git show "origin\/\$\{BASE_REF\}:CLAUDE\.md" > \/tmp\/ai-work\/baseline-CLAUDE\.md/);
+    }
+    assert.match(testPart, /claude -p/);
+    assert.match(testPart, /cp \.git\/index \/tmp\/ai-work\/tmp\.index/);
+    assert.match(testPart, /GIT_INDEX_FILE=\/tmp\/ai-work\/tmp\.index git diff --cached --binary [^\n]*HEAD > \/tmp\/ai-work\/bundle\/candidate\.patch/);
+    assert.match(testPart, /name: layer4-bundle-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}[\s\S]*retention-days: 1/);
+    assert.match(testPart, /tests_passed: e\.TESTS_PASSED === 'true', gate_passed: e\.GATE_PASSED === 'true'/);
+    assert.doesNotMatch(testPart, /run-layer4-verify\.mjs --phase verify|gh pr create|git push/);
+    assert.doesNotMatch(publishPart, /claude -p|-c\s+"\$\{?[A-Z_]*_CMD|CHILD_ENV|npm (ci|install)/, 'Job 2 must never run Claude or child commands');
+    assert.match(publishPart, /uses: actions\/download-artifact@v4/);
+    assert.match(publishPart, /git apply --whitespace=nowarn \/tmp\/ai-work\/bundle\/candidate\.patch/);
+    assert.match(publishPart, /--manifest-in \/tmp\/ai-work\/bundle\/touched-manifest\.json/);
+    assert.match(publishPart, /run-layer4-verify\.mjs --phase verify/);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     assert.match(yml, /group: layer4-fix-\$\{\{ github\.repository \}\}-\$\{\{ github\.event\.issue\.number \|\| github\.event\.pull_request\.number \|\| github\.ref \}\}\n\s+cancel-in-progress: true/);
     assert.match(yml, /\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)/);
     assert.match(yml, /\(github\.event_name == 'workflow_dispatch' \|\| github\.event\.label\.name == 'ai-fix'\) &&/);
-    assert.match(yml, /timeout-minutes: 30/);
     assert.match(yml, /runs-on: ubuntu-latest/);
     assert.match(yml, /job\.workflow_repository \|\| format\('\{0\}\/repo-autopilot', github\.repository_owner\)/);
     assert.match(yml, /inputs\.autopilot_ref \|\| job\.workflow_sha \|\| 'main'/);

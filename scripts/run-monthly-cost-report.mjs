@@ -286,7 +286,7 @@ export const UTILIZATION_ACTIONS = Object.freeze([
     minUsd: 1.5,
     maxUsd: 3.0,
     detail: 'Claude writes tests for 5 coverage targets in one run (4 mechanical gates still apply).',
-    command: (repo) => `gh workflow run ai-qa-schedules.yml -R ${repo} -f layer=nightly-tests  # set max_targets: 5 in the caller's with:`,
+    command: (repo) => `gh workflow run ai-qa-schedules.yml -R ${repo} -f layer=nightly-tests -f max_targets=5`,
   },
   {
     id: 'layer5-pm-ideation',

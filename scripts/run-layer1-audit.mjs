@@ -14,7 +14,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { callResponsesApi, sanitizeAndTruncateDiff, extractOutputText, extractUsage, truncateUtf8 } from './lib/openai-client.mjs';
+import { callResponsesApi, sanitizeAndTruncateDiff, extractOutputText, extractUsage, truncateUtf8, usageRecordFromError } from './lib/openai-client.mjs';
 import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
 import { upsertIssueComment } from './lib/github-comment.mjs';
 
@@ -334,17 +334,24 @@ export async function runLayer1Audit(options = {}) {
     source = 'openai';
     const schema = JSON.parse(await readFileImpl(schemaPath, 'utf8'));
     const instructions = await readFileImpl(promptPath, 'utf8');
-    response = await callResponsesApiImpl({
-      model: tierCfg.openai.model,
-      reasoningEffort: tierCfg.openai.reasoningEffort,
-      instructions,
-      input,
-      schema,
-      schemaName: SCHEMA_NAME,
-      env,
-      apiKey,
-      fetchImpl,
-    });
+    try {
+      response = await callResponsesApiImpl({
+        model: tierCfg.openai.model,
+        reasoningEffort: tierCfg.openai.reasoningEffort,
+        instructions,
+        input,
+        schema,
+        schemaName: SCHEMA_NAME,
+        env,
+        apiKey,
+        fetchImpl,
+      });
+    } catch (err) {
+      // Refusal / invalid-JSON responses are still billed: record their usage before failing.
+      const billed = usageRecordFromError(err, tierCfg.openai.model);
+      if (billed) await writeOut(openaiUsageOut, `${JSON.stringify(billed, null, 2)}\n`, writeFileImpl, mkdirImpl);
+      throw err;
+    }
   }
   const audit = normalizeAudit(response.parsed);
 

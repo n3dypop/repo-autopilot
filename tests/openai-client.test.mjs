@@ -10,7 +10,11 @@ import {
   OpenAIRefusalError,
   OpenAIApiError,
   DEFAULT_ENDPOINT,
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_TOTAL_TIMEOUT_MS,
+  usageRecordFromError,
 } from '../scripts/lib/openai-client.mjs';
+import { runLayer1Audit } from '../scripts/run-layer1-audit.mjs';
 
 const SCHEMA = {
   type: 'object',
@@ -184,6 +188,122 @@ describe('extractUsage', () => {
   test('falls back to usage.cached_tokens and defaults to 0', () => {
     assert.deepEqual(extractUsage({ usage: { input_tokens: 10, cached_tokens: 3, output_tokens: 2 } }), { input_tokens: 10, cached_tokens: 3, output_tokens: 2, total_tokens: 12 });
     assert.deepEqual(extractUsage({}), { input_tokens: 0, cached_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  });
+});
+
+describe('callResponsesApi billed-usage preservation & total deadline (REQ-016)', () => {
+  const USAGE = { input_tokens: 1000, cached_tokens: 400, output_tokens: 50, total_tokens: 1050 };
+
+  test('refusal errors carry usage and model', async () => {
+    const refusal = {
+      id: 'resp_r', model: 'gpt-6.2-sol-2026-11-01', usage: okData().usage,
+      output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'nope' }] }],
+    };
+    const { impl } = mockFetch([jsonResponse(200, refusal)]);
+    await assert.rejects(callResponsesApi(baseOpts(impl)), (err) => {
+      assert.ok(err instanceof OpenAIRefusalError);
+      assert.deepEqual(err.usage, USAGE);
+      assert.equal(err.model, 'gpt-6.2-sol-2026-11-01');
+      return true;
+    });
+  });
+
+  test('empty output and invalid JSON output carry usage (model falls back to the request model)', async () => {
+    const { impl } = mockFetch([jsonResponse(200, { usage: okData().usage, output: [] })]);
+    await assert.rejects(callResponsesApi(baseOpts(impl)), (err) => err.usage?.output_tokens === 50 && err.model === 'gpt-6.2-sol');
+    const { impl: bad } = mockFetch([jsonResponse(200, okData({}, { output_text: '{not json' }))]);
+    await assert.rejects(callResponsesApi(baseOpts(bad)), (err) => {
+      assert.ok(err instanceof OpenAIApiError);
+      assert.match(err.message, /not valid JSON/);
+      assert.deepEqual(err.usage, USAGE);
+      return true;
+    });
+  });
+
+  test('HTTP / network failures carry no usage', async () => {
+    const { impl } = mockFetch([jsonResponse(400, { error: 'bad' })]);
+    await assert.rejects(callResponsesApi(baseOpts(impl)), (err) => err.usage === undefined && usageRecordFromError(err) === null);
+  });
+
+  test('usageRecordFromError builds the cost-tracker record', () => {
+    const err = Object.assign(new Error('x'), { usage: USAGE, model: 'gpt-6.2-astra' });
+    assert.deepEqual(usageRecordFromError(err, 'gpt-6.2-sol'), { model: 'gpt-6.2-astra', ...USAGE });
+    assert.deepEqual(usageRecordFromError(Object.assign(new Error('y'), { usage: USAGE }), 'gpt-6.2-sol'), { model: 'gpt-6.2-sol', ...USAGE });
+    assert.equal(usageRecordFromError(null), null);
+    assert.equal(usageRecordFromError(new Error('z')), null);
+  });
+
+  test('defaults: 180 s per attempt, 300 s total', () => {
+    assert.equal(DEFAULT_TIMEOUT_MS, 180_000);
+    assert.equal(DEFAULT_TOTAL_TIMEOUT_MS, 300_000);
+  });
+
+  test('retries stop at totalTimeoutMs and backoff sleeps are capped by the remaining budget', async () => {
+    let clock = 0;
+    const sleeps = [];
+    const { impl, calls } = mockFetch([jsonResponse(500, 'e1'), jsonResponse(500, 'e2'), jsonResponse(500, 'e3'), jsonResponse(200, okData())]);
+    await assert.rejects(
+      callResponsesApi(baseOpts(impl, {
+        now: () => clock,
+        sleepImpl: async (ms) => { sleeps.push(ms); clock += ms; },
+        baseDelayMs: 1000,
+        maxRetries: 3,
+        totalTimeoutMs: 2500,
+      })),
+      (err) => {
+        assert.ok(err instanceof OpenAIApiError);
+        assert.match(err.message, /total deadline of 2500 ms/);
+        assert.match(err.message, /HTTP 500/);
+        return true;
+      },
+    );
+    assert.equal(calls.length, 2);
+    assert.deepEqual(sleeps, [1000, 1500]);
+  });
+
+  test('a slow attempt that exhausts the budget is not retried', async () => {
+    let clock = 0;
+    const { impl, calls } = mockFetch([() => { clock += 5000; throw new Error('aborted'); }, jsonResponse(200, okData())]);
+    await assert.rejects(
+      callResponsesApi(baseOpts(impl, { now: () => clock, totalTimeoutMs: 5000, timeoutMs: 10_000 })),
+      /total deadline/,
+    );
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].init.signal instanceof AbortSignal);
+  });
+
+  test('rejects non-positive timeouts', async () => {
+    const { impl } = mockFetch([]);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { totalTimeoutMs: 0 })), /totalTimeoutMs/);
+    await assert.rejects(callResponsesApi(baseOpts(impl, { timeoutMs: -1 })), /timeoutMs/);
+  });
+});
+
+describe('Layer 1 runner records billed usage on refusal (REQ-016)', () => {
+  test('writes { model, ...usage } to --openai-usage-out before rethrowing', async () => {
+    const writes = new Map();
+    const refusalErr = Object.assign(new OpenAIRefusalError('nope'), {
+      usage: { input_tokens: 900, cached_tokens: 0, output_tokens: 12, total_tokens: 912 },
+      model: 'gpt-6.2-sol',
+    });
+    await assert.rejects(
+      runLayer1Audit({
+        tier: 'S',
+        diffText: 'diff --git a/x.js b/x.js\n--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n+x\n',
+        claudeRaw: '',
+        claudeMd: '',
+        openaiUsageOut: '/tmp/ai-work/openai-usage.json',
+        env: { OPENAI_API_KEY: 'k' },
+        readFileImpl: async (p) => (String(p).endsWith('.json') ? '{"type":"object"}' : 'prompt'),
+        writeFileImpl: async (p, data) => { writes.set(String(p), data); },
+        mkdirImpl: async () => {},
+        callResponsesApiImpl: async () => { throw refusalErr; },
+        logger: { log() {}, warn() {}, error() {} },
+      }),
+      OpenAIRefusalError,
+    );
+    const [written] = [...writes.values()];
+    assert.deepEqual(JSON.parse(written), { model: 'gpt-6.2-sol', input_tokens: 900, cached_tokens: 0, output_tokens: 12, total_tokens: 912 });
   });
 });
 

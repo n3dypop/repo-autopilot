@@ -119,6 +119,16 @@ describe('schema & workflow', () => {
   });
 });
 
+describe('REQ-017: layer3 Claude CLI pin', () => {
+  test('installs a pinned @anthropic-ai/claude-code version', async () => {
+    const yml = await read('.github/workflows/layer3-weekly-audit.yml');
+    assert.deepEqual(validateWorkflowYaml(yml, 'layer3-weekly-audit.yml'), []);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
+    assert.doesNotMatch(yml, /npm install -g @anthropic-ai\/claude-code\s*$/m);
+  });
+});
+
 describe('tier resolution & schedule', () => {
   test('Tier S uses gpt-6.2-astra/xhigh; Tier B gpt-6.2-sol/medium', async () => {
     const calls = [];

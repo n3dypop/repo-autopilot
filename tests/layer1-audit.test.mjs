@@ -202,6 +202,30 @@ describe('layer1-pr-review.yml', () => {
 // runLayer1Audit
 // ---------------------------------------------------------------------------
 
+describe('REQ-017: layer1 Claude CLI pin, read-only git deny rules, early-failure cost notice', () => {
+  test('pins @anthropic-ai/claude-code and denies git diff/log write flags and /tmp engine access', async () => {
+    const yml = await read('.github/workflows/layer1-pr-review.yml');
+    assert.deepEqual(validateWorkflowYaml(yml, 'layer1-pr-review.yml'), []);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
+    assert.doesNotMatch(yml, /npm install -g @anthropic-ai\/claude-code\s*$/m, 'unpinned Claude Code install');
+    const deny = yml.match(/--disallowedTools "([^"]*)"/)?.[1] ?? '';
+    for (const rule of ['Bash(git diff *--output*)', 'Bash(git diff *-o *)', 'Bash(git diff *--ext-diff*)', 'Bash(git diff *--textconv*)', 'Bash(git log *--output*)',
+      'Read(/tmp/repo-autopilot/*)', 'Read(//tmp/repo-autopilot/**)', 'Edit(/tmp/*)', 'Edit(//tmp/**)', 'Write(/tmp/*)', 'Write(//tmp/**)']) {
+      assert.ok(deny.split(',').includes(rule), `--disallowedTools missing ${rule}`);
+    }
+    // The PR diff handed to Claude via --add-dir stays readable.
+    assert.ok(!deny.split(',').some((r) => /^Read\(\/?\/tmp\/(\*|\*\*|ai-work)/.test(r)), 'must not deny reading /tmp/ai-work/prompt/pr.diff');
+    assert.match(yml, /--add-dir \/tmp\/ai-work\/prompt/);
+  });
+
+  test('Record AI cost writes a Markdown notice when the engine failed to bootstrap', async () => {
+    const yml = await read('.github/workflows/layer1-pr-review.yml');
+    const step = yml.slice(yml.indexOf('- name: Record AI cost'));
+    assert.match(step, /if \[ -f \/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs \]; then[\s\S]*--layer layer1[\s\S]*\n\s+else\n[\s\S]*engine failed to bootstrap[\s\S]*>> "\$GITHUB_STEP_SUMMARY"\n\s+fi/);
+  });
+});
+
 describe('runLayer1Audit', () => {
   test('normal pass: calls Responses API strictly and creates the marked PR comment', async () => {
     const { fetchImpl, calls } = makeFetch({ auditResult: audit([finding('high')], 'high') });

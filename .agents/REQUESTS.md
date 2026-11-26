@@ -14,6 +14,7 @@
 | `M3` | Phase 3 | Layer 3 (`layer3-weekly-audit.yml`) & Layer 4 (`layer4-label-fix.yml`) | `accepted` |
 | `M4` | Phase 4 | Layer 5 (`layer5-product-evolve.yml`, `layer5-prototype.yml`) & `monthly-cost-report.yml` | `accepted` |
 | `M5` | Phase 5 | `README.md`, `docs/gcp-cost-collector.md`, and full release audit | `accepted` |
+| `M6` | Phase 6 | Two-job privilege separation, official OpenAI pricing, and post-review hardening | `accepted` |
 
 ---
 
@@ -37,6 +38,9 @@
 | `REQ-013` | 2 | `accepted` | Codex | Gemini | `5204fa5` | `tests/phase4-adversarial.test.mjs` + Phase 4 fixes | Codex milestone audit + 9 adversarial tests all passing (370/370 pass). |
 | `REQ-014` | 1 | `accepted` | Claude Code | Codex | `a359b7f` | `README.md`, `docs/gcp-cost-collector.md`, `tests/docs-and-readme.test.mjs` | Accepted in `M5` after `REQ-015` Bearer-auth & doc-math polish. |
 | `REQ-015` | 2 | `accepted` | Codex | Gemini | `989cca6` | `tests/phase5-release-audit.test.mjs` + release hardening | Full-repository Codex release audit + 8 release fixes & live collector round-trip test (416/416 tests pass across 80 suites). |
+| `REQ-016` | 1 | `accepted` | Claude Code | Codex | `17f0290` | `config/pricing.json`, `scripts/run-child-cmd.mjs`, `scripts/lib/*`, `scripts/run-*.mjs`, `tests/*` | Official OpenAI Standard pricing, Bot author verification, refusal/parse usage preservation, and secret-scrubbing child command wrapper. |
+| `REQ-017` | 1 | `accepted` | Claude Code | Codex | `17f0290` | `.github/workflows/layer*.yml`, `scripts/check-coverage-gain.mjs`, `tests/layer*.test.mjs`, `tests/phase5-release-audit.test.mjs` | Split Layer 2, Layer 4, and Layer 5 Prototype into read-only execution Job 1 + clean-runner verification/publication Job 2; pinned Claude CLI version; blocked `git diff --output`. |
+| `REQ-018` | 1 | `accepted` | Claude Code | Codex | `17f0290` | `templates/**`, `.github/workflows/monthly-cost-report.yml`, `scripts/run-monthly-cost-report.mjs`, `README.md`, `docs/gcp-cost-collector.md`, `tests/*` | Wired `max_targets` dispatch input & `vars.MONTHLY_*_BUDGET_USD` fallbacks; synced `README.md` & collector guide to 2-job architecture and official pricing (455/455 tests pass). |
 
 ---
 

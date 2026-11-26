@@ -161,7 +161,9 @@ jobs:
 
       - name: Install Claude Code CLI
         if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
-        run: npm install -g @anthropic-ai/claude-code
+        env:
+          CLAUDE_CODE_VERSION: '2.1.330'
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude syncs documentation (file tools only, no git)
         if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
