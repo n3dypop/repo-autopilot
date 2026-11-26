@@ -1,0 +1,338 @@
+# repo-autopilot
+
+**repo-autopilot** is a zero-dependency (Node.js 22, pure ESM) engine of reusable GitHub Actions
+workflows. It gives any child repository an AI QA and product team made of two AIs that check each
+other's work: Anthropic **Claude Code** (`claude -p`, headless) and the **OpenAI Responses API**
+(`gpt-6.2-sol` / `gpt-6.2-astra`). Deterministic **mechanical gates** sit in front of every write.
+
+---
+
+## 1. Overview & Core Architecture
+
+### Five layers: Defense (1–4) + Offense (5)
+
+| Layer | Role | Reusable workflow | Trigger (child repo) | Output |
+|---|---|---|---|---|
+| 1 | Defense: PR review | `layer1-pr-review.yml` | `pull_request` (re-runs deeper on the `deep-audit` label) | PR comment |
+| 2 | Defense: nightly tests | `layer2-nightly-tests.yml` | schedule / `workflow_dispatch` | Draft PR (`ai-nightly-tests`), **test files only** |
+| 3 | Defense: weekly audit | `layer3-weekly-audit.yml` | schedule / `workflow_dispatch` | Issue (`ai-weekly-audit`) + doc-sync Draft PR |
+| 4 | Defense: label fix | `layer4-label-fix.yml` | `ai-fix` label on an Issue or same-repo PR | Minimal-diff Draft PR, re-audited by OpenAI |
+| 5 | Offense: product evolution | `layer5-product-evolve.yml` | schedule / `workflow_dispatch` (`mode`: `ux-friction` / `pm-ideation`) | UX/PM proposals posted to **GitHub Discussions** |
+| 5 | Offense: prototype | `layer5-prototype.yml` | `ai-prototype` label on an Issue or same-repo PR | Feature-flagged (default-off) MVP **Draft PR** |
+| — | Cost governance | `monthly-cost-report.yml` | schedule (22nd of each month, `0 0 22 * *`) / `workflow_dispatch` / `workflow_call` | Monthly cost Issue (`ai-cost-report`) |
+| — | Engine self-test | `self-test.yml` | `push` / `pull_request` / `workflow_dispatch` in this repo | `validate-repo` + `node --test` |
+
+All files are under [`.github/workflows/`](.github/workflows/). Child repositories never copy them.
+They call them through the two caller templates in
+[`templates/child-workflows/`](templates/child-workflows/).
+
+### Engine vs. context separation
+
+- **Engine (this repository):** workflows, `scripts/`, `prompts/`, `schemas/`, `config/tiers.json` and
+  `config/pricing.json`. You upgrade one engine and every child repository picks up the change.
+- **Context (each child repository):** `CLAUDE.md`, which holds the engineering contract (commands,
+  `test_file_regex`, `security_critical_paths`, per-layer bot constraints), and `PRODUCT.md`, which
+  holds the product contract (users, North Star, **Strict Non-Goals**, feature flag convention).
+  The AIs read these files as the source of truth for that repository.
+
+### Two AIs checking each other
+
+- **Claude Code** (`claude -p`) does read-heavy exploration and writes code. It always runs with
+  `--permission-mode dontAsk`, `--no-session-persistence`, `--output-format json`, `--max-turns`,
+  `--max-budget-usd` and a minimal `--allowedTools` list. Claude never gets `git` write or commit tools.
+- **OpenAI Responses API** (`POST https://api.openai.com/v1/responses`, `gpt-6.2-sol` /
+  `gpt-6.2-astra`, `reasoning: { effort }`, with no sampling parameters) runs the adversarial audit and
+  ranks targets. Its output must match the strict JSON schemas in [`schemas/`](schemas/).
+- Each AI checks the other's output: Claude explores and OpenAI audits (Layer 1), OpenAI ranks and
+  Claude writes tests (Layer 2), Claude fixes and OpenAI re-audits (Layer 4).
+
+### Mechanical gates
+
+AI output never reaches a branch until deterministic checks pass. The workflow itself runs these
+checks and does the commit; the AIs never commit. Examples:
+
+- **Layer 2** applies four gates, as defined in `layer2-nightly-tests.yml`:
+  - **Gate 1:** only files matching `test_file_regex` may change, and nothing may be deleted.
+  - **Gate 2:** the child's typecheck and full test suite must pass.
+  - **Gate 3:** the touched tests must pass 2 consecutive runs (anti-flaky).
+  - **Gate 4:** line coverage on the target files must strictly increase, with zero regressions.
+- **Layer 4:** typecheck and tests must pass, no `security_critical_paths` may change, and the
+  touched files are hash-bound across the test run. OpenAI then re-audits the change before a Draft
+  PR is opened.
+- **Layer 5 prototype:** the change must be behind a default-off feature flag, and it is opened as a
+  Draft PR only.
+
+### Workspace isolation
+
+Inside a child repository runner, the engine is fetched (`git fetch --depth 1`, pinned to the
+reusable workflow's own commit `job.workflow_sha`, or to `autopilot_ref` when set) **only** into
+`/tmp/repo-autopilot`. Every scratch file goes **only** to `/tmp/ai-work`. Nothing from the engine is
+ever written inside `$GITHUB_WORKSPACE`, so AI artifacts cannot leak into a commit.
+
+---
+
+## 2. 5-Minute Child Repository Onboarding
+
+### Step 1: Add the context contracts
+
+Copy the templates into the **root** of the child repository:
+
+```bash
+cp templates/CLAUDE.md  /path/to/child-repo/CLAUDE.md
+cp templates/PRODUCT.md /path/to/child-repo/PRODUCT.md
+```
+
+Then fill in every `TODO`:
+
+- **`CLAUDE.md`:**
+  - canonical commands (`install`, `typecheck`, `lint`, `test`, `test_single`, `test_coverage`,
+    `coverage_output`)
+  - `test_file_regex` (the Layer 2 test-files-only allow-list)
+  - `security_critical_paths`
+  - runtime and project conventions
+- **`PRODUCT.md`:**
+  - value proposition, target users and North Star metric
+  - **Strict Non-Goals**, which Layer 5 treats as hard exclusions
+  - the **Feature Flag Convention** (flag naming pattern and lookup location) that every
+    `ai-prototype` change must use, default-off
+
+### Step 2: Add the caller workflows
+
+```bash
+mkdir -p /path/to/child-repo/.github/workflows
+cp templates/child-workflows/ai-qa-events.yml    /path/to/child-repo/.github/workflows/
+cp templates/child-workflows/ai-qa-schedules.yml /path/to/child-repo/.github/workflows/
+```
+
+In both files:
+
+1. Replace every `YOUR_ORG_OR_USER` with the GitHub owner that hosts your copy of `repo-autopilot`.
+   For production, pin `@main` to a release tag or commit SHA.
+2. Set `repo_tier` to `S`, `A` or `B` (see the [Tier Matrix](#6-tier-matrix--customization-reference)).
+   Also set `runtime` to `node`, `python` or `go`.
+3. Keep the same-repository fork guards and the per-job `concurrency` / minimal `permissions` blocks
+   exactly as shipped.
+4. Under **Settings → Actions → General → Workflow permissions**, enable
+   **"Allow GitHub Actions to create and approve pull requests"**. Layers 2, 3, 4 and 5 open Draft PRs.
+
+### Step 3: Create labels and enable Discussions
+
+Run this from inside the child repository clone (requires the `gh` CLI):
+
+```bash
+gh label create deep-audit       --color B60205 --description "Layer 1: re-run PR review with deep-audit models" --force
+gh label create ai-nightly-tests --color 0E8A16 --description "Layer 2: AI-generated nightly test PRs" --force
+gh label create ai-weekly-audit  --color 5319E7 --description "Layer 3: weekly security/debt audit" --force
+gh label create ai-fix           --color D93F0B --description "Layer 4: request a minimal-diff AI fix" --force
+gh label create ai-prototype     --color 1D76DB --description "Layer 5: request a feature-flagged MVP Draft PR" --force
+gh label create ai-cost-report   --color FBCA04 --description "Monthly AI cost & credit report" --force
+```
+
+Layer 5 scheduled runs (`ux-friction`, `pm-ideation`) post to **GitHub Discussions**. Enable it
+under **Settings → General → Features → Discussions**. Alternatively:
+
+```bash
+gh repo edit --enable-discussions
+```
+
+Then add the secrets (section 4). Onboarding is done.
+
+---
+
+## 3. Public vs. Private Repository Operations
+
+### Reusable workflow access
+
+A child repository can call a reusable workflow in another repository only if GitHub allows it:
+
+- **`repo-autopilot` is Public:** any repository can call it. You need no extra settings.
+- **`repo-autopilot` is Private or Internal:** in the `repo-autopilot` repository, open
+  **Settings → Actions → General → Access** and choose
+  **"Accessible from repositories owned by the user"** (personal account) or
+  **"Accessible from repositories in the organization"** (organization). Without this setting, the
+  child's `uses:` line fails with "workflow was not found".
+
+### When `AUTOPILOT_PAT` is needed
+
+Each reusable workflow fetches the engine source into `/tmp/repo-autopilot` with
+`git fetch --depth 1`, using the child repository runner.
+
+- **`repo-autopilot` is Public:** the fetch is anonymous. **Do not create `AUTOPILOT_PAT`.**
+  Public does not mean careless: never hardcode secrets, usernames or local paths in the engine or in
+  the caller workflows. Everything flows through `secrets.*`.
+- **`repo-autopilot` is Private:** the child runner's `GITHUB_TOKEN` cannot read another private
+  repository. Create a **fine-grained PAT** with these settings:
+  - Resource owner: the owner of `repo-autopilot`
+  - Repository access: **only** `repo-autopilot`
+  - Permissions: **Contents: Read-only** (Metadata: Read-only is added automatically), nothing else
+  - A short expiry that you rotate
+
+  Store it as the `AUTOPILOT_PAT` secret in each child repository, or as an organization secret.
+  The workflows send it only as a masked `AUTHORIZATION: basic` extra header during the engine
+  fetch. It is never written to disk.
+
+`monthly-cost-report.yml` uses `AUTOPILOT_PAT` when it is set and falls back to `github.token`. So
+when it runs inside `repo-autopilot` itself, it needs no PAT.
+
+---
+
+## 4. Organization / Repository Secrets Setup
+
+The caller templates pass secrets with `secrets: inherit`. You can define them per repository or once
+as **organization secrets** that are visible to the selected repositories.
+
+| Secret | Required | Used by | Purpose |
+|---|---|---|---|
+| `ANTHROPIC_API_KEY` | **Yes** | Layers 1–5 | Claude Code (`claude -p`) authentication. |
+| `OPENAI_API_KEY` | **Yes** | Layers 1–5 | OpenAI Responses API authentication. |
+| `COST_WEBHOOK_URL` | Optional | Layers 1–5 (cost tracker), `monthly-cost-report.yml` | Cost collector base URL. Each run POSTs its cost record to it. The monthly report reads `GET <COST_WEBHOOK_URL>/summary?month=YYYY-MM`. See [`docs/gcp-cost-collector.md`](docs/gcp-cost-collector.md). |
+| `COST_WEBHOOK_TOKEN` | Optional | `monthly-cost-report.yml` | Sent as `Authorization: Bearer <token>` on the monthly summary `GET`. |
+| `AUTOPILOT_PAT` | Optional | All reusable workflows | Fine-grained, Contents read-only PAT. Needed **only** when `repo-autopilot` is Private (see section 3). |
+
+```bash
+# Repository-level (run inside the child repo clone; values are read from stdin, not shell history)
+gh secret set ANTHROPIC_API_KEY
+gh secret set OPENAI_API_KEY
+gh secret set COST_WEBHOOK_URL      # optional
+gh secret set COST_WEBHOOK_TOKEN    # optional (repo that runs monthly-cost-report.yml)
+gh secret set AUTOPILOT_PAT         # optional (private repo-autopilot only)
+
+# Or organization-level, visible to selected repositories
+gh secret set ANTHROPIC_API_KEY --org YOUR_ORG --visibility selected --repos "repo-a,repo-b"
+```
+
+The optional repository variable `AUTOPILOT_FLAGSHIP_REPOS` is a comma-separated `owner/repo` list.
+It tells the monthly report which flagship repositories to prioritize in its surplus-credit menu.
+
+Cost tracking is best-effort. A missing or failing `COST_WEBHOOK_URL` only produces a `::warning::`
+and never fails CI. The webhook URL is treated as a secret and redacted from every log message.
+
+---
+
+## 5. Mandatory API Console Hard-Limit Checklist (Billing Accident Prevention)
+
+`--max-budget-usd`, `--max-turns` and tier gating cap each run, but **only provider-side hard limits
+can stop a runaway bill.** Complete this checklist before enabling any schedule:
+
+- [ ] **Anthropic Console**
+  - Create a dedicated workspace for CI.
+  - Set a **monthly spend limit** on it.
+  - Turn **auto-reload OFF** so the account cannot refill itself.
+  - Issue `ANTHROPIC_API_KEY` from that workspace only.
+- [ ] **OpenAI Platform**
+  - Use a dedicated project.
+  - Set a **monthly budget hard limit** under Limits.
+  - Turn **auto-recharge OFF** under Billing.
+  - Issue `OPENAI_API_KEY` as a project key restricted to that project.
+- [ ] **GitHub Actions**
+  - Set a **spending limit** under Billing & plans. Use `$0` if you only want the free minutes.
+  - Keep every caller job's `concurrency` group (`cancel-in-progress: true` on event-driven jobs).
+  - Keep the fork guard `github.event.pull_request.head.repo.full_name == github.repository`.
+  - Never switch to a privileged target-branch PR trigger.
+  - Keep `timeout-minutes` on every job.
+- [ ] **GCP Billing** (only if you deploy the optional cost collector)
+  - Create a **Billing Budget** on the project with alert thresholds at **`$5`** (50%) and **`$10`**
+    (100%) per month.
+  - Commands are in [`docs/gcp-cost-collector.md`](docs/gcp-cost-collector.md#7-billing-budget-alert-5--10).
+- [ ] **Monthly review**
+  - Read the `ai-cost-report` Issue opened on the 22nd. Use `anthropic_budget_usd` /
+    `openai_budget_usd` to match your real monthly caps.
+
+---
+
+## 6. Tier Matrix & Customization Reference
+
+The source of truth is [`config/tiers.json`](config/tiers.json). Layers that are disabled for a tier
+exit early without spending credits.
+
+### Layer enablement & cadence
+
+| Layer / Tier | S (Flagship / monetized repos) | A (Active development / experimental repos) | B (Maintenance repos) |
+|---|---|---|---|
+| `layer1` | ✅ pull_request | ✅ pull_request | ✅ pull_request |
+| `layer2` | ✅ daily | ✅ 3x_weekly | — |
+| `layer3` | ✅ weekly | — | ✅ monthly |
+| `layer4` | ✅ on_demand | ✅ on_demand | — |
+| `layer5` | ✅ ux: biweekly, pm: monthly | ✅ monthly | — |
+
+### Model & budget caps (per run)
+
+| Tier | Claude default (model / max budget / max turns) | Claude `deep-audit` | OpenAI default (model / effort) | OpenAI overrides |
+|---|---|---|---|---|
+| **S** | `sonnet` / $1.5 / 25 turns | `opus` / $2.5 / 35 turns | `gpt-6.2-sol` / `high` | deep_audit, layer3_audit, layer5_pm: `gpt-6.2-astra` / `xhigh` |
+| **A** | `sonnet` / $1 / 20 turns | `sonnet` / $1.5 / 25 turns | `gpt-6.2-sol` / `high` | — |
+| **B** | `sonnet` / $0.6 / 15 turns | `sonnet` / $1 / 20 turns | `gpt-6.2-sol` / `medium` | — |
+
+OpenAI override precedence (from `resolveTierConfig` in
+[`scripts/lib/cost-tracker.mjs`](scripts/lib/cost-tracker.mjs)): `deep_audit` (when deep audit is
+active) takes priority, then the layer-specific override (`layer3_audit` for Layer 3, `layer5_pm` for
+Layer 5 `pm-ideation`), then the tier default.
+
+### Pricing used for cost estimates
+
+Source: [`config/pricing.json`](config/pricing.json). Prices are USD per 1M tokens. Update this file
+when provider prices change. Unknown models are counted as $0 and flagged with a warning.
+
+| Provider | Model key | Model ID | Input | Cached input | Output |
+|---|---|---|---|---|---|
+| OpenAI | `gpt-6.2-sol` | `gpt-6.2-sol` | $1.25 | $0.125 | $10 |
+| OpenAI | `gpt-6.2-astra` | `gpt-6.2-astra` | $15 | $1.5 | $60 |
+| Anthropic | `sonnet` | `claude-sonnet-4-6` | $3 | $0.3 | $15 |
+| Anthropic | `opus` | `claude-opus-4-6` | $5 | $0.5 | $25 |
+
+Claude cost comes from `total_cost_usd` in the `claude -p --output-format json` result. The pricing
+table is the fallback when that field is missing.
+
+### Reusable workflow inputs
+
+| Workflow | Inputs (`workflow_call`) |
+|---|---|
+| `layer1-pr-review.yml` | `repo_tier`, `runtime`, `fail_on_critical`, `autopilot_ref` |
+| `layer2-nightly-tests.yml` | `repo_tier`, `runtime`, `max_targets`, `test_file_regex`, `install_cmd`, `typecheck_cmd`, `test_cmd`, `test_single_cmd`, `coverage_cmd`, `coverage_file`, `autopilot_ref` |
+| `layer3-weekly-audit.yml` | `repo_tier`, `runtime`, `autopilot_ref` |
+| `layer4-label-fix.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `autopilot_ref` |
+| `layer5-product-evolve.yml` | `repo_tier`, `runtime`, `mode`, `discussion_category`, `autopilot_ref` |
+| `layer5-prototype.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `autopilot_ref` |
+| `monthly-cost-report.yml` | `month`, `anthropic_budget_usd`, `openai_budget_usd`, `flagship_repos`, `autopilot_ref` |
+| `self-test.yml` | — (not reusable) |
+
+- `repo_tier` (`S` | `A` | `B`) and `runtime` (`node` | `python` | `go`) are required everywhere
+  they appear.
+- Command inputs such as `test_cmd` or `coverage_cmd` override the canonical commands declared in
+  the child's `CLAUDE.md`.
+- An empty `autopilot_ref` (the default) pins the engine to the exact commit of the reusable workflow.
+
+---
+
+## 7. Local Development & Self-Testing
+
+This repository has **zero dependencies**. You only need Node.js ≥ 22. Every runner script supports
+`--dry-run` or injected fixtures, so you can exercise all logic paths offline without
+`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+
+```bash
+node scripts/validate-repo.mjs   # schemas, workflows, configs & security invariants
+node --test tests/*.test.mjs     # full offline test suite (same as `npm test`)
+```
+
+`self-test.yml` runs the same two commands on every push and pull request.
+
+Example offline dry runs:
+
+```bash
+node scripts/lib/cost-tracker.mjs --layer layer1 --tier S --repository owner/repo --dry-run
+node scripts/run-monthly-cost-report.mjs --month 2026-11 --dry-run
+```
+
+Repository layout:
+
+| Path | Contents |
+|---|---|
+| `.github/workflows/` | Reusable layer workflows, monthly cost report, self-test |
+| `scripts/`, `scripts/lib/` | Runner scripts and shared libraries (OpenAI client, cost tracker, coverage parser, GitHub comments) |
+| `prompts/` | Layer prompts for Claude and OpenAI |
+| `schemas/` | Strict JSON Schemas for OpenAI structured outputs |
+| `config/` | `tiers.json` and `pricing.json` |
+| `templates/` | `CLAUDE.md`, `PRODUCT.md` and `child-workflows/` caller templates for child repositories |
+| `docs/` | Operator guides, such as [`docs/gcp-cost-collector.md`](docs/gcp-cost-collector.md) |
+| `tests/` | `node:test` suites, including the adversarial suites |

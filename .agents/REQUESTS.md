@@ -17,7 +17,7 @@
 
 ---
 
-## Active & Queued Requests (Phase 0 – Phase 1)
+## Active & Queued Requests (Phase 0 – Phase 5)
 
 | ID | Rev | Status | Owner | Reviewer | Base Revision | Permitted Edits | Summary & Acceptance Criteria |
 |---|---|---|---|---|---|---|---|
@@ -32,11 +32,11 @@
 | `REQ-008` | 1 | `accepted` | Claude Code | Codex | `bddf0cf` | `schemas/layer3-weekly-audit.schema.json`, `prompts/layer3-*.md`, `scripts/run-layer3-audit.mjs`, `.github/workflows/layer3-weekly-audit.yml`, `tests/layer3-audit.test.mjs` | Accepted in `M3` after `REQ-010` hardening. |
 | `REQ-009` | 1 | `accepted` | Claude Code | Codex | `bddf0cf` | `schemas/layer4-verify.schema.json`, `prompts/layer4-*.md`, `scripts/run-layer4-verify.mjs`, `.github/workflows/layer4-label-fix.yml`, `tests/layer4-verify.test.mjs` | Accepted in `M3` after `REQ-010` hardening. |
 | `REQ-010` | 2 | `accepted` | Codex | Gemini | `8ae62d6` | `tests/phase3-adversarial.test.mjs` + Phase 3 fixes | Codex milestone audit + overflow marker preservation, omitted-diff rejection, pre-test path gate & `/tmp` deny rules (301/301 pass). |
-| `REQ-011` | 1 | `in_review` | Claude Code | Codex | `1dc1bdb` | `schemas/layer5-product-proposals.schema.json`, `prompts/layer5-*.md`, `scripts/run-layer5-product.mjs`, `.github/workflows/layer5-product-evolve.yml`, `tests/layer5-product.test.mjs` | Layer 5 implemented; 24/24 tests pass + `validate-repo` OK. Pending `REQ-013` audit. |
-| `REQ-012` | 1 | `in_review` | Claude Code | Codex | `1dc1bdb` | `scripts/run-monthly-cost-report.mjs`, `.github/workflows/monthly-cost-report.yml`, `tests/monthly-cost-report.test.mjs` | Monthly cost report implemented; 27 new tests (352/352 total pass) + `validate-repo` OK. Pending `REQ-013` audit. |
-| `REQ-013` | 1 | `in_progress` | Codex | Gemini | `PHASE4-IMPL-HEAD` | `tests/phase4-adversarial.test.mjs` | Independent Phase 4 adversarial audit across Layer 5 & Monthly Cost Report. |
-
-*(Phase 2–5 requests `REQ-005` through `REQ-015` are defined in [`.agents/PROJECT_PLAN.md`](PROJECT_PLAN.md) and will be promoted into this table upon `M1` completion.)*
+| `REQ-011` | 1 | `accepted` | Claude Code | Codex | `1dc1bdb` | `schemas/layer5-product-proposals.schema.json`, `prompts/layer5-*.md`, `scripts/run-layer5-product.mjs`, `.github/workflows/layer5-product-evolve.yml`, `.github/workflows/layer5-prototype.yml`, `tests/layer5-product.test.mjs` | Accepted in `M4` after `REQ-013` permission split & non-goal hardening. |
+| `REQ-012` | 1 | `accepted` | Claude Code | Codex | `1dc1bdb` | `scripts/run-monthly-cost-report.mjs`, `.github/workflows/monthly-cost-report.yml`, `tests/monthly-cost-report.test.mjs` | Accepted in `M4` after `REQ-013` collector/historical-month hardening. |
+| `REQ-013` | 2 | `accepted` | Codex | Gemini | `5204fa5` | `tests/phase4-adversarial.test.mjs` + Phase 4 fixes | Codex milestone audit + 9 adversarial tests all passing (370/370 pass). |
+| `REQ-014` | 1 | `in_review` | Claude Code | Codex | `a359b7f` | `README.md`, `docs/gcp-cost-collector.md`, `tests/docs-and-readme.test.mjs` | Operational `README.md` & GCP Cloud Run + Firestore collector guide + 26 contract tests (396/396 pass). Pending `REQ-015` release audit. |
+| `REQ-015` | 1 | `in_progress` | Codex | Gemini | `PHASE5-IMPL-HEAD` | `tests/phase5-release-audit.test.mjs` | Full-repository end-to-end release audit across all workflows, schemas, prompts, scripts, templates, and docs. |
 
 ---
 
