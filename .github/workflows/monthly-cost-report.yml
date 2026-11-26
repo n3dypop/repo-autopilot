@@ -1,0 +1,121 @@
+# repo-autopilot — Monthly cost report & surplus credit utilization Issue.
+#
+# On the 22nd of each month (00:00 UTC) aggregate month-to-date Anthropic / OpenAI spend (cost collector
+# `GET <COST_WEBHOOK_URL>/summary?month=YYYY-MM`, optional Bearer COST_WEBHOOK_TOKEN), compute the
+# remaining expiring credit and open / update a single `<!-- ai-monthly-cost-report:YYYY-MM -->` Issue
+# (label `ai-cost-report`) with cost-estimated utilization actions. The same Markdown is written to
+# $GITHUB_STEP_SUMMARY. A missing or failing collector is non-fatal ($0.00 / unconfigured notice).
+#
+# Runs inside repo-autopilot itself (schedule / workflow_dispatch) or as a reusable workflow
+# (workflow_call). Either way the engine is fetched (pinned to job.workflow_sha) into /tmp/repo-autopilot
+# and scratch files live in /tmp/ai-work — nothing is written inside $GITHUB_WORKSPACE. No AI is called.
+
+name: Monthly AI Cost Report
+
+on:
+  schedule:
+    - cron: '0 0 22 * *'
+  workflow_dispatch:
+    inputs:
+      month:
+        description: 'Report month (YYYY-MM). Empty = current UTC month.'
+        required: false
+        type: string
+        default: ''
+      anthropic_budget_usd:
+        description: 'Monthly Anthropic credit budget (USD)'
+        required: false
+        type: string
+        default: '50'
+      openai_budget_usd:
+        description: 'Monthly OpenAI credit budget (USD)'
+        required: false
+        type: string
+        default: '50'
+      flagship_repos:
+        description: 'Comma-separated Tier S repos (owner/name) for concrete dispatch suggestions'
+        required: false
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      month:
+        required: false
+        type: string
+        default: ''
+      anthropic_budget_usd:
+        required: false
+        type: string
+        default: '50'
+      openai_budget_usd:
+        required: false
+        type: string
+        default: '50'
+      flagship_repos:
+        required: false
+        type: string
+        default: ''
+      autopilot_ref:
+        description: 'Optional repo-autopilot ref override. Empty pins the engine to job.workflow_sha.'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      COST_WEBHOOK_URL:
+        required: false
+      COST_WEBHOOK_TOKEN:
+        required: false
+      AUTOPILOT_PAT:
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: monthly-cost-report-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  monthly-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch repo-autopilot engine
+        env:
+          AUTH_TOKEN: ${{ secrets.AUTOPILOT_PAT || github.token }}
+          ENGINE_REPO: ${{ job.workflow_repository || github.repository }}
+          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/repo-autopilot
+          git init -q /tmp/repo-autopilot
+          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$AUTH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+          git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
+          echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
+          rm -rf /tmp/ai-work
+          mkdir -p /tmp/ai-work
+
+      - name: Build report & upsert Issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+          COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
+          REPORT_MONTH: ${{ inputs.month || '' }}
+          ANTHROPIC_BUDGET_USD: ${{ inputs.anthropic_budget_usd || '50' }}
+          OPENAI_BUDGET_USD: ${{ inputs.openai_budget_usd || '50' }}
+          FLAGSHIP_REPOS: ${{ inputs.flagship_repos || vars.AUTOPILOT_FLAGSHIP_REPOS || '' }}
+        run: |
+          set -euo pipefail
+          ARGS=(--repo "$GITHUB_REPOSITORY" --anthropic-budget-usd "$ANTHROPIC_BUDGET_USD" --openai-budget-usd "$OPENAI_BUDGET_USD")
+          if [ -n "$REPORT_MONTH" ]; then ARGS+=(--month "$REPORT_MONTH"); fi
+          if [ -n "$FLAGSHIP_REPOS" ]; then ARGS+=(--flagship-repos "$FLAGSHIP_REPOS"); fi
+          node /tmp/repo-autopilot/scripts/run-monthly-cost-report.mjs "${ARGS[@]}"
