@@ -13,7 +13,7 @@ import { readFile, appendFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { roundUsd, redactUrls, VALID_LAYERS } from './lib/cost-tracker.mjs';
+import { roundUsd, redactUrls, redactSecret, stripCredentialQuery, VALID_LAYERS } from './lib/cost-tracker.mjs';
 import { buildMarkedComment, DEFAULT_API_BASE_URL } from './lib/github-comment.mjs';
 
 export const REPORT_LABEL = 'ai-cost-report';
@@ -165,10 +165,16 @@ export function normalizeWebhookSummary(data, month) {
 // Data collection
 // ---------------------------------------------------------------------------
 
-/** Build `<base>/summary?month=YYYY-MM` (a base that already ends in `/summary` is reused). */
+/**
+ * Build `<base>/summary?month=YYYY-MM`. A base that already ends in `/summary` is reused; a trailing
+ * `/ingest` (the documented `COST_WEBHOOK_URL`) is replaced by `/summary`. Credential query parameters
+ * (`?key=`, `?token=`, ...) are always dropped: authentication is header-only (`Authorization: Bearer`),
+ * so no secret ever lands in Cloud Run request logs.
+ */
 export function buildSummaryUrl(baseUrl, month) {
-  const url = new URL(String(baseUrl).trim());
-  if (!/\/summary\/?$/.test(url.pathname)) url.pathname = `${url.pathname.replace(/\/+$/, '')}/summary`;
+  const url = new URL(stripCredentialQuery(String(baseUrl)).url);
+  if (/\/ingest\/?$/.test(url.pathname)) url.pathname = url.pathname.replace(/\/ingest\/?$/, '/summary');
+  else if (!/\/summary\/?$/.test(url.pathname)) url.pathname = `${url.pathname.replace(/\/+$/, '')}/summary`;
   url.searchParams.set('month', assertMonth(month));
   return url.toString();
 }
@@ -228,7 +234,9 @@ export async function fetchMonthlyCostData({
     } catch (err) {
       // Never echo the collector URL or token: both are secrets.
       let msg = err?.name === 'TimeoutError' ? 'timeout' : redactUrls(String(err?.message ?? err), url);
-      if (webhookToken) msg = msg.split(webhookToken).join('[REDACTED]');
+      if (webhookToken) msg = redactSecret(msg, webhookToken);
+      const urlToken = stripCredentialQuery(url).strippedToken;
+      if (urlToken) msg = redactSecret(msg, urlToken);
       collector.error = msg;
       warnings.push(`cost collector summary GET failed: ${msg} (non-fatal; collector data omitted)`);
     }
@@ -314,8 +322,11 @@ export const UTILIZATION_ACTIONS = Object.freeze([
  * @param {{ month: string, records?: object[], aggregates?: object[], budgets?: { anthropic?: number, openai?: number },
  *   flagshipRepos?: string[], now?: Date }} input
  */
-export function computeCreditBalanceAndMenu({ month, records = [], aggregates = [], budgets = {}, flagshipRepos = [], now = new Date(), spendUnknown = false } = {}) {
+export function computeCreditBalanceAndMenu({ month, records = [], aggregates = [], budgets = {}, flagshipRepos = [], now = new Date(), spendUnknown: spendUnknownInput = false, spendKnown = true } = {}) {
   assertMonth(month);
+  // `spendKnown: false` (no telemetry source at all) and `spendUnknown: true` (collector failure) both mean
+  // month-to-date spend cannot be trusted, so nothing is recommended against an assumed $0.
+  const spendUnknown = !!spendUnknownInput || spendKnown === false;
   const budget = {
     anthropic: parseBudget(budgets.anthropic, DEFAULT_BUDGET_USD, 'anthropic budget'),
     openai: parseBudget(budgets.openai, DEFAULT_BUDGET_USD, 'openai budget'),
@@ -392,7 +403,8 @@ export function computeCreditBalanceAndMenu({ month, records = [], aggregates = 
     providers,
     total: { budgetUsd: totalBudget, spentUsd: totalSpent, remainingUsd: totalRemaining, spentRatio },
     unattributedUsd,
-    spendUnknown: !!spendUnknown,
+    spendUnknown,
+    spendKnown: !spendUnknown,
     expired,
     byRepo: finalizeMap(byRepo),
     byLayer: finalizeMap(byLayer),
@@ -415,8 +427,9 @@ const PROVIDER_LABEL = { anthropic: 'Anthropic (Claude)', openai: 'OpenAI' };
 
 export function formatMonthlyReportIssue(report, { collector = null, sources = [], warnings = [], generatedAt = new Date() } = {}) {
   const r = report;
+  const unconfigured = !!collector && !collector.configured;
   const title = r.spendUnknown
-    ? `AI Cost Report ${r.month} — spend unknown (collector unavailable)`
+    ? `AI Cost Report ${r.month} — spend unknown (${unconfigured ? 'cost collector not configured' : 'collector unavailable'})`
     : r.expired
       ? `AI Cost Report ${r.month} — month closed`
       : `AI Cost Report ${r.month} — ${usd(r.total.remainingUsd)} credit remaining`;
@@ -435,7 +448,9 @@ export function formatMonthlyReportIssue(report, { collector = null, sources = [
   if (r.unattributedUsd > 0) lines.push(`| Unattributed (total-only records) | — | ${usd(r.unattributedUsd)} | — | — |`);
   lines.push(`| **Total** | **${usd(r.total.budgetUsd)}** | **${usd(r.total.spentUsd)}** | **${pct(r.total.spentRatio)}** | **${usd(r.total.remainingUsd)}** |`);
 
-  if (r.spendUnknown) {
+  if (r.spendUnknown && unconfigured) {
+    lines.push('', '> ⚠️ Cost collector not configured (`COST_WEBHOOK_URL` unset) and no local cost records were supplied — month-to-date spend is **unknown**, so the figures above are not real spend and no surplus runs are recommended.');
+  } else if (r.spendUnknown) {
     lines.push('', `> ⚠️ Collector summary unavailable (${cell(collector?.error ?? 'unknown error')}); month-to-date spend is **unknown**, so the figures above are incomplete and no surplus runs are recommended.`);
   } else if (collector && !collector.configured) {
     lines.push('', '> ℹ️ Cost collector not configured (`COST_WEBHOOK_URL` unset) — spend shown is only what local records report (**$0.00** when none).');
@@ -613,6 +628,10 @@ export async function runMonthlyCostReport(options = {}) {
 
   const data = await fetchMonthlyCostData({ month, records, recordsJsonPath, webhookSummaryUrl, webhookToken, fetchImpl, readFileImpl, skipWebhook: dryRun });
   for (const w of data.warnings) logger.warn?.(`::warning::monthly-cost-report: ${w}`);
+  // Spend is known only from a successful collector read, or (collector unconfigured / skipped in
+  // dry-run) from local records actually supplied. No telemetry at all is "unknown", never "$0".
+  const hasLocalRecords = Array.isArray(records) || data.sources.some((s) => s.startsWith('records file'));
+  const spendKnown = data.collector.configured && data.collector.attempted ? data.collector.ok : hasLocalRecords;
   const report = computeCreditBalanceAndMenu({
     month,
     records: data.records,
@@ -621,6 +640,7 @@ export async function runMonthlyCostReport(options = {}) {
     flagshipRepos,
     now: at,
     spendUnknown: data.collector.attempted && !data.collector.ok,
+    spendKnown,
   });
   const { title, body } = formatMonthlyReportIssue(report, { collector: data.collector, sources: data.sources, warnings: data.warnings, generatedAt: at });
 

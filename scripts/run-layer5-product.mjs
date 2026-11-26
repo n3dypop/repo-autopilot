@@ -602,10 +602,27 @@ async function callModel({ mode, model, tierCfg, input, dryRun, env, mockOpenaiJ
 // Phases
 // ---------------------------------------------------------------------------
 
+/** Last UTC day of the month on which a Tier A (`monthly`) scheduled ux-friction run is allowed. */
+export const LAYER5_MONTHLY_UX_LAST_UTC_DAY = 7;
+
+/**
+ * Tier cadence gate for scheduled Layer 5 runs. The shared caller cron fires ux-friction on the 1st and
+ * 15th (biweekly, Tier S); a Tier A `monthly` schedule must run ux-friction once a month only, so the
+ * scheduled tick is accepted only during the first 7 UTC days (skipping the 15th-of-month tick).
+ * `workflow_dispatch` (and any non-`schedule` event, e.g. the prototype label) always runs.
+ */
+export function shouldRunLayer5ForSchedule(schedule, mode, eventName, now = new Date()) {
+  if (eventName !== 'schedule') return true;
+  const m = mode === 'ux-friction' || mode === 'ux' ? 'ux' : mode;
+  if (schedule === 'monthly' && m === 'ux') return now.getUTCDate() <= LAYER5_MONTHLY_UX_LAST_UTC_DAY;
+  return true;
+}
+
 /** prepare: tier gate, trusted baselines, child commands, Claude allowlist + prompt. */
 export async function runPrepare(options = {}) {
   const {
     tier, mode, runtime, repo = null, workspace = process.cwd(), event = null, overrides = {},
+    eventName = null, now = () => new Date(),
     claudeMdSource = null, productMdSource = null, claudeMdOut = null, productMdOut = null, problemOut = null, promptOut = null,
     tiersData: tiersInput, tiersPath = DEFAULT_TIERS_PATH, promptPath = null,
     readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir,
@@ -637,7 +654,8 @@ export async function runPrepare(options = {}) {
     allowedTools = 'Read,Grep,Glob,Bash(git diff *),Bash(git log *)';
   }
   if (mode === 'prototype' && /Bash\((?:\S+\/)?git(\s|\))/.test(allowedTools)) throw new Error('git must never be granted to Claude in ai-prototype');
-  const run = tierCfg.enabled && (mode !== 'prototype' || !!productMd.trim());
+  const cadenceDue = shouldRunLayer5ForSchedule(tierCfg.schedule, mode, eventName, typeof now === 'function' ? now() : now);
+  const run = tierCfg.enabled && cadenceDue && (mode !== 'prototype' || !!productMd.trim());
 
   await writeOut(claudeMdOut, claudeMd, writeFileImpl, mkdirImpl);
   await writeOut(productMdOut, productMd, writeFileImpl, mkdirImpl);
@@ -651,6 +669,7 @@ export async function runPrepare(options = {}) {
   }
   return {
     run,
+    cadenceDue,
     tierConfig: tierCfg,
     contract,
     securityPaths,
@@ -940,6 +959,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     const event = eventPath ? JSON.parse((await readOptional(eventPath, readFileImpl)) ?? 'null') : null;
     const res = await runPrepare({
       ...deps, tier: values.tier, mode: values.mode, runtime: values.runtime, repo, workspace, event,
+      eventName: env.GITHUB_EVENT_NAME ?? null,
       overrides: { typecheck_cmd: values['typecheck-cmd'], test_cmd: values['test-cmd'] },
       claudeMdSource: values['claude-md-source'] || null, productMdSource: values['product-md-source'] || null,
       claudeMdOut: values['claude-md'], productMdOut: values['product-md'], problemOut: values.problem, promptOut: values['prompt-out'],

@@ -64,7 +64,12 @@ coverage_output: coverage/coverage-summary.json   # Node: istanbul json-summary 
 
 ## 3. Test File Conventions & Gate 2 Regex
 
-Layer 2 (Nightly Tests) **Gate 2** rejects the entire change if even **one** changed or added file
+> **Gate numbering:** this test-files-only check is **Gate 1** in `layer2-nightly-tests.yml` and the
+> `repo-autopilot` README (Gate 1 test files only → Gate 2 typecheck + full suite → Gate 3 two
+> consecutive runs → Gate 4 strict coverage gain). Legacy spec notes, and this section's heading,
+> call the same check "Gate 2"; both names refer to the `test_file_regex` allow-list.
+
+Layer 2 (Nightly Tests) **Gate 1** (test files only) rejects the entire change if even **one** changed or added file
 does not match `test_file_regex` (matched against repo-relative POSIX paths). A workflow input
 may override this value.
 

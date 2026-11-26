@@ -48,6 +48,8 @@ on:
         required: true
       COST_WEBHOOK_URL:
         required: false
+      COST_WEBHOOK_TOKEN:
+        required: false
       AUTOPILOT_PAT:
         required: false
 
@@ -189,13 +191,21 @@ jobs:
             --problem /tmp/ai-work/problem.md \
             --prompt-out /tmp/ai-work/claude-fix-prompt.md
 
+      # Runner isolation: child install/typecheck/test code runs with the workflow-command files pointed at
+      # /dev/null and without any token/API key, so it cannot poison $GITHUB_ENV / $GITHUB_PATH for the
+      # later verify and PR-publishing steps.
       - name: Install dependencies
         if: steps.cfg.outputs.run == 'true' && steps.cfg.outputs.install_cmd != ''
         env:
           INSTALL_CMD: ${{ steps.cfg.outputs.install_cmd }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+          GITHUB_OUTPUT: /dev/null
+          GITHUB_STATE: /dev/null
         run: |
           set -euo pipefail
-          bash -euo pipefail -c "$INSTALL_CMD"
+          CHILD_ENV=(env -u GITHUB_TOKEN -u GH_TOKEN -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u COST_WEBHOOK_URL -u COST_WEBHOOK_TOKEN -u AUTOPILOT_PAT -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV=/dev/null GITHUB_PATH=/dev/null GITHUB_OUTPUT=/dev/null GITHUB_STATE=/dev/null)
+          "${CHILD_ENV[@]}" bash -euo pipefail -c "$INSTALL_CMD"
           if [ -n "$(git status --porcelain -uall)" ]; then
             git status --porcelain -uall
             echo "::error::Working tree is dirty after install; add generated artifacts to .gitignore so the gate can isolate AI changes."
@@ -215,6 +225,11 @@ jobs:
           CLAUDE_MAX_TURNS: ${{ steps.cfg.outputs.claude_max_turns }}
           CLAUDE_MAX_BUDGET_USD: ${{ steps.cfg.outputs.claude_max_budget_usd }}
           CLAUDE_ALLOWED_TOOLS: ${{ steps.cfg.outputs.claude_allowed_tools }}
+          # Claude's Bash runs child test commands: workflow-command files are disabled for this step.
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+          GITHUB_OUTPUT: /dev/null
+          GITHUB_STATE: /dev/null
         run: |
           set -euo pipefail
           case ",$CLAUDE_ALLOWED_TOOLS," in
@@ -263,9 +278,10 @@ jobs:
           TEST_CMD: ${{ steps.cfg.outputs.test_cmd }}
         run: |
           set -uo pipefail
+          CHILD_ENV=(env -u GITHUB_TOKEN -u GH_TOKEN -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u COST_WEBHOOK_URL -u COST_WEBHOOK_TOKEN -u AUTOPILOT_PAT -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV=/dev/null GITHUB_PATH=/dev/null GITHUB_OUTPUT=/dev/null GITHUB_STATE=/dev/null)
           PASSED=true
-          if [ -n "$TYPECHECK_CMD" ]; then bash -euo pipefail -c "$TYPECHECK_CMD" || PASSED=false; fi
-          if [ "$PASSED" = "true" ]; then bash -euo pipefail -c "$TEST_CMD" || PASSED=false; fi
+          if [ -n "$TYPECHECK_CMD" ]; then "${CHILD_ENV[@]}" bash -euo pipefail -c "$TYPECHECK_CMD" || PASSED=false; fi
+          if [ "$PASSED" = "true" ]; then "${CHILD_ENV[@]}" bash -euo pipefail -c "$TEST_CMD" || PASSED=false; fi
           echo "passed=${PASSED}" >> "$GITHUB_OUTPUT"
           echo "Child typecheck + full test suite passed: ${PASSED}"
 
@@ -385,6 +401,7 @@ jobs:
         if: always()
         env:
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+          COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
           CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
           CFG_RUN: ${{ steps.cfg.outputs.run }}
         run: |

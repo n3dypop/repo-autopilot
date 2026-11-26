@@ -7,7 +7,7 @@
 # Called from child repos via templates/child-workflows/ai-qa-events.yml (`pull_request` only;
 # never the privileged target-branch PR trigger). The engine is fetched (pinned to job.workflow_sha) to
 # /tmp/repo-autopilot and all scratch files live in /tmp/ai-work — nothing is written inside
-# $GITHUB_WORKSPACE. Claude gets only a read-only diff copy in /tmp/ai-prompt (never /tmp/ai-work) and
+# $GITHUB_WORKSPACE. Claude gets only a read-only diff copy in /tmp/ai-work/prompt (never the rest of /tmp/ai-work) and
 # runs with --setting-sources user so the PR's own .claude/ settings and hooks are never loaded.
 
 name: Layer 1 - AI Dual PR Review
@@ -39,6 +39,8 @@ on:
       OPENAI_API_KEY:
         required: true
       COST_WEBHOOK_URL:
+        required: false
+      COST_WEBHOOK_TOKEN:
         required: false
       AUTOPILOT_PAT:
         required: false
@@ -123,12 +125,13 @@ jobs:
         if: steps.ctx.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          rm -rf /tmp/ai-work /tmp/ai-prompt
-          mkdir -p /tmp/ai-work /tmp/ai-prompt
+          rm -rf /tmp/ai-work
+          mkdir -p /tmp/ai-work/prompt
           git diff --no-color "${BASE_SHA}...${HEAD_SHA}" > /tmp/ai-work/pr.diff
-          # Claude only sees a read-only copy of the diff; /tmp/ai-work (audit inputs/outputs) stays outside its dirs.
-          cp -- /tmp/ai-work/pr.diff /tmp/ai-prompt/pr.diff
-          chmod -R a-w /tmp/ai-prompt
+          # Claude only sees a read-only copy of the diff in /tmp/ai-work/prompt; the rest of /tmp/ai-work
+          # (audit inputs/outputs) stays outside its directories.
+          cp -- /tmp/ai-work/pr.diff /tmp/ai-work/prompt/pr.diff
+          chmod -R a-w /tmp/ai-work/prompt
           DEEP_AUDIT=false
           if [ "$DEEP_AUDIT_LABEL" = "true" ]; then DEEP_AUDIT=true; fi
           export DEEP_AUDIT
@@ -143,7 +146,7 @@ jobs:
           " >> "$GITHUB_OUTPUT"
           {
             cat /tmp/repo-autopilot/prompts/layer1-claude-explore.md
-            printf '\n\n## Run Context\n\n- Repository: %s\n- Pull request: #%s\n- Runtime: %s\n- Tier: %s (deep-audit: %s)\n- PR diff file (read-only): /tmp/ai-prompt/pr.diff\n' \
+            printf '\n\n## Run Context\n\n- Repository: %s\n- Pull request: #%s\n- Runtime: %s\n- Tier: %s (deep-audit: %s)\n- PR diff file (read-only): /tmp/ai-work/prompt/pr.diff\n' \
               "$GITHUB_REPOSITORY" "$PR_NUMBER" "$RUNTIME" "$REPO_TIER" "$DEEP_AUDIT"
           } > /tmp/ai-work/claude-prompt.md
 
@@ -171,7 +174,7 @@ jobs:
             --model "$CLAUDE_MODEL" \
             --max-turns "$CLAUDE_MAX_TURNS" \
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
-            --add-dir /tmp/ai-prompt \
+            --add-dir /tmp/ai-work/prompt \
             --tools "Read,Grep,Glob,Bash" \
             --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
@@ -204,6 +207,7 @@ jobs:
         if: always() && steps.ctx.outputs.skip != 'true'
         env:
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+          COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
           CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
         run: |
           if [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]; then

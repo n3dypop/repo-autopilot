@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Zero-dependency static validator for the repo-autopilot repository.
 // Usage: node scripts/validate-repo.mjs [rootDir]
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -745,11 +745,82 @@ async function listDir(dir) {
   }
 }
 
+/** SPEC §1 release inventory: every file the shipped engine must contain (repo-relative, POSIX). */
+export const REQUIRED_RELEASE_FILES = Object.freeze([
+  '.github/workflows/layer1-pr-review.yml',
+  '.github/workflows/layer2-nightly-tests.yml',
+  '.github/workflows/layer3-weekly-audit.yml',
+  '.github/workflows/layer4-label-fix.yml',
+  '.github/workflows/layer5-product-evolve.yml',
+  '.github/workflows/layer5-prototype.yml',
+  '.github/workflows/monthly-cost-report.yml',
+  '.github/workflows/self-test.yml',
+  'config/pricing.json',
+  'config/tiers.json',
+  'prompts/layer1-claude-explore.md',
+  'prompts/layer1-openai-audit.md',
+  'prompts/layer2-openai-select.md',
+  'prompts/layer2-claude-test.md',
+  'prompts/layer3-openai-audit.md',
+  'prompts/layer3-claude-sync.md',
+  'prompts/layer4-claude-fix.md',
+  'prompts/layer4-openai-verify.md',
+  'prompts/layer5-ux-friction.md',
+  'prompts/layer5-pm-ideation.md',
+  'prompts/layer5-prototype.md',
+  'schemas/layer1-claude-review.schema.json',
+  'schemas/layer1-openai-audit.schema.json',
+  'schemas/layer2-coverage-targets.schema.json',
+  'schemas/layer3-weekly-audit.schema.json',
+  'schemas/layer4-verify.schema.json',
+  'schemas/layer5-product-proposals.schema.json',
+  'scripts/lib/openai-client.mjs',
+  'scripts/lib/cost-tracker.mjs',
+  'scripts/lib/coverage-parser.mjs',
+  'scripts/lib/github-comment.mjs',
+  'scripts/run-layer1-audit.mjs',
+  'scripts/select-coverage-targets.mjs',
+  'scripts/check-coverage-gain.mjs',
+  'scripts/run-layer3-audit.mjs',
+  'scripts/run-layer4-verify.mjs',
+  'scripts/run-layer5-product.mjs',
+  'scripts/run-monthly-cost-report.mjs',
+  'scripts/validate-repo.mjs',
+  'templates/CLAUDE.md',
+  'templates/PRODUCT.md',
+  'templates/child-workflows/ai-qa-events.yml',
+  'templates/child-workflows/ai-qa-schedules.yml',
+  'README.md',
+  'docs/gcp-cost-collector.md',
+]);
+
+/** Report every missing release file. `statImpl` is injectable for tests. */
+export async function checkReleaseInventory(rootDir, { files = REQUIRED_RELEASE_FILES, statImpl = stat } = {}) {
+  const errors = [];
+  for (const rel of files) {
+    try {
+      const st = await statImpl(path.join(rootDir, ...rel.split('/')));
+      if (!st.isFile()) errors.push(`release inventory: ${rel} is not a regular file`);
+    } catch {
+      errors.push(`release inventory: missing required file ${rel}`);
+    }
+  }
+  return errors;
+}
+
 /**
  * @returns {Promise<{ok: boolean, errors: string[]}>}
  */
 export async function validateRepo(rootDir) {
   const errors = [];
+  // Only the real repository root carries .agents/SPEC.md; synthetic temp-dir fixtures skip the inventory.
+  let isRealRoot = false;
+  try {
+    isRealRoot = (await stat(path.join(rootDir, '.agents', 'SPEC.md'))).isFile();
+  } catch {
+    isRealRoot = false;
+  }
+  if (isRealRoot) errors.push(...(await checkReleaseInventory(rootDir)));
   const pkg = await readJson(path.join(rootDir, 'package.json'), errors, 'package.json');
   if (pkg !== undefined) errors.push(...validatePackageJson(pkg));
   const pricing = await readJson(path.join(rootDir, 'config', 'pricing.json'), errors, 'config/pricing.json');

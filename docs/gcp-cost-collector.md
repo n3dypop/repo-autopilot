@@ -17,28 +17,35 @@ read by [`scripts/run-monthly-cost-report.mjs`](../scripts/run-monthly-cost-repo
 
 ## 1. API Contract (must match the engine exactly)
 
-`COST_WEBHOOK_URL` is the **service base URL plus the auth key**. Store it as a GitHub secret.
+`COST_WEBHOOK_URL` is the **ingest URL with no credentials in it**. The shared token is a separate
+secret, `COST_WEBHOOK_TOKEN`, and always travels in the `Authorization: Bearer` header. Store both as
+GitHub secrets.
 
 ```text
-COST_WEBHOOK_URL   = https://SERVICE_HOST/?key=COLLECTOR_TOKEN
+COST_WEBHOOK_URL   = https://SERVICE_HOST/ingest
 COST_WEBHOOK_TOKEN = COLLECTOR_TOKEN
 ```
 
-The engine makes two kinds of request to that URL.
+Cloud Run records each request URL, including its query string, in Cloud Logging. A token in the
+URL would therefore be readable by anyone with log access. The engine never sends one:
+`cost-tracker.mjs` and `run-monthly-cost-report.mjs` both strip `?key=` / `?token=` query
+parameters before sending, and the collector ignores them.
 
-**1. Ingest.** `cost-tracker.mjs` POSTs to `COST_WEBHOOK_URL` exactly as given.
-- The path is `/` for the URL above. The collector also accepts `POST /ingest`.
-- The only header is `Content-Type: application/json`. The tracker sends **no `Authorization`
-  header**, so for ingest the shared key must travel in the URL (`?key=`).
-- The request times out after 10 s. Any failure is a non-fatal `::warning::`.
+The engine makes two kinds of request.
 
-**2. Summary.** `run-monthly-cost-report.mjs` sends `GET <COST_WEBHOOK_URL>/summary?month=YYYY-MM`.
-- `buildSummaryUrl` appends `/summary` to the path. It keeps the existing query (`key`) and sets
-  `month`.
-- It also sends `Authorization: Bearer <COST_WEBHOOK_TOKEN>` when that secret is set.
+**1. Ingest.** `cost-tracker.mjs` POSTs to `COST_WEBHOOK_URL` (`POST /ingest`; `POST /` is also accepted).
+- Headers: `Content-Type: application/json` and `Authorization: Bearer <COST_WEBHOOK_TOKEN>`.
+- The request times out after 10 s. Any failure is a non-fatal `::warning::`, and the token is
+  redacted from the warning.
 
-The collector accepts the token from **either** the `Authorization: Bearer` header **or** the `key`
-query parameter. It compares tokens in constant time.
+**2. Summary.** `run-monthly-cost-report.mjs` sends `GET /summary?month=YYYY-MM`.
+- `buildSummaryUrl` replaces a trailing `/ingest` with `/summary` (or appends `/summary`), drops
+  credential query parameters, and sets `month`.
+- It authenticates only with `Authorization: Bearer <COST_WEBHOOK_TOKEN>`.
+
+The collector accepts the token **only** from the `Authorization: Bearer` header and compares it in
+constant time. If you previously deployed a `?key=` URL, rotate the token (section 8): it is
+already in your request logs.
 
 ### 1.1 Ingest payload (`schema_version: 1`)
 
@@ -53,6 +60,7 @@ This is the exact body that `recordWorkflowCost()` sends:
   "layer": "layer1",
   "tier": "S",
   "run_id": "1234567890",
+  "run_attempt": "1",
   "claude": { "model": "sonnet", "usd": 0.4213 },
   "openai": [
     {
@@ -60,22 +68,34 @@ This is the exact body that `recordWorkflowCost()` sends:
       "input_tokens": 52000,
       "cached_tokens": 12000,
       "output_tokens": 4100,
-      "usd": 0.0915
+      "usd": 0.0925
     }
   ],
-  "openai_usd": 0.0915,
-  "total_usd": 0.5128
+  "openai_usd": 0.0925,
+  "total_usd": 0.5138
 }
+```
+
+The OpenAI amount follows `config/pricing.json` for `gpt-6.2-sol` (uncached input `$1.25/1M`,
+cached input `$0.125/1M`, output `$10.00/1M`):
+
+```text
+uncached input  (52,000 − 12,000) × $1.25 / 1M  = $0.0500
+cached input     12,000           × $0.125 / 1M = $0.0015
+output            4,100           × $10.00 / 1M = $0.0410
+openai_usd                                       = $0.0925
+total_usd        0.4213 + 0.0925                 = $0.5138
 ```
 
 | Field | Type | Notes |
 |---|---|---|
 | `schema_version` | number | Always `1`. The collector rejects anything else. |
 | `timestamp` | string | ISO-8601 UTC. Its `YYYY-MM` prefix becomes the stored `month`. |
-| `repository` | string \| null | `GITHUB_REPOSITORY` (`owner/repo`). |
-| `layer` | string \| null | `layer1` … `layer5`. |
-| `tier` | string \| null | `S`, `A` or `B`. |
-| `run_id` | string \| null | `GITHUB_RUN_ID`. |
+| `repository` | string | `GITHUB_REPOSITORY` (`owner/repo`). Required; the collector rejects `null`. |
+| `layer` | string | `layer1` … `layer5`. Required; the collector rejects `null`. |
+| `tier` | string \| null | `S`, `A` or `B`. `null` is accepted. |
+| `run_id` | string | `GITHUB_RUN_ID`. Required for idempotent storage; the collector rejects `null`. |
+| `run_attempt` | string | `GITHUB_RUN_ATTEMPT`, default `"1"`. Each re-run attempt is stored separately. |
 | `claude` | object | `{ model: string \| null, usd: number }`. `model` is `null` when Claude did not run. |
 | `openai` | array | One `{ model, input_tokens, cached_tokens, output_tokens, usd }` per Responses API call. May be `[]`. |
 | `openai_usd` | number | Sum of `openai[].usd`. |
@@ -84,11 +104,12 @@ This is the exact body that `recordWorkflowCost()` sends:
 **Idempotency:** each record is stored under this document ID:
 
 ```js
-`${repository.replace('/', '__')}_${run_id}_${layer}`
+`${repoSlug}_${run_id}_${attempt}_${layer}`   // repoSlug = repository.replace('/', '__'), attempt = run_attempt ?? '1'
 ```
 
-Writes use `set()` (overwrite). A webhook retry or a GitHub "Re-run jobs" of the same run therefore
-replaces the earlier record instead of counting it twice.
+Writes use `set()` (overwrite). A webhook delivery retry of the same attempt therefore replaces the
+earlier record instead of counting it twice. A GitHub "Re-run jobs" has a new `run_attempt`, is
+billed again, and is stored as a separate record.
 
 ### 1.2 Summary response (`GET /summary?month=YYYY-MM`)
 
@@ -225,6 +246,7 @@ const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const ISO_RE = /^\d{4}-(0[1-9]|1[0-2])-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const RUN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const ATTEMPT_RE = /^[1-9]\d{0,5}$/;
 
 if (!TOKEN) {
   console.error('COLLECTOR_TOKEN is required; refusing to start an unauthenticated collector.');
@@ -242,11 +264,12 @@ class HttpError extends Error {
 
 const sha256 = (value) => crypto.createHash('sha256').update(String(value), 'utf8').digest();
 
-/** Constant-time check of `Authorization: Bearer <t>` or `?key=<t>` (equal-length digests). */
-function isAuthorized(req, url) {
+/** Constant-time check of `Authorization: Bearer <t>` (equal-length digests). Query strings are never read. */
+function isAuthorized(req) {
   const header = req.headers.authorization || '';
-  const presented = header.startsWith('Bearer ') ? header.slice(7).trim() : url.searchParams.get('key') || '';
-  return crypto.timingSafeEqual(sha256(presented), sha256(TOKEN));
+  if (!header.startsWith('Bearer ')) return false;
+  const presented = header.slice(7).trim();
+  return presented.length > 0 && crypto.timingSafeEqual(sha256(presented), sha256(TOKEN));
 }
 
 const roundUsd = (n) => Math.round(n * 1e6) / 1e6;
@@ -279,6 +302,8 @@ function toRecord(p) {
   if (p.tier !== null && !TIERS.has(p.tier)) throw new HttpError(400, 'tier must be S, A, B or null');
   const runId = p.run_id === null || p.run_id === undefined ? '' : String(p.run_id);
   if (!RUN_ID_RE.test(runId)) throw new HttpError(400, 'run_id is required for idempotent storage');
+  const attempt = p.run_attempt === null || p.run_attempt === undefined ? '1' : String(p.run_attempt);
+  if (!ATTEMPT_RE.test(attempt)) throw new HttpError(400, 'run_attempt must be a positive integer');
   if (p.claude === null || typeof p.claude !== 'object') throw new HttpError(400, 'claude must be an object');
   if (!Array.isArray(p.openai) || p.openai.length > 50) throw new HttpError(400, 'openai must be an array (<= 50 calls)');
 
@@ -294,8 +319,9 @@ function toRecord(p) {
   });
   const claudeUsd = usd(p.claude.usd, 'claude.usd');
   const openaiUsd = usd(p.openai_usd, 'openai_usd');
+  const repoSlug = p.repository.replace('/', '__');
   return {
-    id: `${p.repository.replace('/', '__')}_${runId}_${p.layer}`,
+    id: `${repoSlug}_${runId}_${attempt}_${p.layer}`,
     doc: {
       schema_version: 1,
       timestamp: p.timestamp,
@@ -304,6 +330,7 @@ function toRecord(p) {
       layer: p.layer,
       tier: p.tier,
       run_id: runId,
+      run_attempt: attempt,
       claude: { model: optionalModel(p.claude.model, 'claude.model'), usd: claudeUsd },
       openai,
       openai_usd: openaiUsd,
@@ -370,7 +397,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   try {
     if (req.method === 'GET' && url.pathname === '/healthz') return send(res, 200, { ok: true });
-    if (!isAuthorized(req, url)) throw new HttpError(401, 'unauthorized');
+    if (!isAuthorized(req)) throw new HttpError(401, 'unauthorized');
 
     if (req.method === 'POST' && (url.pathname === '/' || url.pathname === '/ingest')) {
       const { id, doc } = toRecord(await readJson(req));
@@ -385,7 +412,7 @@ const server = http.createServer(async (req, res) => {
     throw new HttpError(404, 'not found');
   } catch (err) {
     const status = err instanceof HttpError ? err.status : 500;
-    if (status === 500) console.error(err); // never log request URLs: they carry the key
+    if (status === 500) console.error(err); // never log request URLs or headers
     return send(res, status, { error: status === 500 ? 'internal error' : err.message });
   }
 });
@@ -398,13 +425,14 @@ Design notes:
 - **Constant-time auth.** Both the presented token and the expected token are SHA-256 hashed before
   `crypto.timingSafeEqual`. This keeps the buffers the same length, so the comparison leaks neither
   the token's content nor its length.
-- **Idempotency.** The document ID is `${repository.replace('/', '__')}_${run_id}_${layer}`, written
-  with `set()`.
+- **Idempotency.** The document ID is `${repoSlug}_${run_id}_${attempt}_${layer}`, written with
+  `set()`. Delivery retries of one attempt overwrite; re-run attempts are stored separately.
 - **Strict validation.** Payloads are checked for `schema_version: 1`, `owner/repo` format, known
-  layers and tiers, finite non-negative USD values, a 64 KiB body cap, and at most 50 OpenAI calls.
-- **No secrets in logs.** Request URLs carry `?key=`, so the service never logs them. Cloud Run's
-  own request logs do record the full URL in your project's Cloud Logging. Restrict who has
-  `roles/logging.viewer`, or rotate the token (section 8) if those logs are shared.
+  layers and tiers, a positive `run_attempt`, finite non-negative USD values, a 64 KiB body cap,
+  and at most 50 OpenAI calls.
+- **No secrets in logs.** The token is accepted only in the `Authorization` header. Cloud Run's
+  request logs record the full URL, but never request headers, so the token never reaches Cloud
+  Logging. The service itself never logs URLs or headers.
 
 ---
 
@@ -443,14 +471,14 @@ CMD ["node", "index.mjs"]
 
 ```bash
 curl -sS "${SERVICE_URL}/healthz"
-curl -sS -X POST "${SERVICE_URL}/?key=${COLLECTOR_TOKEN}" -H 'Content-Type: application/json' \
-  -d '{"schema_version":1,"timestamp":"2026-11-26T00:00:00.000Z","repository":"owner/smoke-test","layer":"layer1","tier":"S","run_id":"1","claude":{"model":"sonnet","usd":0.01},"openai":[],"openai_usd":0,"total_usd":0.01}'
+curl -sS -X POST "${SERVICE_URL}/ingest" -H "Authorization: Bearer ${COLLECTOR_TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"schema_version":1,"timestamp":"2026-11-26T00:00:00.000Z","repository":"owner/smoke-test","layer":"layer1","tier":"S","run_id":"1","run_attempt":"1","claude":{"model":"sonnet","usd":0.01},"openai":[],"openai_usd":0,"total_usd":0.01}'
 curl -sS -H "Authorization: Bearer ${COLLECTOR_TOKEN}" "${SERVICE_URL}/summary?month=2026-11"
 curl -sS -o /dev/null -w '%{http_code}\n' "${SERVICE_URL}/summary?month=2026-11"   # expect 401
 ```
 
 Running the POST twice must leave `record_count` unchanged, because the write is idempotent.
-Afterwards, delete the smoke-test document `owner__smoke-test_1_layer1` in the Firestore console.
+Afterwards, delete the smoke-test document `owner__smoke-test_1_1_layer1` in the Firestore console.
 
 ### Register the GitHub secrets
 
@@ -458,12 +486,12 @@ Set these in each child repository, or once as organization secrets. Also set th
 repository that runs `monthly-cost-report.yml`:
 
 ```bash
-gh secret set COST_WEBHOOK_URL   --body "${SERVICE_URL}/?key=${COLLECTOR_TOKEN}"
+gh secret set COST_WEBHOOK_URL   --body "${SERVICE_URL}/ingest"
 gh secret set COST_WEBHOOK_TOKEN --body "${COLLECTOR_TOKEN}"
 ```
 
-Use `${SERVICE_URL}/?key=...`, which is the root path. `run-monthly-cost-report.mjs` then resolves
-the summary URL to `${SERVICE_URL}/summary?key=...&month=YYYY-MM`.
+`run-monthly-cost-report.mjs` resolves the summary URL to `${SERVICE_URL}/summary?month=YYYY-MM`.
+Both requests carry the token only in `Authorization: Bearer`.
 
 ---
 
@@ -522,7 +550,7 @@ COLLECTOR_TOKEN="$(openssl rand -hex 32)"
 printf '%s' "$COLLECTOR_TOKEN" | gcloud secrets versions add autopilot-cost-collector-token --data-file=-
 gcloud run services update "$SERVICE" --region="$REGION" \
   --set-secrets="COLLECTOR_TOKEN=autopilot-cost-collector-token:latest"
-gh secret set COST_WEBHOOK_URL   --body "${SERVICE_URL}/?key=${COLLECTOR_TOKEN}"
+gh secret set COST_WEBHOOK_URL   --body "${SERVICE_URL}/ingest"
 gh secret set COST_WEBHOOK_TOKEN --body "${COLLECTOR_TOKEN}"
 ```
 

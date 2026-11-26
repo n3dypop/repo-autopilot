@@ -182,13 +182,15 @@ describe('layer1-pr-review.yml', () => {
     assert.doesNotMatch(yml, /YOUR_ORG_OR_USER/);
     for (const flag of ['--permission-mode dontAsk', '--setting-sources user', '--no-session-persistence', '--output-format json', '--max-turns', '--max-budget-usd',
       '--json-schema "$(cat /tmp/repo-autopilot/schemas/layer1-claude-review.schema.json)"',
-      '--add-dir /tmp/ai-prompt', '--tools "Read,Grep,Glob,Bash"',
+      '--add-dir /tmp/ai-work/prompt', '--tools "Read,Grep,Glob,Bash"',
       '--allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)"', '< /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json']) {
       assert.ok(yml.includes(flag), `missing ${flag}`);
     }
-    // Claude never gets /tmp/ai-work; it sees only a read-only diff copy.
-    assert.doesNotMatch(yml, /--add-dir\s+\/tmp\/ai-work\b/);
-    assert.match(yml, /cp -- \/tmp\/ai-work\/pr\.diff \/tmp\/ai-prompt\/pr\.diff\n\s+chmod -R a-w \/tmp\/ai-prompt/);
+    // Claude never gets /tmp/ai-work itself; it sees only a read-only diff copy in /tmp/ai-work/prompt.
+    assert.doesNotMatch(yml, /--add-dir\s+\/tmp\/ai-work(?!\/prompt\b)/);
+    assert.doesNotMatch(yml, /\/tmp\/ai-prompt/, 'all scratch paths must live under /tmp/ai-work');
+    assert.match(yml, /mkdir -p \/tmp\/ai-work\/prompt/);
+    assert.match(yml, /cp -- \/tmp\/ai-work\/pr\.diff \/tmp\/ai-work\/prompt\/pr\.diff\n\s+chmod -R a-w \/tmp\/ai-work\/prompt/);
     assert.doesNotMatch(yml, /Bash\(git (commit|push|add|checkout|reset)/);
     assert.match(yml, /node \/tmp\/repo-autopilot\/scripts\/run-layer1-audit\.mjs/);
     assert.match(yml, /if: always\(\)[^\n]*\n[\s\S]*?node \/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs[\s\S]*?--layer layer1[\s\S]*?--claude-json \/tmp\/ai-work\/claude-raw\.json[\s\S]*?--openai-usage-json \/tmp\/ai-work\/openai-usage\.json/);

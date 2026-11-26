@@ -138,7 +138,7 @@ describe('schema, prompts & workflow', () => {
     for (const k of callerWith) assert.ok(inputs.has(k), `caller passes "${k}" which must be a declared input`);
     for (const k of ['repo_tier', 'runtime', 'typecheck_cmd', 'test_cmd', 'autopilot_ref']) assert.ok(inputs.has(k), k);
     const secrets = [...keyed(dig(parseYamlTree(yml), 'on', 'workflow_call', 'secrets')).keys()].sort();
-    assert.deepEqual(secrets, ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
+    assert.deepEqual(secrets, ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_TOKEN', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
     // The caller's grant must cover every permission this reusable workflow requests.
     const callerPerms = keyed(dig(job, 'permissions'));
     for (const k of ['contents', 'issues', 'pull-requests']) assert.equal(callerPerms.get(k)?.value, 'write', k);

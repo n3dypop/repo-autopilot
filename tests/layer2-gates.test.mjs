@@ -129,7 +129,7 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.match(yml, /--mode coverage-gain/);
     assert.match(yml, /--mode files-only [^\n]*--manifest-out "\$MANIFEST"/);
     assert.match(yml, /--manifest-in "\$MANIFEST"/);
-    assert.match(yml, /rm -f -- "\$COVERAGE_FILE" \/tmp\/ai-work\/coverage-after\.json\n\s+bash -euo pipefail -c "\$COVERAGE_CMD"/);
+    assert.match(yml, /rm -f -- "\$COVERAGE_FILE" \/tmp\/ai-work\/coverage-after\.json\n\s+"\$\{CHILD_ENV\[@\]\}" bash -euo pipefail -c "\$COVERAGE_CMD"/);
     assert.match(yml, /cp -- "\$COVERAGE_FILE" \/tmp\/ai-work\/coverage-after\.json \|\| discard/);
     assert.doesNotMatch(yml, /git clean -fd\n/);
     const discards = yml.match(/git restore --staged --worktree \. && git clean -fdx -e node_modules -e \.venv\n\s+if \[ -n "\$\(git status --porcelain -uall\)" \]/g) ?? [];
@@ -159,7 +159,7 @@ describe('layer2 schema, prompts and workflow', () => {
       if (keyed(node).get('required')?.value === 'true') assert.ok(passed.includes(name), `caller must pass required input ${name}`);
     }
     const secrets = keyed(dig(callee, 'on', 'workflow_call', 'secrets'));
-    assert.deepEqual([...secrets.keys()].sort(), ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
+    assert.deepEqual([...secrets.keys()].sort(), ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_TOKEN', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
     assert.equal(keyed(callerJob).get('secrets').value, 'inherit');
     const callerPerms = keyed(dig(callerJob, 'permissions'));
     for (const [scope, node] of keyed(dig(callee, 'permissions'))) {

@@ -111,7 +111,7 @@ describe('schema & workflow', () => {
     }
     assert.ok(inputs.has('autopilot_ref'));
     const secrets = keyed(dig(called, 'on', 'workflow_call', 'secrets'));
-    assert.deepEqual([...secrets.keys()].sort(), ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
+    assert.deepEqual([...secrets.keys()].sort(), ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_TOKEN', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
     const callerPerms = keyed(dig(job, 'permissions'));
     for (const [k, node] of keyed(dig(called, 'permissions'))) {
       assert.equal(callerPerms.get(k)?.value, node.value, `caller must grant ${k}: ${node.value}`);
@@ -281,10 +281,28 @@ describe('context & CLI', () => {
 
   test('buildAuditContext uses injected git + fs', async () => {
     const execImpl = async (_c, args) => (args[0] === 'ls-files' ? 'README.md\0src/auth/a.ts\0.env\0' : 'abc123 2026-11-20 fix login');
-    const ctx = await buildAuditContext({ cwd: '/w', repo: 'acme/app', tier: 'S', execImpl, readFileImpl: async (p) => `content of ${path.basename(p)}` });
+    const ctx = await buildAuditContext({
+      cwd: '/w', repo: 'acme/app', tier: 'S', execImpl,
+      readFileImpl: async (p) => `content of ${path.basename(p)}`,
+      lstatImpl: async () => ({ isSymbolicLink: () => false, isFile: () => true }),
+      realpathImpl: async (p) => path.resolve(p),
+    });
     assert.deepEqual(ctx.includedFiles, ['README.md', 'src/auth/a.ts']);
     assert.match(ctx.input, /fix login/);
     assert.doesNotMatch(ctx.input, /content of \.env/);
+  });
+
+  test('buildAuditContext rejects tracked symlinks and paths resolving outside the workspace', async () => {
+    const execImpl = async (_c, args) => (args[0] === 'ls-files' ? 'README.md\0docs/link.md\0src/auth/escape.ts\0' : '');
+    const reads = [];
+    const ctx = await buildAuditContext({
+      cwd: '/w', repo: 'acme/app', tier: 'S', execImpl,
+      readFileImpl: async (p) => { reads.push(path.basename(p)); return `content of ${path.basename(p)}`; },
+      lstatImpl: async (p) => ({ isSymbolicLink: () => p.endsWith('link.md'), isFile: () => !p.endsWith('link.md') }),
+      realpathImpl: async (p) => (p.endsWith('escape.ts') ? path.resolve('/etc/passwd') : path.resolve(p)),
+    });
+    assert.deepEqual(ctx.includedFiles, ['README.md']);
+    assert.deepEqual(reads, ['README.md']);
   });
 
   test('CLI --dry-run (synthetic + mocked) writes outputs without API keys', async () => {

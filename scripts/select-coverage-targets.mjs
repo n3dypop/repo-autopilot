@@ -201,6 +201,23 @@ export function shouldSkipForOpenNightlyPrs(openPrCount, limit = OPEN_PR_LIMIT) 
   return n >= limit;
 }
 
+/** UTC weekdays (Mon/Wed/Fri) on which a `3x_weekly` (Tier A) Layer 2 schedule runs. */
+export const LAYER2_3X_WEEKLY_UTC_DAYS = Object.freeze([1, 3, 5]);
+
+/**
+ * Tier cadence gate for the Layer 2 caller, whose cron fires nightly for every tier.
+ * - `workflow_dispatch` (and any non-`schedule` event) always runs.
+ * - `daily` (or no cadence configured) always runs; enablement is checked separately.
+ * - `3x_weekly` runs only on UTC Mon/Wed/Fri for `schedule` events.
+ * - Any other schedule string (unknown cadence) fails safe and does not run on `schedule`.
+ */
+export function shouldRunLayer2ForSchedule(schedule, eventName, now = new Date()) {
+  if (eventName !== 'schedule') return true;
+  if (schedule === 'daily' || schedule == null) return true;
+  if (schedule === '3x_weekly') return LAYER2_3X_WEEKLY_UTC_DAYS.includes(now.getUTCDay());
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Candidates
 // ---------------------------------------------------------------------------

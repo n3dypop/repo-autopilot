@@ -52,7 +52,9 @@ AI output never reaches a branch until deterministic checks pass. The workflow i
 checks and does the commit; the AIs never commit. Examples:
 
 - **Layer 2** applies four gates, as defined in `layer2-nightly-tests.yml`:
-  - **Gate 1:** only files matching `test_file_regex` may change, and nothing may be deleted.
+  - **Gate 1 (test files only):** only files matching `test_file_regex` may change, and nothing may
+    be deleted. Legacy spec notes and the child `CLAUDE.md` section heading call this check
+    "Gate 2"; it is the same `test_file_regex` allow-list.
   - **Gate 2:** the child's typecheck and full test suite must pass.
   - **Gate 3:** the touched tests must pass 2 consecutive runs (anti-flaky).
   - **Gate 4:** line coverage on the target files must strictly increase, with zero regressions.
@@ -68,6 +70,31 @@ Inside a child repository runner, the engine is fetched (`git fetch --depth 1`, 
 reusable workflow's own commit `job.workflow_sha`, or to `autopilot_ref` when set) **only** into
 `/tmp/repo-autopilot`. Every scratch file goes **only** to `/tmp/ai-work`. Nothing from the engine is
 ever written inside `$GITHUB_WORKSPACE`, so AI artifacts cannot leak into a commit.
+
+### Runner isolation (child code execution)
+
+Layers 2, 4 and the Layer 5 prototype run child-controlled code (`install`, `typecheck`, `test`,
+`test_single`, `coverage`) on the same runner that later verifies the change and publishes the PR.
+To stop that code from hijacking later steps:
+
+- Every child command runs through a clean env wrapper that sets `GITHUB_ENV`, `GITHUB_PATH`,
+  `GITHUB_OUTPUT` and `GITHUB_STATE` to `/dev/null`. Child code therefore cannot inject environment
+  variables, prepend a `PATH` entry or forge step outputs for the verification and PR steps.
+- The wrapper also unsets `GITHUB_TOKEN`, `GH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+  `COST_WEBHOOK_URL`, `COST_WEBHOOK_TOKEN`, `AUTOPILOT_PAT` and the Actions runtime/OIDC tokens.
+  Steps that only run child commands also set the four workflow-command variables to `/dev/null`
+  at step level.
+- The Claude step needs `ANTHROPIC_API_KEY`, so child tests that Claude runs can still read that
+  key. Its step-level workflow-command files are `/dev/null`.
+
+**Residual risk.** This is a mitigation, not a sandbox. Child code still shares the runner's
+filesystem and user with later steps. For high-assurance repositories, also do the following:
+
+- Keep the same-repository fork guards.
+- Protect `CLAUDE.md`, `PRODUCT.md` and the CI files with CODEOWNERS.
+- Review every AI Draft PR before you mark it ready.
+
+Running child commands in a separate unprivileged job or container is tracked as future hardening.
 
 ---
 
@@ -126,7 +153,11 @@ gh label create ai-weekly-audit  --color 5319E7 --description "Layer 3: weekly s
 gh label create ai-fix           --color D93F0B --description "Layer 4: request a minimal-diff AI fix" --force
 gh label create ai-prototype     --color 1D76DB --description "Layer 5: request a feature-flagged MVP Draft PR" --force
 gh label create ai-cost-report   --color FBCA04 --description "Monthly AI cost & credit report" --force
+gh label create ai-doc-sync      --color C5DEF5 --description "Layer 3: AI documentation-sync Draft PRs" --force
 ```
+
+That is 7 labels. Layer 3 auto-creates `ai-doc-sync` on its first doc-sync PR, but creating it
+up front keeps colors and descriptions consistent.
 
 Layer 5 scheduled runs (`ux-friction`, `pm-ideation`) post to **GitHub Discussions**. Enable it
 under **Settings → General → Features → Discussions**. Alternatively:
@@ -185,8 +216,8 @@ as **organization secrets** that are visible to the selected repositories.
 |---|---|---|---|
 | `ANTHROPIC_API_KEY` | **Yes** | Layers 1–5 | Claude Code (`claude -p`) authentication. |
 | `OPENAI_API_KEY` | **Yes** | Layers 1–5 | OpenAI Responses API authentication. |
-| `COST_WEBHOOK_URL` | Optional | Layers 1–5 (cost tracker), `monthly-cost-report.yml` | Cost collector base URL. Each run POSTs its cost record to it. The monthly report reads `GET <COST_WEBHOOK_URL>/summary?month=YYYY-MM`. See [`docs/gcp-cost-collector.md`](docs/gcp-cost-collector.md). |
-| `COST_WEBHOOK_TOKEN` | Optional | `monthly-cost-report.yml` | Sent as `Authorization: Bearer <token>` on the monthly summary `GET`. |
+| `COST_WEBHOOK_URL` | Optional | Layers 1–5 (cost tracker), `monthly-cost-report.yml` | Credential-free collector ingest URL, for example `COST_WEBHOOK_URL=https://SERVICE_HOST/ingest`. Each run POSTs its cost record to it. The monthly report reads `GET https://SERVICE_HOST/summary?month=YYYY-MM`. Never put a token in the query string. See [`docs/gcp-cost-collector.md`](docs/gcp-cost-collector.md). |
+| `COST_WEBHOOK_TOKEN` | Optional | Layers 1–5 (cost tracker), `monthly-cost-report.yml` | Shared collector token. It is sent only as `Authorization: Bearer <token>`, on both the `/ingest` POST and the `/summary` GET. |
 | `AUTOPILOT_PAT` | Optional | All reusable workflows | Fine-grained, Contents read-only PAT. Needed **only** when `repo-autopilot` is Private (see section 3). |
 
 ```bash
@@ -194,7 +225,7 @@ as **organization secrets** that are visible to the selected repositories.
 gh secret set ANTHROPIC_API_KEY
 gh secret set OPENAI_API_KEY
 gh secret set COST_WEBHOOK_URL      # optional
-gh secret set COST_WEBHOOK_TOKEN    # optional (repo that runs monthly-cost-report.yml)
+gh secret set COST_WEBHOOK_TOKEN    # optional (every repo that sets COST_WEBHOOK_URL)
 gh secret set AUTOPILOT_PAT         # optional (private repo-autopilot only)
 
 # Or organization-level, visible to selected repositories
@@ -206,6 +237,12 @@ It tells the monthly report which flagship repositories to prioritize in its sur
 
 Cost tracking is best-effort. A missing or failing `COST_WEBHOOK_URL` only produces a `::warning::`
 and never fails CI. The webhook URL is treated as a secret and redacted from every log message.
+Legacy `?key=` / `?token=` query credentials are stripped before any request. They are sent as a
+Bearer header instead, so they never reach Cloud Run request logs. Rotate any token that was
+previously deployed in a URL.
+
+Without a collector and without local records, the monthly report marks spend as **unknown**. It
+then recommends no surplus runs instead of assuming `$0` was spent.
 
 ---
 

@@ -22,7 +22,7 @@ const WORKFLOW_FILES = (await readdir(WORKFLOW_DIR)).filter((f) => /\.ya?ml$/.te
 const WORKFLOWS = Object.fromEntries(await Promise.all(WORKFLOW_FILES.map(async (f) => [f, await readFile(path.join(WORKFLOW_DIR, f), 'utf8')])));
 
 const REQUIRED_SECRETS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'COST_WEBHOOK_URL', 'COST_WEBHOOK_TOKEN', 'AUTOPILOT_PAT'];
-const REQUIRED_LABELS = ['deep-audit', 'ai-nightly-tests', 'ai-weekly-audit', 'ai-fix', 'ai-prototype', 'ai-cost-report'];
+const REQUIRED_LABELS = ['deep-audit', 'ai-nightly-tests', 'ai-weekly-audit', 'ai-fix', 'ai-prototype', 'ai-cost-report', 'ai-doc-sync'];
 
 /** Fenced code block that directly follows `<!-- marker -->`. */
 function blockAfterMarker(doc, marker) {
@@ -213,7 +213,9 @@ describe('README: workflows, inputs, secrets, labels', () => {
       await read('scripts/select-coverage-targets.mjs'),
       await read('scripts/run-monthly-cost-report.mjs'),
     ].join('\n');
-    for (const label of REQUIRED_LABELS) assert.ok(engineText.includes(`'${label}'`), `engine never uses label ${label}`);
+    for (const label of REQUIRED_LABELS) {
+      assert.ok(engineText.includes(`'${label}'`) || new RegExp(`_LABEL: ${label}\\b`).test(engineText), `engine never uses label ${label}`);
+    }
   });
 
   test('onboarding, access and billing guardrails are documented', () => {
@@ -307,27 +309,31 @@ describe('docs/gcp-cost-collector.md: contract alignment', () => {
     assert.throws(() => normalizeWebhookSummary({ ...example, month: '1999-01' }, example.month));
   });
 
-  test('documented COST_WEBHOOK_URL shape resolves to GET /summary with key preserved', () => {
-    assert.ok(GCP_DOC.includes('COST_WEBHOOK_URL   = https://SERVICE_HOST/?key=COLLECTOR_TOKEN'));
-    const url = new URL(buildSummaryUrl('https://collector.example.test/?key=abc', '2026-11'));
+  test('documented COST_WEBHOOK_URL is credential-free /ingest and resolves to GET /summary without key', () => {
+    assert.ok(GCP_DOC.includes('COST_WEBHOOK_URL   = https://SERVICE_HOST/ingest'));
+    const CREDENTIAL_URL = /https?:\/\/[^\s`'")>]*[?&](key|token)=/i;
+    assert.doesNotMatch(GCP_DOC, CREDENTIAL_URL, 'no URLs carrying query-string credentials anywhere in the guide');
+    assert.doesNotMatch(README, CREDENTIAL_URL, 'no URLs carrying query-string credentials in README');
+    const url = new URL(buildSummaryUrl('https://collector.example.test/ingest', '2026-11'));
     assert.equal(url.pathname, '/summary');
-    assert.equal(url.searchParams.get('key'), 'abc');
     assert.equal(url.searchParams.get('month'), '2026-11');
-    assert.ok(GCP_DOC.includes('GET <COST_WEBHOOK_URL>/summary?month=YYYY-MM'));
+    const legacy = new URL(buildSummaryUrl('https://collector.example.test/?key=abc', '2026-11'));
+    assert.equal(legacy.searchParams.get('key'), null, 'legacy ?key= is stripped');
+    assert.ok(GCP_DOC.includes('GET /summary?month=YYYY-MM'));
   });
 
-  test('cost-tracker POSTs to the URL verbatim and without Authorization (doc states this)', async () => {
+  test('cost-tracker strips ?key= from the URL and authenticates with a Bearer header (doc states this)', async () => {
     const { url, init } = await captureWebhookPayload();
-    assert.equal(url, 'https://collector.example.test/?key=abc');
-    assert.equal(init.headers.Authorization, undefined);
-    assert.match(GCP_DOC, /no `Authorization`\s+header/);
+    assert.doesNotMatch(url, /key=/);
+    assert.equal(init.headers.Authorization, 'Bearer abc');
+    assert.match(GCP_DOC, /`Authorization: Bearer <COST_WEBHOOK_TOKEN>`/);
   });
 
   test('collector source: syntax-valid ESM with timingSafeEqual, idempotent key, routes & validation', async (t) => {
     const { lang, body } = blockAfterMarker(GCP_DOC, 'collector-source');
     assert.equal(lang, 'js');
     for (const s of [
-      'crypto.timingSafeEqual', "p.repository.replace('/', '__')}_${runId}_${p.layer}", ".doc(id).set(doc)",
+      'crypto.timingSafeEqual', "${repoSlug}_${runId}_${attempt}_${p.layer}", ".doc(id).set(doc)",
       "url.pathname === '/ingest'", '/\\/summary\\/?$/', 'p.schema_version !== 1', "from '@google-cloud/firestore'",
       "where('month', '==', month)", 'anthropic_usd', 'openai_usd', 'by_repo', 'by_layer', 'MAX_BODY_BYTES',
     ]) assert.ok(body.includes(s), `collector source missing ${s}`);
@@ -371,6 +377,6 @@ describe('docs/gcp-cost-collector.md: contract alignment', () => {
     const { body: actual } = await captureWebhookPayload();
     assert.deepEqual(Object.keys(payload), Object.keys(actual));
     assert.deepEqual(Object.keys(payload.claude), Object.keys(actual.claude));
-    assert.ok(GCP_DOC.includes(`${payload.repository.replace('/', '__')}_${payload.run_id}_${payload.layer}`), 'smoke doc id');
+    assert.ok(GCP_DOC.includes(`${payload.repository.replace('/', '__')}_${payload.run_id}_${payload.run_attempt}_${payload.layer}`), 'smoke doc id');
   });
 });

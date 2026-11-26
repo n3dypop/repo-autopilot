@@ -13,7 +13,7 @@
 | `M2` | Phase 2 | Layer 1 (`layer1-pr-review.yml`) & Layer 2 (`layer2-nightly-tests.yml` + 4 gates) | `accepted` |
 | `M3` | Phase 3 | Layer 3 (`layer3-weekly-audit.yml`) & Layer 4 (`layer4-label-fix.yml`) | `accepted` |
 | `M4` | Phase 4 | Layer 5 (`layer5-product-evolve.yml`, `layer5-prototype.yml`) & `monthly-cost-report.yml` | `accepted` |
-| `M5` | Phase 5 | `README.md`, `docs/gcp-cost-collector.md`, and full release audit | `in_progress` |
+| `M5` | Phase 5 | `README.md`, `docs/gcp-cost-collector.md`, and full release audit | `accepted` |
 
 ---
 
@@ -35,11 +35,12 @@
 | `REQ-011` | 1 | `accepted` | Claude Code | Codex | `1dc1bdb` | `schemas/layer5-product-proposals.schema.json`, `prompts/layer5-*.md`, `scripts/run-layer5-product.mjs`, `.github/workflows/layer5-product-evolve.yml`, `.github/workflows/layer5-prototype.yml`, `tests/layer5-product.test.mjs` | Accepted in `M4` after `REQ-013` permission split & non-goal hardening. |
 | `REQ-012` | 1 | `accepted` | Claude Code | Codex | `1dc1bdb` | `scripts/run-monthly-cost-report.mjs`, `.github/workflows/monthly-cost-report.yml`, `tests/monthly-cost-report.test.mjs` | Accepted in `M4` after `REQ-013` collector/historical-month hardening. |
 | `REQ-013` | 2 | `accepted` | Codex | Gemini | `5204fa5` | `tests/phase4-adversarial.test.mjs` + Phase 4 fixes | Codex milestone audit + 9 adversarial tests all passing (370/370 pass). |
-| `REQ-014` | 1 | `in_review` | Claude Code | Codex | `a359b7f` | `README.md`, `docs/gcp-cost-collector.md`, `tests/docs-and-readme.test.mjs` | Operational `README.md` & GCP Cloud Run + Firestore collector guide + 26 contract tests (396/396 pass). Pending `REQ-015` release audit. |
-| `REQ-015` | 1 | `in_progress` | Codex | Gemini | `PHASE5-IMPL-HEAD` | `tests/phase5-release-audit.test.mjs` | Full-repository end-to-end release audit across all workflows, schemas, prompts, scripts, templates, and docs. |
+| `REQ-014` | 1 | `accepted` | Claude Code | Codex | `a359b7f` | `README.md`, `docs/gcp-cost-collector.md`, `tests/docs-and-readme.test.mjs` | Accepted in `M5` after `REQ-015` Bearer-auth & doc-math polish. |
+| `REQ-015` | 2 | `accepted` | Codex | Gemini | `989cca6` | `tests/phase5-release-audit.test.mjs` + release hardening | Full-repository Codex release audit + 8 release fixes & live collector round-trip test (416/416 tests pass across 80 suites). |
 
 ---
 
 ## Decision & History Log
 
-- **2026-11-25 (`REQ-000`, Rev 1):** Initialized `repo-autopilot` multi-agent workspace structure (`AGENTS.md`, `CLAUDE.md`, `.agents/SPEC.md`, `.agents/PLAYBOOK.md`, `.agents/PROJECT_PLAN.md`, `.agents/REQUESTS.md`, `.agents/env.example.json`). Pending User approval of plan and role division before committing `M0` and verifying local CLI routes for `REQ-001`.
+- **2026-11-25 (`REQ-000`, Rev 1):** Initialized `repo-autopilot` multi-agent workspace structure (`AGENTS.md`, `CLAUDE.md`, `.agents/SPEC.md`, `.agents/PLAYBOOK.md`, `.agents/PROJECT_PLAN.md`, `.agents/REQUESTS.md`, `.agents/env.example.json`).
+- **2026-11-26 (`M1`–`M5`, `REQ-001`–`REQ-015`):** Completed all 5 implementation phases via Claude Code implementation + Codex (`gpt-6.2-sol` `xhigh`) adversarial milestone & release audits. All 416 offline unit, contract, and adversarial tests pass across 80 suites with zero external npm dependencies.

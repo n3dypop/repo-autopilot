@@ -286,6 +286,44 @@ export function redactUrls(message, secretUrl = '') {
   return msg.replace(/https?:\/\/\S+/gi, '[REDACTED_URL]');
 }
 
+/** Query parameter names treated as credentials and never sent in a URL (they land in Cloud Run request logs). */
+export const CREDENTIAL_QUERY_PARAMS = Object.freeze(['key', 'token', 'access_token', 'api_key', 'apikey', 'auth']);
+
+/**
+ * Remove credential-bearing query parameters (`?key=`, `?token=`, ...) from a URL.
+ * Returns `{ url, strippedToken }` where `strippedToken` is the first removed credential
+ * value (or null). Unparseable URLs are returned unchanged.
+ */
+export function stripCredentialQuery(rawUrl) {
+  const input = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!input) return { url: '', strippedToken: null };
+  let parsed;
+  try {
+    parsed = new URL(input);
+  } catch {
+    return { url: input, strippedToken: null };
+  }
+  let strippedToken = null;
+  for (const name of [...parsed.searchParams.keys()]) {
+    if (CREDENTIAL_QUERY_PARAMS.includes(name.toLowerCase())) {
+      strippedToken ??= parsed.searchParams.get(name) || null;
+      parsed.searchParams.delete(name);
+    }
+  }
+  return { url: parsed.toString(), strippedToken };
+}
+
+/** Replace every occurrence of a secret token in a message. */
+export function redactSecret(message, secret = '') {
+  const msg = String(message ?? '');
+  if (!secret) return msg;
+  let out = msg;
+  for (const variant of new Set([secret, encodeURIComponent(secret)])) {
+    if (variant) out = out.split(variant).join('[REDACTED]');
+  }
+  return out;
+}
+
 /**
  * Record cost at the end of a workflow. Never throws: all IO / webhook problems
  * are reported as `::warning::` lines.
@@ -303,10 +341,12 @@ export async function recordWorkflowCost(options = {}) {
     pricingData: pricingInput,
     summaryPath = env?.GITHUB_STEP_SUMMARY || null,
     webhookUrl = env?.COST_WEBHOOK_URL ?? '',
+    webhookToken = env?.COST_WEBHOOK_TOKEN ?? '',
     repository = env?.GITHUB_REPOSITORY ?? null,
     layer = null,
     tier = null,
     runId = env?.GITHUB_RUN_ID ?? null,
+    runAttempt = env?.GITHUB_RUN_ATTEMPT ?? '1',
     dryRun = false,
     fetchImpl = globalThis.fetch,
     timeoutMs = 10000,
@@ -356,7 +396,13 @@ export async function recordWorkflowCost(options = {}) {
   }
 
   const webhook = { attempted: false, ok: false, status: null, error: null };
-  const url = typeof webhookUrl === 'string' ? webhookUrl.trim() : '';
+  const rawUrl = typeof webhookUrl === 'string' ? webhookUrl.trim() : '';
+  // Credentials never travel in the query string: strip `?key=` / `?token=` and send a Bearer header.
+  const { url, strippedToken } = stripCredentialQuery(rawUrl);
+  const explicitToken = typeof webhookToken === 'string' ? webhookToken.trim() : '';
+  const token = explicitToken || strippedToken || '';
+  if (strippedToken) warn('credential query parameter removed from COST_WEBHOOK_URL; use COST_WEBHOOK_TOKEN (Authorization: Bearer) instead');
+  const attempt = String(runAttempt ?? '').trim() || '1';
   if (url && !dryRun) {
     webhook.attempted = true;
     const payload = {
@@ -366,6 +412,7 @@ export async function recordWorkflowCost(options = {}) {
       layer: summary.layer,
       tier: summary.tier,
       run_id: summary.runId,
+      run_attempt: attempt,
       claude: { model: summary.claude.model, usd: summary.claude.usd },
       openai: summary.openai.map((r) => ({
         model: r.model,
@@ -377,10 +424,12 @@ export async function recordWorkflowCost(options = {}) {
       openai_usd: summary.openaiUsd,
       total_usd: summary.totalUsd,
     };
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
     try {
       const res = await fetchImpl(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -392,7 +441,7 @@ export async function recordWorkflowCost(options = {}) {
       }
     } catch (err) {
       // Never echo the webhook URL: it is a secret (e.g. `TypeError: Invalid URL: <url>`).
-      webhook.error = err?.name === 'TimeoutError' ? 'timeout' : redactUrls(String(err?.message ?? err), url);
+      webhook.error = err?.name === 'TimeoutError' ? 'timeout' : redactSecret(redactUrls(redactUrls(String(err?.message ?? err), rawUrl), url), token);
       warn(`cost webhook POST failed: ${webhook.error} (non-fatal)`);
     }
   }
@@ -414,11 +463,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       'openai-model': { type: 'string' },
       'summary-path': { type: 'string' },
       'webhook-url': { type: 'string' },
+      'webhook-token': { type: 'string' },
       pricing: { type: 'string' },
       repository: { type: 'string' },
       layer: { type: 'string' },
       tier: { type: 'string' },
       'run-id': { type: 'string' },
+      'run-attempt': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
     },
     strict: true,
@@ -432,10 +483,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     pricingPath: values.pricing ?? DEFAULT_PRICING_PATH,
     summaryPath: values['summary-path'] ?? (env.GITHUB_STEP_SUMMARY || null),
     webhookUrl: values['webhook-url'] ?? env.COST_WEBHOOK_URL ?? '',
+    webhookToken: values['webhook-token'] ?? env.COST_WEBHOOK_TOKEN ?? '',
     repository: values.repository ?? env.GITHUB_REPOSITORY ?? null,
     layer: values.layer ?? null,
     tier: values.tier ?? null,
     runId: values['run-id'] ?? env.GITHUB_RUN_ID ?? null,
+    runAttempt: values['run-attempt'] ?? env.GITHUB_RUN_ATTEMPT ?? '1',
     dryRun: values['dry-run'],
   });
 }

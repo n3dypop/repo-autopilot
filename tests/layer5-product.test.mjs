@@ -196,7 +196,7 @@ describe('Layer 5 schema & workflow', () => {
       const wf = parseYamlTree(await read(workflow));
       const inputs = keyed(dig(wf, 'on', 'workflow_call', 'inputs'));
       const secrets = [...keyed(dig(wf, 'on', 'workflow_call', 'secrets')).keys()].sort();
-      assert.deepEqual(secrets, ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
+      assert.deepEqual(secrets, ['ANTHROPIC_API_KEY', 'AUTOPILOT_PAT', 'COST_WEBHOOK_TOKEN', 'COST_WEBHOOK_URL', 'OPENAI_API_KEY']);
       for (const name of optionalInputs) assert.equal(dig(inputs.get(name), 'required')?.value, 'false', name);
       const tree = parseYamlTree(await read(caller));
       for (const id of jobIds) {

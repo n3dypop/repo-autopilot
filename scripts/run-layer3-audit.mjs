@@ -12,7 +12,7 @@
 //     --files-out /tmp/ai-work/doc-files.txt --pr-body-out /tmp/ai-work/doc-sync-pr-body.md
 // Offline: `--dry-run` (synthetic audit when OPENAI_API_KEY is unset; never calls the GitHub API),
 // `--mock-openai-json <file>` and `--mock-open-issues-json <file>`.
-import { readFile, writeFile, mkdir, appendFile, lstat } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, appendFile, lstat, realpath } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -206,7 +206,31 @@ export function selectContextFiles(trackedFiles) {
 }
 
 /** Build the untrusted-data input for the OpenAI audit from the checked-out child repository. */
-export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier = null, execImpl = defaultExec, readFileImpl = readFile } = {}) {
+/** True when `child` equals `parent` or lies inside it (both already real paths). */
+export function isPathInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Safe-read gate for a tracked path: reject symlinks and non-regular files (`lstat`), then require the
+ * resolved real path to stay inside `realpath(workspace)`. A tracked symlink (or a symlinked parent
+ * directory) can therefore never pull a host file outside the checkout into the OpenAI audit input.
+ */
+export async function isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl = lstat, realpathImpl = realpath } = {}) {
+  try {
+    const abs = path.resolve(cwd, rel);
+    if (!isPathInside(path.resolve(cwd), abs)) return false;
+    const st = await lstatImpl(abs);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    return isPathInside(rootReal, await realpathImpl(abs));
+  } catch {
+    return false;
+  }
+}
+
+export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier = null, execImpl = defaultExec, readFileImpl = readFile, lstatImpl = lstat, realpathImpl = realpath } = {}) {
+  const rootReal = await realpathImpl(cwd);
   const lsOut = await execImpl('git', ['ls-files', '-z'], { cwd });
   const tracked = String(lsOut).split('\0').filter(Boolean);
   let commits = '';
@@ -221,6 +245,7 @@ export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier
   const included = [];
   for (const rel of [...config, ...docs, ...security]) {
     if (budget <= 0) break;
+    if (!(await isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl, realpathImpl }))) continue;
     let content;
     try {
       content = await readFileImpl(path.join(cwd, rel), 'utf8');
@@ -679,6 +704,8 @@ export async function runLayer3Audit(options = {}) {
     apiBaseUrl = DEFAULT_API_BASE_URL,
     execImpl = defaultExec,
     readFileImpl = readFile,
+    lstatImpl = lstat,
+    realpathImpl = realpath,
     writeFileImpl = writeFile,
     mkdirImpl = mkdir,
     logger = console,
@@ -699,7 +726,7 @@ export async function runLayer3Audit(options = {}) {
   if (!tierCfg.enabled) return skip(`layer3 disabled for tier ${tier}`);
   if (!shouldRunForSchedule(tierCfg.schedule, { eventName, now })) return skip(`tier ${tier} layer3 schedule is ${tierCfg.schedule}; not due this week`);
 
-  const input = contextInput !== undefined ? contextInput : (await buildAuditContext({ cwd: workspace, repo, tier, execImpl, readFileImpl })).input;
+  const input = contextInput !== undefined ? contextInput : (await buildAuditContext({ cwd: workspace, repo, tier, execImpl, readFileImpl, lstatImpl, realpathImpl })).input;
 
   const apiKey = env?.OPENAI_API_KEY || '';
   const mockData = mockOpenaiJson !== undefined

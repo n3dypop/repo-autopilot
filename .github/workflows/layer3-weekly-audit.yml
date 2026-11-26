@@ -40,6 +40,8 @@ on:
         required: true
       COST_WEBHOOK_URL:
         required: false
+      COST_WEBHOOK_TOKEN:
+        required: false
       AUTOPILOT_PAT:
         required: false
 
@@ -269,6 +271,7 @@ jobs:
         if: always()
         env:
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
+          COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
           CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
           GUARD_RUN: ${{ steps.guard.outputs.run }}
         run: |
