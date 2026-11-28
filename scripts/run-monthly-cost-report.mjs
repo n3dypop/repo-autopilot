@@ -280,6 +280,24 @@ const finalizeMap = (map) =>
 /** Utilization actions with conservative per-run cost estimates (USD) and their primary billing provider(s). */
 export const UTILIZATION_ACTIONS = Object.freeze([
   {
+    id: 'layer5-pm-ideation',
+    title: 'Layer 5 `pm-ideation` — themed deep run (`gpt-6.2-astra`, reasoning `xhigh`)',
+    providers: ['openai'],
+    minUsd: 0.5,
+    maxUsd: 1.5,
+    detail: 'Offense-first: themed product backlog review (primary spend is OpenAI `gpt-6.2-astra` `xhigh`; the read-only Claude explorer uses `continue-on-error` if Anthropic credit is low).',
+    command: (repo) => `gh workflow run ai-qa-schedules.yml -R ${repo} -f layer=pm-ideation -f focus="onboarding & first-minute value"`,
+  },
+  {
+    id: 'layer5-ai-prototype',
+    title: 'Layer 5 `ai-prototype` — prototype the top backlog item',
+    providers: ['anthropic', 'openai'],
+    minUsd: 1.0,
+    maxUsd: 2.5,
+    detail: 'Draft PR for the highest-ranked open proposal Issue (Claude builds the MVP and OpenAI runs the prototype gate audit).',
+    command: (repo) => `gh issue edit <top-backlog-issue> -R ${repo} --add-label ai-prototype`,
+  },
+  {
     id: 'layer2-max-targets',
     title: 'Layer 2 Nightly Tests — manual dispatch with `max_targets=5`',
     providers: ['anthropic'],
@@ -287,24 +305,6 @@ export const UTILIZATION_ACTIONS = Object.freeze([
     maxUsd: 3.0,
     detail: 'Claude writes tests for 5 coverage targets in one run (4 mechanical gates still apply).',
     command: (repo) => `gh workflow run ai-qa-schedules.yml -R ${repo} -f layer=nightly-tests -f max_targets=5`,
-  },
-  {
-    id: 'layer5-pm-ideation',
-    title: 'Layer 5 `pm-ideation` — themed deep run (`gpt-6.2-astra`, reasoning `xhigh`)',
-    providers: ['openai'],
-    minUsd: 0.5,
-    maxUsd: 1.5,
-    detail: 'Ask for a themed product backlog review (e.g. monetization, onboarding, retention).',
-    command: (repo) => `gh workflow run ai-qa-schedules.yml -R ${repo} -f layer=pm-ideation`,
-  },
-  {
-    id: 'layer5-ai-prototype',
-    title: 'Layer 5 `ai-prototype` — prototype the top backlog item',
-    providers: ['anthropic'],
-    minUsd: 1.0,
-    maxUsd: 2.5,
-    detail: 'Feature-flagged Draft PR for the highest-ranked open proposal Issue.',
-    command: (repo) => `gh issue edit <top-backlog-issue> -R ${repo} --add-label ai-prototype`,
   },
   {
     id: 'deep-audit',

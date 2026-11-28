@@ -42,7 +42,7 @@
 <!-- TODO: Customize for your repository -->
 
 ```autopilot
-stage: pre-pmf            # pre-pmf | growth | maintenance
+stage: pre-pmf            # side-project | pre-release | pre-pmf | growth | maintenance
 monetization: freemium    # none | freemium | subscription | usage-based | one-time | ads
 ```
 
@@ -58,7 +58,12 @@ monetization: freemium    # none | freemium | subscription | usage-based | one-t
 ```autopilot
 bottleneck: activation    # activation | retention | conversion | onboarding | acquisition | performance
 north_star_metric: TODO   # e.g. weekly active projects with >= 1 completed workflow
+focus_areas:              # optional; placeholder TODO entries are ignored until customized
+  - TODO # e.g. "surface unused local data in widgets", "first-minute onboarding & doctor CLI"
 ```
+
+Scheduled monthly runs rotate through `focus_areas` when `--focus` is not passed (manual runs can pass the
+`focus` workflow input instead).
 
 - **Evidence for the bottleneck:** (funnel data, support tickets, analytics)
 - **Current baseline → target:**
@@ -108,10 +113,18 @@ forbidden_terms:
 <!-- TODO: Customize for your repository -->
 
 ```autopilot
-feature_flag_mechanism: env      # env | config-file | flag-service
+feature_flag_mechanism: env      # env | config-file | flag-service | none
 feature_flag_pattern: FEATURE_AI_<SNAKE_CASE_NAME>
 feature_flag_default: off
 ```
+
+Lightweight solo-developer patterns:
+
+1. **Lightweight CLI flag / single-file constant:** `--experimental-<name>` or `FEATURE_AI_<SNAKE_CASE_NAME>`
+   in one file — no flag service required.
+2. **Explicit flagless MVP opt-in (`feature_flag_mechanism: none`):** for small CLI tools, Scriptable widgets,
+   or single-user apps where permanent flag plumbing is unwanted. Requires automated test additions covering
+   the changed behavior, and the prototype opens as a Draft PR marked with a flagless warning banner.
 
 - Flag lookup location: e.g. `src/config/flags.ts` <!-- TODO -->
 - With the flag **off**, behavior must be byte-for-byte identical to `main`.

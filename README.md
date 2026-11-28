@@ -336,7 +336,7 @@ exit early without spending credits.
 | Tier | Claude default (model / max budget / max turns) | Claude `deep-audit` | OpenAI default (model / effort) | OpenAI overrides |
 |---|---|---|---|---|
 | **S** | `sonnet` / $1.5 / 25 turns | `opus` / $2.5 / 35 turns | `gpt-6.2-sol` / `high` | deep_audit, layer3_audit, layer5_pm: `gpt-6.2-astra` / `xhigh` |
-| **A** | `sonnet` / $1 / 20 turns | `sonnet` / $1.5 / 25 turns | `gpt-6.2-sol` / `high` | — |
+| **A** | `sonnet` / $1 / 20 turns | `sonnet` / $1.5 / 25 turns | `gpt-6.2-sol` / `high` | layer5_pm: `gpt-6.2-astra` / `xhigh` |
 | **B** | `sonnet` / $0.6 / 15 turns | `sonnet` / $1 / 20 turns | `gpt-6.2-sol` / `medium` | — |
 
 OpenAI override precedence (from `resolveTierConfig` in
@@ -367,7 +367,7 @@ table is the fallback when that field is missing.
 | `layer2-nightly-tests.yml` | `repo_tier`, `runtime`, `max_targets`, `test_file_regex`, `install_cmd`, `typecheck_cmd`, `test_cmd`, `test_single_cmd`, `coverage_cmd`, `coverage_file`, `node_version`, `autopilot_ref` |
 | `layer3-weekly-audit.yml` | `repo_tier`, `runtime`, `autopilot_ref` |
 | `layer4-label-fix.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `node_version`, `autopilot_ref` |
-| `layer5-product-evolve.yml` | `repo_tier`, `runtime`, `mode`, `discussion_category`, `autopilot_ref` |
+| `layer5-product-evolve.yml` | `repo_tier`, `runtime`, `mode`, `discussion_category`, `focus`, `autopilot_ref` |
 | `layer5-prototype.yml` | `repo_tier`, `runtime`, `typecheck_cmd`, `test_cmd`, `node_version`, `autopilot_ref` |
 | `monthly-cost-report.yml` | `month`, `anthropic_budget_usd`, `openai_budget_usd`, `flagship_repos`, `autopilot_ref` |
 | `self-test.yml` | — (not reusable) |
@@ -381,6 +381,18 @@ table is the fallback when that field is missing.
   `gh workflow run ai-qa-schedules.yml -R <owner/repo> -f layer=nightly-tests -f max_targets=5`.
 - `monthly-cost-report.yml` budget inputs fall back to the `MONTHLY_ANTHROPIC_BUDGET_USD` /
   `MONTHLY_OPENAI_BUDGET_USD` repository variables, then to `50`.
+- **Layer 5 solo-developer capabilities:**
+  - *Themed ideation:* the optional `focus` input steers a single run, e.g.
+    `gh workflow run ai-qa-schedules.yml -R <owner/repo> -f layer=pm-ideation -f focus="onboarding & first-minute value"`.
+    Scheduled monthly runs rotate through the optional `focus_areas` list in `PRODUCT.md`. Strict Non-Goals
+    always override a conflicting focus.
+  - *Stateful Product Memory:* each Discussion embeds a machine-readable `<!-- ai-product-ledger ... -->`
+    comment. Layer 5 reads recent Discussions (honoring repo-owner 👍 / 👎 reactions), `ai-prototype`
+    Issues/PRs, and the last 30 days of `git log` so it does not repeat open, shipped, or rejected ideas.
+  - *One-tap prototype creation:* each proposal includes a pre-filled `/issues/new?labels=ai-prototype...`
+    link (capped at 1,800 characters, no shell snippets) carrying `<!-- ai-prototype-ref ... -->`.
+  - *Flagless opt-in:* set `feature_flag_mechanism: none` in `PRODUCT.md` for lightweight CLI, widget, or
+    solo repositories; automated behavior tests plus Draft PR review replace permanent runtime flags.
 - An empty `autopilot_ref` (the default) pins the engine to the exact commit of the reusable workflow.
 - `node_version` (Layers 2, 4 and 5; optional) overrides the child Node.js version when `runtime` is
   `node`. Empty falls back to the `node_version` key in the child contract, then to `22`. The engine and

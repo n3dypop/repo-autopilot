@@ -32,6 +32,10 @@
           "impact_score",
           "confidence_score",
           "implementation_sketch",
+          "leverage_type",
+          "ops_footprint",
+          "maintenance_burden",
+          "first_step",
           "feature_flag_name",
           "touches_non_goal",
           "non_goal_check_note"
@@ -46,7 +50,11 @@
           "impact_score": { "type": "integer", "minimum": 1, "maximum": 10 },
           "confidence_score": { "type": "integer", "minimum": 1, "maximum": 10 },
           "implementation_sketch": { "type": "string" },
-          "feature_flag_name": { "type": ["string", "null"], "description": "Default-off flag following PRODUCT.md feature_flag_pattern, or null when no code change is proposed." },
+          "leverage_type": { "type": "string", "enum": ["unused_data", "time_to_aha", "self_diagnosis", "support_deflection", "distribution", "composability", "subtraction", "other"], "description": "Solo-developer leverage lens this bet primarily uses." },
+          "ops_footprint": { "type": "string", "enum": ["none", "config", "new_runtime_dep", "new_service"], "description": "Operational footprint added (new_service is rejected by default for solo-dev repos)." },
+          "maintenance_burden": { "type": "string", "enum": ["reduces", "neutral", "adds"], "description": "Net ongoing maintenance impact for a solo maintainer." },
+          "first_step": { "type": "string", "description": "Concrete 30-minute starting step naming the exact file/function to edit first." },
+          "feature_flag_name": { "type": ["string", "null"], "description": "Default-off flag following PRODUCT.md feature_flag_pattern, or null when no code change is proposed or PRODUCT.md sets feature_flag_mechanism: none." },
           "touches_non_goal": { "type": "boolean", "description": "true when the proposal touches ANY PRODUCT.md Strict Non-Goal (it will be dropped)." },
           "non_goal_check_note": { "type": "string", "description": "Which Strict Non-Goals were checked and why the proposal does or does not touch them." }
         }
@@ -56,10 +64,11 @@
       "type": ["object", "null"],
       "description": "Required (non-null) in prototype mode; null in ux-friction / pm-ideation mode.",
       "additionalProperties": false,
-      "required": ["approved", "flag_verified", "non_goals_respected", "blocking_reasons"],
+      "required": ["approved", "flag_verified", "behavior_change_tested", "non_goals_respected", "blocking_reasons"],
       "properties": {
         "approved": { "type": "boolean" },
-        "flag_verified": { "type": "boolean", "description": "Every new behavior is guarded by a default-off flag and tests cover flag OFF and flag ON." },
+        "flag_verified": { "type": ["boolean", "null"], "description": "True if every new behavior is guarded by a default-off flag and tests cover flag OFF and flag ON; null when PRODUCT.md sets feature_flag_mechanism: none." },
+        "behavior_change_tested": { "type": "boolean", "description": "True if automated tests directly exercise the new/changed behavior and edge cases." },
         "non_goals_respected": { "type": "boolean" },
         "blocking_reasons": { "type": "array", "items": { "type": "string" } }
       }

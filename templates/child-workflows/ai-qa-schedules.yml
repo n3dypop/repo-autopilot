@@ -45,6 +45,11 @@ on:
         required: false
         type: number
         default: 2
+      focus:
+        description: 'Optional focus theme for Layer 5 ux-friction / pm-ideation'
+        required: false
+        type: string
+        default: ''
 
 # Deny by default; each job grants only what it needs.
 permissions: {}
@@ -107,11 +112,14 @@ jobs:
     permissions:
       contents: read
       discussions: write
+      issues: read
+      pull-requests: read
     uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer5-product-evolve.yml@main
     with:
       repo_tier: 'A'
       runtime: 'node'
       mode: 'ux-friction'
+      focus: ${{ inputs.focus || '' }}
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -130,11 +138,14 @@ jobs:
     permissions:
       contents: read
       discussions: write
+      issues: read
+      pull-requests: read
     uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer5-product-evolve.yml@main
     with:
       repo_tier: 'A'
       runtime: 'node'
       mode: 'pm-ideation'
+      focus: ${{ inputs.focus || '' }}
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

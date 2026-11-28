@@ -230,6 +230,14 @@ describe('README: workflows, inputs, secrets, labels', () => {
   });
 });
 
+describe('README: Layer 5 solo-developer capabilities (REQ-024)', () => {
+  test('documents focus, focus_areas, ai-product-ledger and feature_flag_mechanism: none', () => {
+    for (const s of ['focus', 'focus_areas', 'ai-product-ledger', 'feature_flag_mechanism: none']) {
+      assert.ok(README.includes(s), `README missing "${s}"`);
+    }
+  });
+});
+
 describe('README: tier matrix & pricing match config', () => {
   const tierNames = Object.keys(TIERS);
   const layerNames = ['layer1', 'layer2', 'layer3', 'layer4', 'layer5'];

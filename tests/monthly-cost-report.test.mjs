@@ -149,8 +149,10 @@ describe('MTD aggregation & utilization menu', () => {
   test('high surplus -> full utilization menu with concrete dispatch commands', () => {
     const r = computeCreditBalanceAndMenu({ month: MONTH, records: RECORDS.slice(0, 4), flagshipRepos: ['acme/app', 'bad repo!'], now: NOW });
     assert.equal(r.mode, 'utilize');
-    assert.deepEqual(r.menu.map((m) => m.id), ['layer2-max-targets', 'layer5-pm-ideation', 'layer5-ai-prototype', 'deep-audit']);
-    const l2 = r.menu[0];
+    // Offense-first: Product Evolution actions rank ahead of QA / audit actions.
+    assert.deepEqual(r.menu.map((m) => m.id), ['layer5-pm-ideation', 'layer5-ai-prototype', 'layer2-max-targets', 'deep-audit']);
+    assert.match(r.menu[0].commands[0], /-f layer=pm-ideation -f focus=/);
+    const l2 = r.menu.find((m) => m.id === 'layer2-max-targets');
     assert.deepEqual(l2.estimateUsd, { min: 1.5, max: 3 });
     assert.equal(l2.maxRuns, Math.floor(45.75 / 3));
     assert.deepEqual(r.flagshipRepos, ['acme/app']);

@@ -545,13 +545,22 @@ jobs:
             echo "::error::Working tree differs from the approved file set; refusing to commit."
             exit 1
           fi
-          git commit -m "feat: AI feature-flagged prototype for #${TARGET_NUMBER} (run ${RUN_ID})"
+          # Explicit `feature_flag_mechanism: none` (flagless MVP) vs default-off feature flag wording.
+          FLAGLESS="$(node -e 'try{const r=JSON.parse(require("node:fs").readFileSync("/tmp/ai-work/layer5-result.json","utf8"));process.stdout.write(r&&r.contract&&r.contract.feature_flag_mechanism==="none"?"none":"flag")}catch{process.stdout.write("flag")}')"
+          if [ "$FLAGLESS" = "none" ]; then
+            PR_SUFFIX="flagless MVP"
+            COMMIT_MSG="feat: AI prototype for #${TARGET_NUMBER} (run ${RUN_ID})"
+          else
+            PR_SUFFIX="feature-flagged, default off"
+            COMMIT_MSG="feat: AI feature-flagged prototype for #${TARGET_NUMBER} (run ${RUN_ID})"
+          fi
+          git commit -m "$COMMIT_MSG"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::${AUTH_B64}"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
           gh label create ai-prototype --repo "$GITHUB_REPOSITORY" --color 5319e7 --description "repo-autopilot Layer 5 prototype" 2>/dev/null || true
           PR_URL="$(gh pr create --repo "$GITHUB_REPOSITORY" --draft --label ai-prototype --base "$BASE_BRANCH" --head "$BRANCH" \
-            --title "feat: AI prototype for #${TARGET_NUMBER} (feature-flagged, default off)" --body-file /tmp/ai-work/layer5-pr-body.md)"
+            --title "feat: AI prototype for #${TARGET_NUMBER} (${PR_SUFFIX})" --body-file /tmp/ai-work/layer5-pr-body.md)"
           echo "pr_url=${PR_URL}" >> "$GITHUB_OUTPUT"
 
       - name: Comment Draft PR link on the Issue / PR

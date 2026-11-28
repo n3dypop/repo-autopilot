@@ -39,7 +39,8 @@
     },
     "openai": {
       "model": "gpt-6.2-sol",
-      "reasoning_effort": "high"
+      "reasoning_effort": "high",
+      "layer5_pm": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" }
     }
   },
   "B": {

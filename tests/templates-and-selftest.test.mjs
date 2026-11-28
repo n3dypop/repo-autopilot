@@ -296,6 +296,31 @@ describe('templates/child-workflows', async () => {
     }
   });
 
+  test('ai-qa-schedules.yml: optional focus dispatch input is forwarded only to ux-friction and pm-ideation (REQ-024)', () => {
+    const yml = files['ai-qa-schedules.yml'];
+    const tree = keyed(parseYamlTree(yml));
+    const inputs = keyed(keyed(keyed(tree.get('on')).get('workflow_dispatch')).get('inputs'));
+    assert.ok(inputs.has('focus'), 'workflow_dispatch.inputs.focus');
+    const f = keyed(inputs.get('focus'));
+    assert.equal(scalar(f.get('required')), 'false');
+    assert.equal(scalar(f.get('type')), 'string');
+    const jobs = Object.fromEntries(jobsOf(yml).map((j) => [j.id, j.props]));
+    for (const id of ['ux-friction', 'pm-ideation']) {
+      assert.equal(scalar(keyed(jobs[id].get('with')).get('focus')), "${{ inputs.focus || '' }}");
+    }
+    for (const id of ['nightly-tests', 'weekly-audit']) {
+      assert.ok(!keyed(jobs[id].get('with')).has('focus'), `${id} must not receive focus`);
+    }
+  });
+
+  test('templates/PRODUCT.md documents feature_flag_mechanism env + none and focus_areas (REQ-024)', async () => {
+    const md = await read('templates/PRODUCT.md');
+    assert.match(md, /feature_flag_mechanism: env\s+# env \| config-file \| flag-service \| none/);
+    assert.match(md, /feature_flag_mechanism: none/);
+    assert.match(md, /^focus_areas:/m);
+    assert.match(md, /side-project \| pre-release \| pre-pmf \| growth \| maintenance/);
+  });
+
   test('monthly-cost-report.yml: budgets fall back to repository variables, then 50 (REQ-018)', async () => {
     const code = nonCommentText(await read('.github/workflows/monthly-cost-report.yml'));
     assert.ok(code.includes("ANTHROPIC_BUDGET_USD: ${{ inputs.anthropic_budget_usd || vars.MONTHLY_ANTHROPIC_BUDGET_USD || '50' }}"));
