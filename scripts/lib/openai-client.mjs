@@ -10,10 +10,22 @@ export const VALID_REASONING_EFFORTS = Object.freeze(['medium', 'high', 'xhigh']
 export const FORBIDDEN_SAMPLING_KEYS = Object.freeze(['temperature', 'top_p']);
 export const DEFAULT_MAX_DIFF_BYTES = 61440;
 export const TRUNCATION_NOTICE = '\n...[TRUNCATED_TO_60KB]';
-/** Per-attempt HTTP timeout (3 minutes). */
+/** Per-attempt HTTP timeout for standard calls (3 minutes). */
 export const DEFAULT_TIMEOUT_MS = 180_000;
-/** Total deadline across all attempts and backoff sleeps (5 minutes). */
+/** Total deadline across all attempts and backoff sleeps for standard calls (5 minutes). */
 export const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
+/** Per-attempt HTTP timeout for deep-reasoning calls (`gpt-6.2-astra` or `reasoningEffort: "xhigh"`, 8 minutes). */
+export const DEEP_TIMEOUT_MS = 480_000;
+/** Total deadline across attempts and backoff sleeps for deep-reasoning calls (12 minutes). */
+export const DEEP_TOTAL_TIMEOUT_MS = 720_000;
+
+/** Resolve default per-attempt and total deadlines based on model and reasoning effort. */
+export function resolveDefaultTimeouts({ model = null, reasoningEffort = null } = {}) {
+  if (model === 'gpt-6.2-astra' || reasoningEffort === 'xhigh') {
+    return { timeoutMs: DEEP_TIMEOUT_MS, totalTimeoutMs: DEEP_TOTAL_TIMEOUT_MS };
+  }
+  return { timeoutMs: DEFAULT_TIMEOUT_MS, totalTimeoutMs: DEFAULT_TOTAL_TIMEOUT_MS };
+}
 
 const FILE_HEADER = 'diff --git ';
 
@@ -257,6 +269,7 @@ function assertNoSamplingParams(obj, where) {
 export async function callResponsesApi(options = {}) {
   assertNoSamplingParams(options, 'options');
   assertNoSamplingParams(options.extraBody, 'extraBody');
+  const defaultTimeouts = resolveDefaultTimeouts({ model: options.model, reasoningEffort: options.reasoningEffort });
   const {
     model,
     reasoningEffort,
@@ -274,8 +287,9 @@ export async function callResponsesApi(options = {}) {
     maxRetries = 3,
     baseDelayMs = 1000,
     maxDelayMs = 60000,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
-    totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS,
+    timeoutMs = defaultTimeouts.timeoutMs,
+    totalTimeoutMs = defaultTimeouts.totalTimeoutMs,
+    timeoutSignalImpl = (ms) => AbortSignal.timeout(ms),
     now = Date.now,
   } = options;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('timeoutMs must be a positive number');
@@ -338,7 +352,7 @@ export async function callResponsesApi(options = {}) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: payload,
-        signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, left))),
+        signal: timeoutSignalImpl(Math.max(1, Math.min(timeoutMs, left))),
       });
     } catch (err) {
       lastError = new OpenAIApiError(`OpenAI request failed: ${err?.message ?? err}`, { retryable: true, cause: err });

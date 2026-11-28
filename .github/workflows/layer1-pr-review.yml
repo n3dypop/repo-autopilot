@@ -59,7 +59,7 @@ jobs:
   pr-review:
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}

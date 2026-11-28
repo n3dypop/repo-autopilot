@@ -167,7 +167,7 @@ describe('layer1-pr-review.yml', () => {
     const tree = parseYamlTree(yml);
     const job = dig(tree, 'jobs', 'pr-review');
     assert.equal(keyed(job).get('runs-on').value, 'ubuntu-latest');
-    assert.equal(keyed(job).get('timeout-minutes').value, '20');
+    assert.equal(keyed(job).get('timeout-minutes').value, '25');
     assert.match(keyed(job).get('if').value, /!github\.event\.pull_request\.draft/);
     assert.equal(keyed(dig(tree, 'concurrency')).get('cancel-in-progress').value, 'true');
     assert.match(yml, /fetch-depth: 0/);

@@ -13,6 +13,9 @@ import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_TOTAL_TIMEOUT_MS,
+  DEEP_TIMEOUT_MS,
+  DEEP_TOTAL_TIMEOUT_MS,
+  resolveDefaultTimeouts,
   usageRecordFromError,
 } from '../scripts/lib/openai-client.mjs';
 import { runLayer1Audit } from '../scripts/run-layer1-audit.mjs';
@@ -281,9 +284,20 @@ describe('callResponsesApi billed-usage preservation & total deadline (REQ-016)'
     assert.equal(usageRecordFromError(new Error('z')), null);
   });
 
-  test('defaults: 180 s per attempt, 300 s total', () => {
+  test('defaults: 180 s per attempt / 300 s total for standard; 480 s / 720 s for astra or xhigh', async () => {
     assert.equal(DEFAULT_TIMEOUT_MS, 180_000);
     assert.equal(DEFAULT_TOTAL_TIMEOUT_MS, 300_000);
+    assert.equal(DEEP_TIMEOUT_MS, 480_000);
+    assert.equal(DEEP_TOTAL_TIMEOUT_MS, 720_000);
+    assert.deepEqual(resolveDefaultTimeouts({ model: 'gpt-6.2-sol', reasoningEffort: 'high' }), { timeoutMs: 180_000, totalTimeoutMs: 300_000 });
+    assert.deepEqual(resolveDefaultTimeouts({ model: 'gpt-6.2-astra', reasoningEffort: 'high' }), { timeoutMs: 480_000, totalTimeoutMs: 720_000 });
+    assert.deepEqual(resolveDefaultTimeouts({ model: 'gpt-6.2-sol', reasoningEffort: 'xhigh' }), { timeoutMs: 480_000, totalTimeoutMs: 720_000 });
+    // Verify actual per-attempt timeout passed into AbortSignal.timeout is 180s for sol/high and 480s for astra/xhigh.
+    const seenSignals = [];
+    const timeoutSignalImpl = (ms) => { seenSignals.push(ms); return AbortSignal.timeout(ms); };
+    await callResponsesApi(baseOpts(mockFetch([jsonResponse(200, okData())]).impl, { model: 'gpt-6.2-sol', reasoningEffort: 'high', timeoutSignalImpl }));
+    await callResponsesApi(baseOpts(mockFetch([jsonResponse(200, okData())]).impl, { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh', timeoutSignalImpl }));
+    assert.deepEqual(seenSignals, [180_000, 480_000]);
   });
 
   test('retries stop at totalTimeoutMs and backoff sleeps are capped by the remaining budget', async () => {

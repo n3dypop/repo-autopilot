@@ -495,6 +495,25 @@ export async function publishGitHubDiscussion({ owner, repo, categoryName = null
 
 const MODE_TITLES = Object.freeze({ 'ux-friction': 'UX friction audit', 'pm-ideation': 'PM ideation' });
 
+/** Clip a single-line subject on a word boundary (Unicode code-point safe, with `…`) so Discussion titles never chop mid-word. */
+export function formatDiscussionTitle({ mode, focus = null, output = null, contract = {}, runDate = null } = {}) {
+  const date = String(runDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const trimmedFocus = typeof focus === 'string' ? focus.trim() : '';
+  const rawSubject = trimmedFocus
+    || String(output?.target_bottleneck || contract?.bottleneck || 'product').split(/(?<!\be\.g|\bi\.e)(?<=[.!?])\s+/i)[0]
+    || 'product';
+  const clean = sanitizeText(rawSubject, { inline: true }).replace(/\s+/g, ' ').trim() || 'product';
+  const chars = Array.from(clean);
+  const maxChars = 80;
+  let subject = clean;
+  if (chars.length > maxChars) {
+    const sliced = chars.slice(0, maxChars - 1).join('');
+    const wordBreak = sliced.lastIndexOf(' ');
+    subject = `${(wordBreak >= 32 ? sliced.slice(0, wordBreak) : sliced).replace(/[,:;—–-\s]+$/, '')}…`;
+  }
+  return `[AI ${MODE_TITLES[mode] ?? String(mode ?? 'ideation').slice(0, 40)}] ${date} — ${subject}`.slice(0, 250);
+}
+
 // ----- Discussion ledger (machine-readable state for stateful product memory) -----
 
 /** `<!-- ai-product-ledger {json} -->`; `-->` can never appear inside the JSON payload. */
@@ -1237,7 +1256,7 @@ export async function runLayer5Product(options = {}) {
     const filtered = filterCompliantProposals(output.proposals, contract.nonGoals, { forbiddenTerms: contract.forbiddenTerms, allowNewServices: contract.allowNewServices, memory, logger });
     const kept = rankProposals(filtered.kept);
     const { dropped } = filtered;
-    const title = `[AI ${MODE_TITLES[mode]}] ${new Date().toISOString().slice(0, 10)} — ${sanitizeText(output.target_bottleneck || contract.bottleneck || 'product', { inline: true }).slice(0, 80)}`;
+    const title = formatDiscussionTitle({ mode, focus, output, contract });
     const body = formatDiscussionBody({ mode, output, kept, dropped, contract, tier, model: usageRecord.model, repo, focus, runUrl, dryRun });
     await writeOut(discussionOut, body, writeFileImpl, mkdirImpl);
     let publish;

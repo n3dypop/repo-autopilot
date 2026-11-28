@@ -13,6 +13,7 @@ import {
   extractPrototypeRef,
   proposalSlug,
   formatDiscussionBody,
+  formatDiscussionTitle,
   formatPrototypePrBody,
   verifyFlaglessTestEvidence,
   verifyPrototypeGates,
@@ -225,5 +226,30 @@ describe('REQ-025: strict flagless evidence, PR body copy, fail-closed normaliza
       now: new Date('2026-11-22T00:00:00Z'),
     });
     assert.deepEqual(openaiExhausted.menu.map((m) => m.id), ['layer2-max-targets']);
+  });
+
+  test('formatDiscussionTitle prioritizes focus and clips long bottlenecks cleanly on word boundaries', () => {
+    const withFocus = formatDiscussionTitle({
+      mode: 'pm-ideation',
+      focus: 'Surface already-stored D1 fields in Scriptable widget & offline doctor CLI',
+      output: { target_bottleneck: 'Onboarding — time_to_first_live_widget_under_10_minutes. The finish line is a fresh provider quota.' },
+      runDate: '2026-11-28',
+    });
+    assert.equal(withFocus, '[AI PM ideation] 2026-11-28 — Surface already-stored D1 fields in Scriptable widget & offline doctor CLI');
+
+    const longNoFocus = formatDiscussionTitle({
+      mode: 'pm-ideation',
+      focus: '   ',
+      output: { target_bottleneck: 'Onboarding — time_to_first_live_widget_under_10_minutes: the finish line is a fresh provider quota visible on the iPhone widget' },
+      runDate: '2026-11-28',
+    });
+    assert.equal(longNoFocus, '[AI PM ideation] 2026-11-28 — Onboarding — time_to_first_live_widget_under_10_minutes: the finish line is a…');
+
+    const emojiBoundary = formatDiscussionTitle({
+      mode: 'pm-ideation',
+      focus: `${'a'.repeat(78)}🚀🎉extra`,
+      runDate: '2026-11-28',
+    });
+    assert.ok(!emojiBoundary.includes('\uFFFD') && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emojiBoundary));
   });
 });
