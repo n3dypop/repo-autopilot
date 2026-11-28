@@ -4,6 +4,7 @@ import {
   buildMarkedComment,
   upsertIssueComment,
   findOpenIssueByMarker,
+  findLatestBotCommentByMarker,
   hasMarker,
   isExpectedBotAuthor,
   MAX_COMMENT_CHARS,
@@ -231,5 +232,41 @@ describe('findOpenIssueByMarker', () => {
     });
     const issue = await findOpenIssueByMarker({ owner: 'o', repo: 'r', marker: AUDIT, token: 't', fetchImpl: impl, apiBaseUrl: API });
     assert.equal(issue.number, 500);
+  });
+});
+
+describe('findLatestBotCommentByMarker', () => {
+  const PROTO = '<!-- ai-prototype -->';
+  const ghBot = { login: 'github-actions[bot]', type: 'Bot' };
+  const otherBot = { login: 'third-party-app[bot]', type: 'Bot' };
+  const human = { login: 'alice', type: 'User' };
+
+  test('returns the latest github-actions[bot] comment carrying the marker and ignores humans / third-party / userless items', async () => {
+    const { impl } = mockGitHub(() => ({
+      json: [
+        { id: 1, body: `${PROTO}\nfirst`, user: ghBot },
+        { id: 2, body: `${PROTO}\nlatest-trusted`, user: ghBot },
+        { id: 3, body: `${PROTO}\nspoofed-by-other-bot`, user: otherBot },
+        { id: 4, body: `${PROTO}\nspoofed-by-human`, user: human },
+        { id: 5, body: `${PROTO}\nmissing-user` },
+      ],
+    }));
+    const hit = await findLatestBotCommentByMarker({ owner: 'o', repo: 'r', issueNumber: 4, marker: PROTO, token: 't', fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(hit.id, 2);
+  });
+
+  test('returns null on a truncated scan so an older comment is never mistaken for the latest status', async () => {
+    const { impl } = mockGitHub(() => ({
+      json: [{ id: 1, body: `${PROTO}\nstale`, user: ghBot }, ...comments(99, 2)],
+    }));
+    const hit = await findLatestBotCommentByMarker({ owner: 'o', repo: 'r', issueNumber: 4, marker: PROTO, token: 't', maxPages: 1, fetchImpl: impl, apiBaseUrl: API });
+    assert.equal(hit, null);
+  });
+
+  test('returns null without a token or positive issueNumber without making HTTP calls', async () => {
+    const { impl, calls } = mockGitHub(() => ({ json: [] }));
+    assert.equal(await findLatestBotCommentByMarker({ owner: 'o', repo: 'r', issueNumber: 4, marker: PROTO, token: '', fetchImpl: impl, apiBaseUrl: API }), null);
+    assert.equal(await findLatestBotCommentByMarker({ owner: 'o', repo: 'r', issueNumber: 0, marker: PROTO, token: 't', fetchImpl: impl, apiBaseUrl: API }), null);
+    assert.equal(calls.length, 0);
   });
 });

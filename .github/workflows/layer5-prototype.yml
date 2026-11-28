@@ -192,6 +192,7 @@ jobs:
       - name: Resolve tier, child commands and Claude prompt
         id: cfg
         env:
+          GH_TOKEN: ${{ github.token }}
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
           IN_TEST_CMD: ${{ inputs.test_cmd }}
           IN_NODE_VERSION: ${{ inputs.node_version }}

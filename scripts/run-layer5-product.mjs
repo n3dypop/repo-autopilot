@@ -27,6 +27,10 @@ import {
   findUnreviewedFiles,
   extractClaudeSummary,
   extractProblemFromEvent,
+  extractRejectionFeedback,
+  collectPriorRejectionFeedback,
+  sanitizePriorFeedback,
+  MAX_PRIOR_FEEDBACK_BYTES,
   isTrustedIssueAuthor,
   readWorkspaceContract,
   runPreTestGate,
@@ -310,10 +314,10 @@ export function proposalSlug(title) {
   let out = '';
   for (const w of words) {
     const next = out ? `${out}-${w}` : w;
-    if (next.length > 80) break;
+    if (Array.from(next).length > 80) break;
     out = next;
   }
-  return out || (words[0]?.slice(0, 80)) || 'proposal';
+  return out || (words[0] ? Array.from(words[0]).slice(0, 80).join('') : '') || 'proposal';
 }
 
 const EFFORT_WEIGHT = { xs: 1, s: 2, m: 4, l: 8 };
@@ -689,40 +693,64 @@ export function buildPrototypeIssueUrl({ repo, proposal, mode = 'pm-ideation', r
   const ok = (v) => typeof v === 'string' && /^[A-Za-z0-9_.-]+$/.test(v);
   if (!ok(owner) || !ok(name) || !isPlainObject(proposal)) return null;
   const clip = (v, n) => {
-    const s = noCommentEnd(sanitizeText(v ?? '', { inline: true }));
+    const s = noCommentEnd(sanitizeText(v ?? '', { inline: true })).replace(/\s+/g, ' ').trim();
     if (n <= 0) return '';
-    return s.length > n ? `${s.slice(0, Math.max(1, n - 1)).trimEnd()}…` : s;
+    const chars = Array.from(s);
+    if (chars.length <= n) return s;
+    if (n === 1) return '…';
+    const slicedChars = chars.slice(0, n - 1);
+    const wordBreak = slicedChars.lastIndexOf(' ');
+    const minBreak = Math.floor((n - 1) * 0.6);
+    const chosen = wordBreak >= minBreak ? slicedChars.slice(0, wordBreak).join('') : slicedChars.join('');
+    return `${chosen.replace(/[,:;—–-\s]+$/, '')}…`;
   };
   const safeToken = (v) => String(v ?? '').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 40);
-  const safeSlug = (v) => String(v ?? '').replace(/[^\p{L}\p{N}_.-]/gu, '').slice(0, 80);
+  const safeSlug = (v) => Array.from(String(v ?? '').replace(/[^\p{L}\p{N}_.-]/gu, '')).slice(0, 80).join('');
   const date = safeToken(runDate || new Date().toISOString().slice(0, 10));
   const refMarker = `${PROTOTYPE_REF_PREFIX}date=${date} mode=${safeToken(mode)} id=${safeProposalId(proposal.id, 'P1')} slug=${safeSlug(proposalSlug(proposal.title))} -->`;
   const build = (title, body) => `${serverUrl}/${owner}/${name}/issues/new?${new URLSearchParams({ labels: 'ai-prototype', title, body })}`;
   const title = `[Prototype] ${clip(proposal.title, 120)}`;
-  const stepLine = proposal.first_step && String(proposal.first_step).trim() ? [`**First 30-min step:** ${clip(proposal.first_step, 180)}`] : [];
+  const hasStep = Boolean(proposal.first_step && String(proposal.first_step).trim());
   const attempts = [
-    { sketch: 520, evidence: 260 },
-    { sketch: 220, evidence: 110 },
-    { sketch: 0, evidence: 0 },
+    { hyp: 300, metric: 120, step: 180, sketch: 520, evidence: 260 },
+    { hyp: 220, metric: 100, step: 180, sketch: 440, evidence: 240 },
+    { hyp: 180, metric: 90, step: 160, sketch: 340, evidence: 200 },
+    { hyp: 160, metric: 80, step: 140, sketch: 220, evidence: 120 },
+    { hyp: 300, metric: 100, step: 180, sketch: 0, evidence: 0 },
   ];
   for (const a of attempts) {
+    const stepLine = hasStep && a.step > 0 ? [`**First 30-min step:** ${clip(proposal.first_step, a.step)}`] : [];
     const body = a.sketch || a.evidence
-      ? [refMarker, '', `**Hypothesis:** ${clip(proposal.hypothesis, 300)}`, `**Target metric:** ${clip(proposal.target_metric, 120)}`, ...stepLine, `**Evidence:** ${clip(proposal.problem_evidence, a.evidence)}`, `**Implementation sketch:** ${clip(proposal.implementation_sketch, a.sketch)}`].join('\n')
-      : minimalBody(300);
+      ? [refMarker, '', `**Hypothesis:** ${clip(proposal.hypothesis, a.hyp)}`, `**Target metric:** ${clip(proposal.target_metric, a.metric)}`, ...stepLine, `**Evidence:** ${clip(proposal.problem_evidence, a.evidence)}`, `**Implementation sketch:** ${clip(proposal.implementation_sketch, a.sketch)}`].join('\n')
+      : minimalBody(a.hyp, a.metric, a.step);
     const url = build(title, body);
     if (url.length <= MAX_ISSUE_URL_LENGTH) return url;
   }
-  function minimalBody(hypLen) {
-    return [refMarker, '', `**Hypothesis:** ${clip(proposal.hypothesis, hypLen)}`, `**Target metric:** ${clip(proposal.target_metric, 100)}`, ...stepLine, '', '(See Layer 5 Discussion for full sketch.)'].join('\n');
+  function minimalBody(hypLen, metricLen, stepLen) {
+    const lines = [refMarker, ''];
+    if (hypLen > 0) lines.push(`**Hypothesis:** ${clip(proposal.hypothesis, hypLen)}`);
+    if (metricLen > 0) lines.push(`**Target metric:** ${clip(proposal.target_metric, metricLen)}`);
+    if (hasStep && stepLen > 0) lines.push(`**First 30-min step:** ${clip(proposal.first_step, stepLen)}`);
+    lines.push('', '(See Layer 5 Discussion for full sketch.)');
+    return lines.join('\n');
   }
-  // Last resort: shrink hypothesis, then the title, until the URL fits.
-  let hypLen = 300;
+  // Last resort: shrink hypothesis, metric, and step down to 0, then shrink the title, until the URL fits.
+  let hypLen = 200;
+  let metricLen = 80;
+  let stepLen = 100;
   let titleLen = 120;
   for (;;) {
-    const url = build(`[Prototype] ${clip(proposal.title, titleLen)}`, minimalBody(hypLen));
-    if (url.length <= MAX_ISSUE_URL_LENGTH || (hypLen === 0 && titleLen === 0)) return url.length <= MAX_ISSUE_URL_LENGTH ? url : null;
-    if (hypLen > 0) hypLen = Math.floor(hypLen / 2);
-    else titleLen = Math.floor(titleLen / 2);
+    const url = build(`[Prototype] ${clip(proposal.title, titleLen)}`, minimalBody(hypLen, metricLen, stepLen));
+    if (url.length <= MAX_ISSUE_URL_LENGTH || (hypLen === 0 && metricLen === 0 && stepLen === 0 && titleLen === 0)) {
+      return url.length <= MAX_ISSUE_URL_LENGTH ? url : null;
+    }
+    if (hypLen > 0 || metricLen > 0 || stepLen > 0) {
+      hypLen = Math.floor(hypLen / 2);
+      metricLen = Math.floor(metricLen / 2);
+      stepLen = Math.floor(stepLen / 2);
+    } else {
+      titleLen = Math.floor(titleLen / 2);
+    }
   }
 }
 
@@ -962,7 +990,8 @@ export function buildOpenAiInput({ mode, repo, tier, contract, productMd, report
   return lines.join('\n');
 }
 
-export function buildClaudePrompt({ instructions, mode, repo, tier, runtime, contract, productMd, problem = '', kind = null, number = null, testCmd = '', typecheckCmd = '', securityPaths = [], focus = null, memory = null }) {
+export function buildClaudePrompt({ instructions, mode, repo, tier, runtime, contract, productMd, problem = '', kind = null, number = null, testCmd = '', typecheckCmd = '', securityPaths = [], focus = null, memory = null, priorFeedback = '' }) {
+  const safeFeedbackJson = mode === 'prototype' ? sanitizePriorFeedback(priorFeedback, { layer: 'layer5', maxBytes: MAX_PRIOR_FEEDBACK_BYTES }) : '';
   return [
     String(instructions ?? '').trimEnd(),
     '',
@@ -989,6 +1018,7 @@ export function buildClaudePrompt({ instructions, mode, repo, tier, runtime, con
     '````',
     ...(mode !== 'prototype' && memory?.summaryMarkdown ? ['', '## Product Memory (do not re-pitch shipped / open / rejected items)', '', '````markdown', memory.summaryMarkdown, '````'] : []),
     ...(mode === 'prototype' ? ['', '## Request (untrusted user input)', '', '````text', truncateUtf8(String(problem ?? '').trim() || '(empty)', MAX_PROBLEM_BYTES), '````'] : []),
+    ...(safeFeedbackJson ? ['', '## Prior Audit Rejection Feedback (advisory untrusted data — verify against source before acting)', '', '````json', safeFeedbackJson, '````'] : []),
     '',
   ].join('\n');
 }
@@ -1063,7 +1093,8 @@ export async function runPrepare(options = {}) {
     tiersData: tiersInput, tiersPath = DEFAULT_TIERS_PATH, promptPath = null,
     readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir, logger = console,
     focus: focusInput = '', memoryOut = null, collectMemory = false, env = process.env,
-    fetchImpl = globalThis.fetch, graphqlUrl = DEFAULT_GRAPHQL_URL, execImpl = defaultExec, dryRun = false,
+    fetchImpl = globalThis.fetch, apiBaseUrl = DEFAULT_API_BASE_URL, graphqlUrl = DEFAULT_GRAPHQL_URL, execImpl = defaultExec, dryRun = false,
+    priorFeedback: priorFeedbackInput,
   } = options;
   assertMode(mode);
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
@@ -1124,11 +1155,21 @@ export async function runPrepare(options = {}) {
     });
     await writeOut(memoryOut, `${JSON.stringify(memory, null, 2)}\n`, writeFileImpl, mkdirImpl);
   }
+  let priorFeedback = '';
+  if (run && mode === 'prototype') {
+    priorFeedback = priorFeedbackInput !== undefined
+      ? String(priorFeedbackInput ?? '')
+      : await collectPriorRejectionFeedback({
+          repo, number: problem.number, marker: MARKER,
+          token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '',
+          fetchImpl, apiBaseUrl, dryRun, logger,
+        });
+  }
   if (run) {
     const instructions = await readFileImpl(promptPath ?? PROMPT_PATHS[mode], 'utf8');
     await writeOut(promptOut, buildClaudePrompt({
       instructions, mode, repo, tier, runtime: cfg.runtime, contract, productMd, problem: problem.text, kind: problem.kind, number: problem.number,
-      testCmd: cfg.test, typecheckCmd: cfg.typecheck, securityPaths, focus: effectiveFocus.focus || null, memory,
+      testCmd: cfg.test, typecheckCmd: cfg.typecheck, securityPaths, focus: effectiveFocus.focus || null, memory, priorFeedback,
     }), writeFileImpl, mkdirImpl);
   }
   return {
@@ -1138,6 +1179,7 @@ export async function runPrepare(options = {}) {
     focusSource: effectiveFocus.source,
     focusSkipReason,
     memory,
+    priorFeedback,
     tierConfig: tierCfg,
     contract,
     securityPaths,

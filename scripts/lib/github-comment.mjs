@@ -160,6 +160,52 @@ export async function upsertIssueComment({
 }
 
 /**
+ * Find the latest comment carrying `marker` from an explicitly verified bot author on an Issue / PR.
+ * Used on label-triggered retries (`ai-fix` / `ai-prototype`) to surface prior rejection reasons.
+ * Requires a present `user` object matching `expectedAuthor` (`github-actions[bot]` by default) and
+ * returns `null` if pagination hits `maxPages` with more pages remaining (so an older comment is
+ * never mistaken for the latest status).
+ * @returns {Promise<object|null>}
+ */
+export async function findLatestBotCommentByMarker({
+  owner,
+  repo,
+  issueNumber,
+  marker,
+  token,
+  fetchImpl = globalThis.fetch,
+  apiBaseUrl = DEFAULT_API_BASE_URL,
+  maxPages = DEFAULT_MAX_PAGES,
+  expectedAuthor = 'github-actions[bot]',
+} = {}) {
+  if (!token) return null;
+  if (!Number.isInteger(Number(issueNumber)) || Number(issueNumber) <= 0) return null;
+  const m = assertMarker(marker);
+  const base = `${String(apiBaseUrl).replace(/\/+$/, '')}${repoPath(owner, repo)}`;
+  const limit = Number.isInteger(maxPages) && maxPages > 0 ? maxPages : DEFAULT_MAX_PAGES;
+  const isStrictTrustedBot = (u) => Boolean(u) && typeof u === 'object'
+    && (u.type === 'Bot' || (typeof u.login === 'string' && u.login.endsWith('[bot]')))
+    && (expectedAuthor ? u.login === expectedAuthor : true);
+  let latest = null;
+  for (let page = 1; page <= limit; page++) {
+    const { data: items, headers } = await githubRequestRaw(
+      fetchImpl,
+      `${base}/issues/${Number(issueNumber)}/comments?per_page=${PER_PAGE}&page=${page}`,
+      { token },
+    );
+    if (!Array.isArray(items)) return null;
+    for (const c of items) {
+      if (hasMarker(c?.body, m) && isStrictTrustedBot(c?.user)) latest = c;
+    }
+    const link = headers?.get?.('link') ?? null;
+    const morePages = link ? hasNextLink(link) : items.length >= PER_PAGE;
+    if (!morePages) return latest;
+  }
+  // Truncated scan: a newer approval or rejection could sit on a later page, so refuse to guess.
+  return null;
+}
+
+/**
  * Find an open Issue (never a PR) whose body contains `marker`.
  * @returns {Promise<object|null>} the GitHub Issue object or null
  */

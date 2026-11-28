@@ -70,7 +70,7 @@ jobs:
     with:
       repo_tier: 'A'      # S | A | B — see repo-autopilot config/tiers.json
       runtime: 'node'     # node | python | go
-      max_targets: ${{ inputs.max_targets || 2 }}
+      max_targets: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('{0}', inputs.max_targets) != '' && format('{0}', inputs.max_targets) || '2') }}
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

@@ -290,7 +290,7 @@ describe('templates/child-workflows', async () => {
     assert.equal(scalar(mt.get('type')), 'number');
     assert.equal(scalar(mt.get('default')), '2');
     const jobs = Object.fromEntries(jobsOf(yml).map((j) => [j.id, j.props]));
-    assert.equal(scalar(keyed(jobs['nightly-tests'].get('with')).get('max_targets')), '${{ inputs.max_targets || 2 }}');
+    assert.equal(scalar(keyed(jobs['nightly-tests'].get('with')).get('max_targets')), "${{ fromJSON(github.event_name == 'workflow_dispatch' && format('{0}', inputs.max_targets) != '' && format('{0}', inputs.max_targets) || '2') }}");
     for (const id of ['weekly-audit', 'ux-friction', 'pm-ideation']) {
       assert.ok(!keyed(jobs[id].get('with')).has('max_targets'), `${id} must not receive max_targets`);
     }
