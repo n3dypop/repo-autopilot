@@ -226,7 +226,10 @@ export const CHILD_CMD_WRAPPER = 'node /tmp/repo-autopilot/scripts/run-child-cmd
 /** Prompt note telling Claude how to invoke child commands under the wrapped allowlist. */
 export const CHILD_CMD_WRAPPER_NOTE =
   `Run every test / typecheck command through the secret-scrubbing wrapper: \`${CHILD_CMD_WRAPPER} <cmd>\` ` +
-  `(for example \`${CHILD_CMD_WRAPPER} npm test\`). Bare commands are not in the allowlist.`;
+  `(for example \`${CHILD_CMD_WRAPPER} npm test\`). Bare commands are not in the allowlist. ` +
+  'Invoke each wrapped command as a single standalone Bash tool call from the repository root — NEVER combine with ' +
+  '`cd`, `&&`, `;`, pipes (`|`), redirects (`>`, `2>&1`), or shell heredocs (use `Edit` / `Write` for all file edits), ' +
+  'because `--permission-mode dontAsk` automatically denies compound shell expressions.';
 
 /**
  * Build the `--allowedTools` value for `claude -p`: file tools plus exact Bash rules for the

@@ -531,6 +531,36 @@ export function extractProblemFromEvent(event) {
  * Neutralize markdown fences and control characters in prior rejection feedback and serialize it as a
  * structured JSON record so model-derived text can never break out of a fenced prompt block.
  */
+/**
+ * Extract up to 5 concise compiler/test failure lines (ANSI stripped, sanitized) from a failed child
+ * typecheck/test run. Only called on `kind === 'issue'` (trusted base checkout), never on untrusted PR heads.
+ */
+export function extractTestFailureHighlights(logText) {
+  // eslint-disable-next-line no-control-regex
+  const clean = String(logText ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r\n?/g, '\n');
+  const diagRe = /(?:error TS\d+:|SyntaxError:|ReferenceError:|TypeError:|AssertionError|^\s*✖\s+\S|^\s*not ok \d+\b|^\s*FAIL\b|^\s*E\s+\S|---\s*FAIL:)/;
+  const seen = new Set();
+  const out = [];
+  for (const rawLine of clean.split('\n')) {
+    if (!diagRe.test(rawLine)) continue;
+    const line = sanitizeText(rawLine.trim(), { inline: true }).slice(0, 220);
+    if (!line || seen.has(line)) continue;
+    seen.add(line);
+    out.push(line);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+/** Extract prior OpenAI audit bullet/section lines so a pre-audit test failure does not erase them on upsert. */
+export function extractCarriedAuditLines(priorFeedbackText) {
+  const lines = String(priorFeedbackText ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const auditBullets = lines.filter((l) => /^-\s+(?:Audit:|Prior audit:|🔴|🟠|🟡|🟢)/.test(l.trim()))
+    .map((l) => l.trim().replace(/^-\s+Prior audit:\s*/, '- Audit: '))
+    .slice(0, 8);
+  return [...new Set(auditBullets)];
+}
+
 export function sanitizePriorFeedback(feedback, { layer = 'layer4', maxBytes = MAX_PRIOR_FEEDBACK_BYTES } = {}) {
   // eslint-disable-next-line no-control-regex
   const clean = String(feedback ?? '').replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').replace(/`{3,}/g, "'''").replace(/~{3,}/g, '---').trim();
@@ -712,6 +742,8 @@ export async function runLayer4Verify(options = {}) {
     problem: problemInput,
     problemPath = null,
     claudeRawPath = null,
+    testFailureText: testFailureInput,
+    testFailurePath = null,
     porcelainText: porcelainInput,
     diffText: diffInput,
     manifest: manifestInput,
@@ -861,9 +893,21 @@ export async function runLayer4Verify(options = {}) {
     enumerationError,
   });
   const skippedAudit = !mechanicalOk || diffInfo.unreviewedFiles.length > 0 || diffInfo.truncated;
+  const finalReasons = skippedAudit ? reasons.filter((r) => r !== 'OpenAI re-audit was not run') : [...reasons];
+  if (!approved && testsPassed !== true && kind === 'issue') {
+    const rawFailLog = testFailureInput ?? (await readOptional(testFailurePath, readFileImpl)) ?? '';
+    for (const hl of extractTestFailureHighlights(rawFailLog)) finalReasons.push(`Test/typecheck output: ${hl}`);
+  }
+  if (!approved && !verdict) {
+    const prior = await collectPriorRejectionFeedback({ repo, number, marker: MARKER, token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '', fetchImpl, apiBaseUrl, dryRun, logger });
+    for (const line of extractCarriedAuditLines(prior)) {
+      const cleanLine = line.replace(/^-\s*(?:Audit:\s*)?/, '').trim();
+      if (cleanLine) finalReasons.push(`Prior audit: ${cleanLine}`);
+    }
+  }
   const result = {
     approved,
-    reasons: skippedAudit ? reasons.filter((r) => r !== 'OpenAI re-audit was not run') : reasons,
+    reasons: finalReasons,
     enumerationError,
     unreviewedFiles: diffInfo.unreviewedFiles,
     gate,
@@ -961,6 +1005,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       problem: { type: 'string', default: '/tmp/ai-work/problem.md' },
       'prompt-out': { type: 'string', default: '/tmp/ai-work/claude-fix-prompt.md' },
       'claude-json': { type: 'string', default: '/tmp/ai-work/claude-raw.json' },
+      'test-failure-file': { type: 'string', default: '' },
       manifest: { type: 'string', default: '/tmp/ai-work/touched-manifest.json' },
       'manifest-in': { type: 'string' },
       'porcelain-file': { type: 'string' },
@@ -1043,6 +1088,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     claudeMdPath: values['claude-md'],
     problemPath: values.problem,
     claudeRawPath: values['claude-json'],
+    testFailurePath: values['test-failure-file'] || null,
     porcelainText: values['porcelain-file'] ? await readFileImpl(values['porcelain-file'], 'utf8') : undefined,
     diffText: values['diff-file'] ? await readFileImpl(values['diff-file'], 'utf8') : undefined,
     // A given --manifest-in that is missing or malformed fails closed (rejection).

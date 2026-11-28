@@ -369,7 +369,7 @@ jobs:
           set -euo pipefail
           {
             cat /tmp/repo-autopilot/prompts/layer2-claude-test.md
-            printf '\n\n## Run Context\n\n- Repository: %s\n- Runtime: %s\n- Tier: %s\n- test_file_regex: `%s`\n- Single-file test command: `%s` (placeholders: {file}, <file>, {dir})\n- Full test command: `%s`\n- Typecheck command: `%s`\n\n## Targets\n\n```json\n' \
+            printf '\n\n## Run Context\n\n- Repository: %s\n- Runtime: %s\n- Tier: %s\n- test_file_regex: `%s`\n- Single-file test command: `%s` (placeholders: {file}, <file>, {dir})\n- Full test command: `%s`\n- Typecheck command: `%s`\n- Run every test / typecheck command through the secret-scrubbing wrapper: `node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>` as a standalone Bash tool call from the repository root (never combine with `cd`, `&&`, `;`, pipes `|`, redirects `2>&1`, or heredocs — use `Edit`/`Write` for files).\n\n## Targets\n\n```json\n' \
               "$GITHUB_REPOSITORY" "$RUNTIME" "$REPO_TIER" "$TEST_FILE_REGEX" "$TEST_SINGLE_CMD" "$TEST_CMD" "${TYPECHECK_CMD:-(none)}"
             cat /tmp/ai-work/targets.json
             printf '```\n'

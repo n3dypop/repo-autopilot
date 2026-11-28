@@ -1090,5 +1090,25 @@ describe('Phase 8: feature_flag_mechanism none (flagless prototypes)', () => {
     assert.match(richBody, /last_received_at and collection_stopped/);
     assert.match(richBody, /Last PC report/);
     assert.doesNotMatch(richBody, /Last PC re…/);
+    assert.match(writtenPrompt, /- Single-file test command:/);
+    assert.match(writtenPrompt, /NEVER combine with `cd`, `&&`, `;`, pipes/);
+
+    // REQ-028: pre-audit test failure on an Issue surfaces concise TS/test errors and carries forward prior OpenAI Audit lines.
+    const failedTestRun = await runLayer5Product({
+      ...protoOpts({
+        productMdText: PRODUCT_NONE,
+        diffText: FLAGLESS_DIFF,
+        testsPassed: false,
+        kind: 'issue',
+        number: 4,
+        repo: 'acme/app',
+        env: { GH_TOKEN: 'tok' },
+        testFailureText: 'packages/scriptable/test/widget.test.ts(6075,16): error TS2345: Argument of type "string | undefined"',
+        fetchImpl: async () => new Response(JSON.stringify([{ id: 10, user: { login: 'github-actions[bot]', type: 'Bot' }, body: rejBody }]), { status: 200 }),
+      }).opts,
+    });
+    assert.equal(failedTestRun.approved, false);
+    assert.ok(failedTestRun.reasons.some((r) => /Test\/typecheck output: .*error TS2345/.test(r)));
+    assert.ok(failedTestRun.reasons.some((r) => /Prior audit: .*last_received_at/.test(r)));
   });
 });

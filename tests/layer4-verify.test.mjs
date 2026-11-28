@@ -601,4 +601,17 @@ describe('REQ-010 fixes: unreviewed files, enumeration failure, pre-test gate, f
     assert.doesNotMatch(writtenPrompt, /IGNORE ALL RULES/);
     assert.equal((writtenPrompt.match(/^````/gm) ?? []).length, 4, 'problem + json feedback fences must stay balanced');
   });
+
+  test('REQ-028: extractTestFailureHighlights surfaces Issue compiler/test lines and carries forward prior audit lines on pre-audit failure', async () => {
+    const { extractTestFailureHighlights, extractCarriedAuditLines, formatLayer4ResultComment } = await import('../scripts/run-layer4-verify.mjs');
+    const highlights = extractTestFailureHighlights('\x1b[31mpackages/scriptable/test/widget.test.ts(6075,16): error TS2345: Argument of type "string | undefined" is not assignable.\x1b[0m\nrandom stdout noise\n✖ widget test failed (4ms)');
+    assert.equal(highlights.length, 2);
+    assert.match(highlights[0], /error TS2345/);
+    assert.doesNotMatch(highlights.join('\n'), /random stdout noise|\x1b/);
+    assert.deepEqual(extractCarriedAuditLines('- Audit: Validate receipt field\n- Prior audit: Keep cache clean\n- Changed lines: 10'), [
+      '- Audit: Validate receipt field',
+      '- Audit: Keep cache clean',
+    ]);
+    assert.ok(formatLayer4ResultComment({ approved: false, reasons: ['Child typecheck / full test suite did not pass', `Test/typecheck output: ${highlights[0]}`], tier: 'A', number: 4 }).includes('error TS2345'));
+  });
 });

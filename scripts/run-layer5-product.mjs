@@ -30,6 +30,8 @@ import {
   extractRejectionFeedback,
   collectPriorRejectionFeedback,
   sanitizePriorFeedback,
+  extractTestFailureHighlights,
+  extractCarriedAuditLines,
   MAX_PRIOR_FEEDBACK_BYTES,
   isTrustedIssueAuthor,
   readWorkspaceContract,
@@ -990,7 +992,7 @@ export function buildOpenAiInput({ mode, repo, tier, contract, productMd, report
   return lines.join('\n');
 }
 
-export function buildClaudePrompt({ instructions, mode, repo, tier, runtime, contract, productMd, problem = '', kind = null, number = null, testCmd = '', typecheckCmd = '', securityPaths = [], focus = null, memory = null, priorFeedback = '' }) {
+export function buildClaudePrompt({ instructions, mode, repo, tier, runtime, contract, productMd, problem = '', kind = null, number = null, testCmd = '', testSingleCmd = '', typecheckCmd = '', securityPaths = [], focus = null, memory = null, priorFeedback = '' }) {
   const safeFeedbackJson = mode === 'prototype' ? sanitizePriorFeedback(priorFeedback, { layer: 'layer5', maxBytes: MAX_PRIOR_FEEDBACK_BYTES }) : '';
   return [
     String(instructions ?? '').trimEnd(),
@@ -1005,6 +1007,7 @@ export function buildClaudePrompt({ instructions, mode, repo, tier, runtime, con
       ? [
           `- Triggered by: ${kind ?? 'issue'} #${number ?? '?'}`,
           `- Full test command: \`${testCmd || '(none)'}\``,
+          `- Single-file test command: \`${testSingleCmd || '(none)'}\``,
           `- Typecheck command: \`${typecheckCmd || '(none)'}\``,
           `- ${CHILD_CMD_WRAPPER_NOTE}`,
           `- security_critical_paths (never modify): ${securityPaths.length ? securityPaths.map((p) => `\`${p}\``).join(', ') : '(none listed)'}`,
@@ -1169,7 +1172,7 @@ export async function runPrepare(options = {}) {
     const instructions = await readFileImpl(promptPath ?? PROMPT_PATHS[mode], 'utf8');
     await writeOut(promptOut, buildClaudePrompt({
       instructions, mode, repo, tier, runtime: cfg.runtime, contract, productMd, problem: problem.text, kind: problem.kind, number: problem.number,
-      testCmd: cfg.test, typecheckCmd: cfg.typecheck, securityPaths, focus: effectiveFocus.focus || null, memory, priorFeedback,
+      testCmd: cfg.test, testSingleCmd: cfg.test_single, typecheckCmd: cfg.typecheck, securityPaths, focus: effectiveFocus.focus || null, memory, priorFeedback,
     }), writeFileImpl, mkdirImpl);
   }
   return {
@@ -1210,7 +1213,7 @@ export async function runLayer5Product(options = {}) {
     claudeRawPath = null, claudeReport: claudeReportInput,
     discussionCategory = null,
     number = null, kind = 'issue', problem: problemInput, problemPath = null,
-    testsPassed = false, porcelainText: porcelainInput, diffText: diffInput,
+    testsPassed = false, testFailureText: testFailureInput, testFailurePath = null, porcelainText: porcelainInput, diffText: diffInput,
     manifest: manifestInput, manifestPath = null, readImpl, lstatImpl,
     maxChangedLines = DEFAULT_MAX_CHANGED_LINES,
     out = null, openaiUsageOut = null, commentOut = null, filesOut = null, prBodyOut = null, discussionOut = null,
@@ -1394,8 +1397,20 @@ export async function runLayer5Product(options = {}) {
   const decision = pre.approved
     ? verifyPrototypeGates({ flagless, gate, flagCheck, changedLines, maxChangedLines, testsPassed, audit, excludedFiles: san.excludedFiles, unreviewedFiles, diffTruncated: san.truncated, openaiError, droppedByNonGoals, proposalCount: output?.proposals?.length ?? 0 })
     : pre;
+  const finalReasons = [...decision.reasons];
+  if (!decision.approved && testsPassed !== true && kind === 'issue') {
+    const rawFailLog = testFailureInput ?? (await readOptional(testFailurePath, readFileImpl)) ?? '';
+    for (const hl of extractTestFailureHighlights(rawFailLog)) finalReasons.push(`Test/typecheck output: ${hl}`);
+  }
+  if (!decision.approved && !audit) {
+    const prior = await collectPriorRejectionFeedback({ repo, number, marker: MARKER, token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '', fetchImpl, apiBaseUrl, dryRun, logger });
+    for (const line of extractCarriedAuditLines(prior)) {
+      const cleanLine = line.replace(/^-\s*(?:Audit:\s*)?/, '').trim();
+      if (cleanLine) finalReasons.push(`Prior audit: ${cleanLine}`);
+    }
+  }
   const result = {
-    ...base, skipped: false, approved: decision.approved, reasons: decision.reasons, warnings: decision.warnings,
+    ...base, skipped: false, approved: decision.approved, reasons: finalReasons, warnings: decision.warnings,
     gate, manifestCheck, flagCheck, changedLines, changedFiles, liveFiles: gate.liveFiles ?? [], unreviewedFiles: [...new Set([...san.excludedFiles, ...unreviewedFiles])],
     securityPaths, contract, output, audit, source, usageRecord, model: usageRecord.model, number, kind,
   };
@@ -1485,6 +1500,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       problem: { type: 'string', default: '/tmp/ai-work/problem.md' },
       'prompt-out': { type: 'string', default: '/tmp/ai-work/claude-prompt.md' },
       'claude-json': { type: 'string', default: '/tmp/ai-work/claude-raw.json' },
+      'test-failure-file': { type: 'string', default: '' },
       'porcelain-file': { type: 'string' },
       'diff-file': { type: 'string' },
       out: { type: 'string', default: '/tmp/ai-work/layer5-result.json' },
@@ -1580,6 +1596,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     kind: values.kind ?? 'issue',
     problemPath: values.problem,
     testsPassed: values['tests-passed'] === 'true',
+    testFailurePath: values['test-failure-file'] || null,
     porcelainText: values['porcelain-file'] ? await readFileImpl(values['porcelain-file'], 'utf8') : undefined,
     diffText: values['diff-file'] ? await readFileImpl(values['diff-file'], 'utf8') : undefined,
     manifestPath: values['manifest-in'] ?? null,

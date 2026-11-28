@@ -327,8 +327,10 @@ jobs:
           set -uo pipefail
           CHILD_ENV=(env -u GITHUB_TOKEN -u GH_TOKEN -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u COST_WEBHOOK_URL -u COST_WEBHOOK_TOKEN -u AUTOPILOT_PAT -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV=/dev/null GITHUB_PATH=/dev/null GITHUB_OUTPUT=/dev/null GITHUB_STATE=/dev/null)
           PASSED=true
-          if [ -n "$TYPECHECK_CMD" ]; then "${CHILD_ENV[@]}" bash -euo pipefail -c "$TYPECHECK_CMD" || PASSED=false; fi
-          if [ "$PASSED" = "true" ]; then "${CHILD_ENV[@]}" bash -euo pipefail -c "$TEST_CMD" || PASSED=false; fi
+          : > /tmp/ai-work/child-test.log
+          if [ -n "$TYPECHECK_CMD" ]; then "${CHILD_ENV[@]}" bash -euo pipefail -c "$TYPECHECK_CMD" 2>&1 | tee -a /tmp/ai-work/child-test.log || PASSED=false; fi
+          if [ "$PASSED" = "true" ]; then "${CHILD_ENV[@]}" bash -euo pipefail -c "$TEST_CMD" 2>&1 | tee -a /tmp/ai-work/child-test.log || PASSED=false; fi
+          if [ "$PASSED" != "true" ] && [ -s /tmp/ai-work/child-test.log ]; then tail -c 8192 /tmp/ai-work/child-test.log > /tmp/ai-work/test-failure.txt; fi
           echo "passed=${PASSED}" >> "$GITHUB_OUTPUT"
           echo "Child typecheck + full test suite passed: ${PASSED}"
 
@@ -346,7 +348,7 @@ jobs:
           GIT_INDEX_FILE=/tmp/ai-work/tmp.index git add -A -- .
           GIT_INDEX_FILE=/tmp/ai-work/tmp.index git diff --cached --binary --no-color --no-ext-diff --no-textconv HEAD > /tmp/ai-work/bundle/candidate.patch
           rm -f /tmp/ai-work/tmp.index
-          for f in claude-raw.json touched-manifest.json; do
+          for f in claude-raw.json touched-manifest.json test-failure.txt; do
             if [ -f "/tmp/ai-work/${f}" ]; then cp -- "/tmp/ai-work/${f}" "/tmp/ai-work/bundle/${f}"; fi
           done
           export TESTS_PASSED GATE_PASSED
@@ -527,6 +529,7 @@ jobs:
             --claude-md /tmp/ai-work/claude-md-baseline.md \
             --problem /tmp/ai-work/problem.md \
             --claude-json /tmp/ai-work/bundle/claude-raw.json \
+            --test-failure-file /tmp/ai-work/bundle/test-failure.txt \
             --manifest-in /tmp/ai-work/bundle/touched-manifest.json \
             --out /tmp/ai-work/layer4-result.json \
             --openai-usage-out /tmp/ai-work/openai-usage.json \
