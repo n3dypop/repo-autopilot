@@ -1110,5 +1110,29 @@ describe('Phase 8: feature_flag_mechanism none (flagless prototypes)', () => {
     assert.equal(failedTestRun.approved, false);
     assert.ok(failedTestRun.reasons.some((r) => /Test\/typecheck output: .*error TS2345/.test(r)));
     assert.ok(failedTestRun.reasons.some((r) => /Prior audit: .*last_received_at/.test(r)));
+
+    // REQ-029: when a subsequent OpenAI audit rejects for a new reason, earlier audit items are carried forward as "Earlier audit check (keep satisfied)".
+    const secondRejectRun = await runLayer5Product({
+      ...protoOpts({
+        productMdText: PRODUCT_NONE,
+        diffText: FLAGLESS_DIFF,
+        testsPassed: true,
+        kind: 'issue',
+        number: 4,
+        repo: 'acme/app',
+        env: { GH_TOKEN: 'tok' },
+        mockOpenaiJson: prototypeOutput({
+          approved: false,
+          flag_verified: null,
+          behavior_change_tested: false,
+          non_goals_respected: true,
+          blocking_reasons: ['Reject calendar-invalid ISO dates such as 2026-02-30.'],
+        }, { feature_flag_name: null }),
+        fetchImpl: async () => new Response(JSON.stringify([{ id: 10, user: { login: 'github-actions[bot]', type: 'Bot' }, body: rejBody }]), { status: 200 }),
+      }).opts,
+    });
+    assert.equal(secondRejectRun.approved, false);
+    assert.ok(secondRejectRun.reasons.some((r) => /Audit: Reject calendar-invalid ISO dates/.test(r)));
+    assert.ok(secondRejectRun.reasons.some((r) => /Earlier audit check \(keep satisfied\): .*last_received_at/.test(r)));
   });
 });

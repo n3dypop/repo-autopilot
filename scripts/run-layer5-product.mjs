@@ -1402,11 +1402,17 @@ export async function runLayer5Product(options = {}) {
     const rawFailLog = testFailureInput ?? (await readOptional(testFailurePath, readFileImpl)) ?? '';
     for (const hl of extractTestFailureHighlights(rawFailLog)) finalReasons.push(`Test/typecheck output: ${hl}`);
   }
-  if (!decision.approved && !audit) {
+  if (!decision.approved) {
     const prior = await collectPriorRejectionFeedback({ repo, number, marker: MARKER, token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '', fetchImpl, apiBaseUrl, dryRun, logger });
+    const existingNorm = new Set(finalReasons.map((r) => r.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()));
+    const prefix = audit ? 'Earlier audit check (keep satisfied)' : 'Prior audit';
     for (const line of extractCarriedAuditLines(prior)) {
       const cleanLine = line.replace(/^-\s*(?:Audit:\s*)?/, '').trim();
-      if (cleanLine) finalReasons.push(`Prior audit: ${cleanLine}`);
+      const norm = cleanLine.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (cleanLine && !existingNorm.has(norm) && !existingNorm.has(`audit ${norm}`)) {
+        existingNorm.add(norm);
+        finalReasons.push(`${prefix}: ${cleanLine}`);
+      }
     }
   }
   const result = {

@@ -552,12 +552,12 @@ export function extractTestFailureHighlights(logText) {
   return out;
 }
 
-/** Extract prior OpenAI audit bullet/section lines so a pre-audit test failure does not erase them on upsert. */
+/** Extract prior OpenAI audit bullet/section lines so consecutive stateless retries do not regress on earlier checks. */
 export function extractCarriedAuditLines(priorFeedbackText) {
   const lines = String(priorFeedbackText ?? '').replace(/\r\n?/g, '\n').split('\n');
-  const auditBullets = lines.filter((l) => /^-\s+(?:Audit:|Prior audit:|🔴|🟠|🟡|🟢)/.test(l.trim()))
-    .map((l) => l.trim().replace(/^-\s+Prior audit:\s*/, '- Audit: '))
-    .slice(0, 8);
+  const auditBullets = lines.filter((l) => /^-\s+(?:Audit:|Prior audit:|Earlier audit check \(keep satisfied\):|🔴|🟠|🟡|🟢)/.test(l.trim()))
+    .map((l) => l.trim().replace(/^-\s+(?:Prior audit|Earlier audit check \(keep satisfied\)):\s*/, '- Audit: '))
+    .slice(0, 6);
   return [...new Set(auditBullets)];
 }
 
@@ -898,11 +898,17 @@ export async function runLayer4Verify(options = {}) {
     const rawFailLog = testFailureInput ?? (await readOptional(testFailurePath, readFileImpl)) ?? '';
     for (const hl of extractTestFailureHighlights(rawFailLog)) finalReasons.push(`Test/typecheck output: ${hl}`);
   }
-  if (!approved && !verdict) {
+  if (!approved) {
     const prior = await collectPriorRejectionFeedback({ repo, number, marker: MARKER, token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '', fetchImpl, apiBaseUrl, dryRun, logger });
+    const existingNorm = new Set(finalReasons.map((r) => r.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()));
+    const prefix = verdict ? 'Earlier audit check (keep satisfied)' : 'Prior audit';
     for (const line of extractCarriedAuditLines(prior)) {
       const cleanLine = line.replace(/^-\s*(?:Audit:\s*)?/, '').trim();
-      if (cleanLine) finalReasons.push(`Prior audit: ${cleanLine}`);
+      const norm = cleanLine.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (cleanLine && !existingNorm.has(norm) && !existingNorm.has(`audit ${norm}`)) {
+        existingNorm.add(norm);
+        finalReasons.push(`${prefix}: ${cleanLine}`);
+      }
     }
   }
   const result = {
