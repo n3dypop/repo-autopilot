@@ -614,4 +614,50 @@ describe('REQ-010 fixes: unreviewed files, enumeration failure, pre-test gate, f
     ]);
     assert.ok(formatLayer4ResultComment({ approved: false, reasons: ['Child typecheck / full test suite did not pass', `Test/typecheck output: ${highlights[0]}`], tier: 'A', number: 4 }).includes('error TS2345'));
   });
+
+  test('REQ-030: collectAuditorContext extracts cited file ranges and same-file called helpers while blocking secrets and symlinks', async () => {
+    const { collectAuditorContext, collectFixDiff } = await import('../scripts/run-layer4-verify.mjs');
+    const files = new Map([
+      ['/ws/packages/core/src/view.ts', Array.from({ length: 30 }, (_, i) => `export const line${i + 1} = "${i + 1 === 12 ? 'last_received_at' : 'x'}";`).join('\n')],
+      ['/ws/packages/scriptable/Headroom.js', [
+        ...Array.from({ length: 45 }, (_, i) => (i === 5 ? 'function formatDuration(ms) { return Math.max(0, ms) + "ms"; }' : `// filler ${i}`)),
+      ].join('\n')],
+      ['/ws/.env', 'SECRET_KEY=never_read'],
+    ]);
+    const ctx = await collectAuditorContext({
+      cwd: '/ws',
+      problem: 'Evidence: packages/core/src/view.ts:10-15 and .env and packages/core/src/symlink.ts:1-5',
+      diff: 'diff --git a/packages/scriptable/Headroom.js b/packages/scriptable/Headroom.js\n@@ -40,1 +40,2 @@\n+const s = formatDuration(10);\n',
+      changedFiles: ['packages/scriptable/Headroom.js'],
+      realpathImpl: async (p) => {
+        const norm = p.replace(/\\/g, '/');
+        if (norm.endsWith('symlink.ts')) return '/outside/secret.ts';
+        return norm;
+      },
+      lstatImpl: async (p) => {
+        const norm = p.replace(/\\/g, '/');
+        if (!files.has(norm) && !norm.endsWith('symlink.ts')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return { isSymbolicLink: () => false, isFile: () => true };
+      },
+      readFileImpl: async (p) => files.get(p.replace(/\\/g, '/')) ?? '',
+    });
+    assert.match(ctx, /packages\/core\/src\/view\.ts \(L1-L30\)/);
+    assert.match(ctx, /12: export const line12 = "last_received_at"/);
+    assert.match(ctx, /Headroom\.js :: formatDuration/);
+    assert.doesNotMatch(ctx, /SECRET_KEY|symlink\.ts/);
+
+    // collectFixDiff uses -U15 first and falls back to -U3 when -U15 exceeds WIDE_DIFF_FALLBACK_BYTES.
+    const diffCalls = [];
+    const fallbackDiff = await collectFixDiff({
+      cwd: '/ws',
+      porcelainText: ' M a.js\n',
+      execImpl: async (_cmd, args) => {
+        diffCalls.push(args);
+        return args.includes('-U15') ? 'x'.repeat(50000) : 'diff --git a/a.js b/a.js\n+ok\n';
+      },
+    });
+    assert.equal(diffCalls.length, 2);
+    assert.ok(diffCalls[0].includes('-U15') && !diffCalls[1].includes('-U15'));
+    assert.match(fallbackDiff, /\+ok/);
+  });
 });
