@@ -30,10 +30,13 @@ They call them through the two caller templates in
 
 - **Engine (this repository):** workflows, `scripts/`, `prompts/`, `schemas/`, `config/tiers.json` and
   `config/pricing.json`. You upgrade one engine and every child repository picks up the change.
-- **Context (each child repository):** `CLAUDE.md`, which holds the engineering contract (commands,
-  `test_file_regex`, `security_critical_paths`, per-layer bot constraints), and `PRODUCT.md`, which
-  holds the product contract (users, North Star, **Strict Non-Goals**, feature flag convention).
-  The AIs read these files as the source of truth for that repository.
+- **Context (each child repository):** `engineering.md` (legacy fallback: `CLAUDE.md`), which holds
+  the engineering contract (commands, `test_file_regex`, `security_critical_paths`, per-layer bot
+  constraints), and `product.md` (legacy fallback: `PRODUCT.md`), which holds the product contract
+  (users, North Star, **Strict Non-Goals**, feature flag convention). By default, `onboard-repo.mjs`
+  publishes these onto a **remote-only orphan branch (`refs/heads/autopilot-config`)** so `main` and
+  local working trees stay 100% free of `CLAUDE.md` / `AGENTS.md` files that could interfere with
+  interactive local coding agents.
 
 ### Two AIs checking each other
 
@@ -101,7 +104,8 @@ AI step, and the diff it produces is untrusted input to Job 2. For high-assuranc
 also do the following:
 
 - Keep the same-repository fork guards.
-- Protect `CLAUDE.md`, `PRODUCT.md` and the CI files with CODEOWNERS.
+- Protect `refs/heads/autopilot-config` (via a GitHub Branch Ruleset restricting updates/deletions to
+  repository admins) as well as `CLAUDE.md`, `PRODUCT.md` and `.github/workflows/**` with CODEOWNERS.
 - Review every AI Draft PR before you mark it ready.
 
 ### Operational notes
@@ -123,7 +127,27 @@ also do the following:
 
 ## 2. 5-Minute Child Repository Onboarding
 
-### Step 1: Add the context contracts
+### Recommended: 1-Command Zero-Local-Footprint Onboarding (`onboard-repo.mjs`)
+
+Run [`scripts/onboard-repo.mjs`](scripts/onboard-repo.mjs) from a clone of `repo-autopilot` (requires Node.js 22 and an authenticated `gh` CLI):
+
+```bash
+# Onboard a new child repository (auto-detects stack, publishes remote `autopilot-config`,
+# creates all 7 labels + Discussions + Actions PR permissions, and opens a SHA-pinned workflow PR):
+node scripts/onboard-repo.mjs --repo OWNER/CHILD_REPO --tier A
+
+# Export generated `engineering.md`, `product.md`, and workflows locally first (or dry-run):
+node scripts/onboard-repo.mjs --repo OWNER/CHILD_REPO --tier A --export-dir /tmp/autopilot-preview --dry-run
+
+# Migrate an existing child repo away from `.github/autopilot/CLAUDE.md` & `PRODUCT.md` on `main`:
+node scripts/onboard-repo.mjs --repo OWNER/CHILD_REPO --tier A --migrate-from-repo
+```
+
+Why `refs/heads/autopilot-config`? Interactive local agents (Claude Code, Codex, Cursor) recursively scan checkouts for `CLAUDE.md` and `AGENTS.md`. Storing `engineering.md` and `product.md` on the remote-only `autopilot-config` branch keeps `main` and local checkouts completely free of CI contract files while `scripts/fetch-autopilot-config.mjs` loads them securely into `/tmp/ai-work` during GitHub Actions runs.
+
+---
+
+### Manual Alternative — Step 1: Add the context contracts
 
 Copy the templates into the **root** of the child repository:
 

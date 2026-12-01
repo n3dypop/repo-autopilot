@@ -32,8 +32,8 @@ export const OPEN_PR_LIMIT = 3;
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const NODE_VERSION_RE = /^\d+(?:\.\d+){0,2}$/;
 
-export const CLAUDE_MD_CANDIDATES = Object.freeze(['.github/autopilot/CLAUDE.md', 'CLAUDE.md']);
-export const PRODUCT_MD_CANDIDATES = Object.freeze(['.github/autopilot/PRODUCT.md', 'PRODUCT.md']);
+export const CLAUDE_MD_CANDIDATES = Object.freeze(['.github/autopilot/engineering.md', '.github/autopilot/CLAUDE.md', 'CLAUDE.md']);
+export const PRODUCT_MD_CANDIDATES = Object.freeze(['.github/autopilot/product.md', '.github/autopilot/PRODUCT.md', 'PRODUCT.md']);
 
 /**
  * Locate a child contract file. `explicitPath` wins; otherwise the first existing candidate under `workspace`.

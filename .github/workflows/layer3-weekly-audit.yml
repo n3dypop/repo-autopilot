@@ -139,13 +139,18 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GH_TOKEN: ${{ github.token }}
+          AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
         run: |
           set -euo pipefail
+          node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs \
+            --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
+            --product-out /tmp/ai-work/baseline-PRODUCT.md
           gh label create ai-weekly-audit --repo "$GITHUB_REPOSITORY" --color B60205 --description "repo-autopilot Layer 3 weekly audit" 2>/dev/null || true
           node /tmp/repo-autopilot/scripts/run-layer3-audit.mjs \
             --phase audit \
             --tier "$REPO_TIER" \
             --workspace "$GITHUB_WORKSPACE" \
+            --claude-md /tmp/ai-work/baseline-CLAUDE.md \
             --out /tmp/ai-work/audit.json \
             --openai-usage-out /tmp/ai-work/openai-usage.json \
             --claude-prompt-out /tmp/ai-work/claude-doc-prompt.md \

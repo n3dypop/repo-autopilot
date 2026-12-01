@@ -155,38 +155,20 @@ jobs:
           # Pin the Node 22 engine executable: the later child setup-node replaces `node` on PATH.
           echo "ENGINE_NODE=$(command -v node)" >> "$GITHUB_ENV"
 
-      # PR runs: the PR head is untrusted, so CLAUDE.md (security_critical_paths, commands) and PRODUCT.md
-      # (Strict Non-Goals, flag convention) come from the trusted base branch.
+      # PR runs: the PR head is untrusted, so contracts come from remote `autopilot-config` or the trusted base branch.
       - name: Read trusted CLAUDE.md / PRODUCT.md baselines
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
-          if [ -n "${PR_NUMBER:-}" ]; then
-            if [ -z "${BASE_REF:-}" ]; then echo "::error::PR run without a base ref"; exit 1; fi
-            AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::${AUTH_B64}"
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              fetch --no-tags --depth 1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            for f in CLAUDE.md PRODUCT.md; do
-              if git cat-file -e "origin/${BASE_REF}:.github/autopilot/${f}" 2>/dev/null; then
-                git show "origin/${BASE_REF}:.github/autopilot/${f}" > "/tmp/ai-work/baseline-${f}"
-              elif git cat-file -e "origin/${BASE_REF}:${f}" 2>/dev/null; then
-                git show "origin/${BASE_REF}:${f}" > "/tmp/ai-work/baseline-${f}"
-              else
-                echo "::notice::Base branch ${BASE_REF} has no ${f}; using an empty baseline."
-                : > "/tmp/ai-work/baseline-${f}"
-              fi
-            done
-          else
-            for f in CLAUDE.md PRODUCT.md; do
-              if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/${f}" ]; then cp "${GITHUB_WORKSPACE}/.github/autopilot/${f}" "/tmp/ai-work/baseline-${f}"
-              elif [ -f "${GITHUB_WORKSPACE}/${f}" ]; then cp "${GITHUB_WORKSPACE}/${f}" "/tmp/ai-work/baseline-${f}"
-              else : > "/tmp/ai-work/baseline-${f}"; fi
-            done
-          fi
+          PR_ARGS=()
+          if [ -n "${PR_NUMBER:-}" ]; then PR_ARGS=(--pr-run --base-ref "${BASE_REF:-}"); fi
+          node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs "${PR_ARGS[@]}" \
+            --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
+            --product-out /tmp/ai-work/baseline-PRODUCT.md
 
       # Fails closed (step error) when PRODUCT.md sets a feature_flag_default other than off.
       - name: Resolve tier, child commands and Claude prompt
@@ -420,37 +402,20 @@ jobs:
           rm -rf /tmp/ai-work
           mkdir -p /tmp/ai-work/bundle
 
-      # The policy baselines are re-read from the trusted base branch on this runner (never from Job 1).
+      # The policy baselines are re-read from remote `autopilot-config` / the trusted base branch on this runner (never from Job 1).
       - name: Read trusted CLAUDE.md / PRODUCT.md baselines
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
-          if [ -n "${PR_NUMBER:-}" ]; then
-            if [ -z "${BASE_REF:-}" ]; then echo "::error::PR run without a base ref"; exit 1; fi
-            AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::${AUTH_B64}"
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              fetch --no-tags --depth 1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            for f in CLAUDE.md PRODUCT.md; do
-              if git cat-file -e "origin/${BASE_REF}:.github/autopilot/${f}" 2>/dev/null; then
-                git show "origin/${BASE_REF}:.github/autopilot/${f}" > "/tmp/ai-work/baseline-${f}"
-              elif git cat-file -e "origin/${BASE_REF}:${f}" 2>/dev/null; then
-                git show "origin/${BASE_REF}:${f}" > "/tmp/ai-work/baseline-${f}"
-              else
-                echo "::notice::Base branch ${BASE_REF} has no ${f}; using an empty baseline."
-                : > "/tmp/ai-work/baseline-${f}"
-              fi
-            done
-          else
-            for f in CLAUDE.md PRODUCT.md; do
-              if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/${f}" ]; then cp "${GITHUB_WORKSPACE}/.github/autopilot/${f}" "/tmp/ai-work/baseline-${f}"
-              elif [ -f "${GITHUB_WORKSPACE}/${f}" ]; then cp "${GITHUB_WORKSPACE}/${f}" "/tmp/ai-work/baseline-${f}"
-              else : > "/tmp/ai-work/baseline-${f}"; fi
-            done
-          fi
+          PR_ARGS=()
+          if [ -n "${PR_NUMBER:-}" ]; then PR_ARGS=(--pr-run --base-ref "${BASE_REF:-}"); fi
+          node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs "${PR_ARGS[@]}" \
+            --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
+            --product-out /tmp/ai-work/baseline-PRODUCT.md
 
       - name: Resolve tier and trusted policy
         id: cfg

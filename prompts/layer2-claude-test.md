@@ -31,9 +31,10 @@ automatically unless they pass four mechanical gates:
 
 ## Procedure
 
-1. Read `.github/autopilot/CLAUDE.md` (or the root `CLAUDE.md` if that does not exist) and inspect the
-   `## Targets` JSON section provided inline in this prompt. For each target, read the source file
-   and any existing tests for it.
+1. Check the `## Trusted Engineering Contract (baseline)` section in Run Context first (or read
+   `.github/autopilot/engineering.md`, `.github/autopilot/CLAUDE.md`, or root `CLAUDE.md` if absent) and
+   inspect the `## Targets` JSON section provided inline in this prompt. For each target, read the
+   source file and any existing tests for it.
 2. Write tests for the listed `scenarios_to_test`, prioritising currently uncovered branches and error
    paths. Assert on observable behaviour, not implementation details.
 3. Run each touched test file with the single-file test command from Run Context, then run it **a

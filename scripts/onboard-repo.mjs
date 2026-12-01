@@ -1,0 +1,1634 @@
+#!/usr/bin/env node
+// One-command child-repository onboarding & migration CLI for `repo-autopilot`.
+// Zero external dependencies, Node.js 22 ESM. All side effects (`execImpl`, `readFileImpl`, `writeFileImpl`)
+// are injectable for 100% offline unit tests and `--dry-run` previews.
+//
+// Key design:
+//   1. Publishes child contracts as `engineering.md` & `product.md` onto a remote-only orphan/config
+//      branch (`refs/heads/autopilot-config` by default) via the GitHub Git Data API — keeping the child
+//      repository's `main` branch and local working tree 100% free of `CLAUDE.md`, `AGENTS.md`, or `PRODUCT.md`
+//      so interactive local coding agents never experience instruction collisions.
+//   2. Auto-detects stack (`node` / `python` / `go`), package manager, test/coverage commands (Istanbul,
+//      Vitest, Jest, native `node --test` LCOV, monorepo `packages/*`, `pytest`, `go test`), and `test_file_regex`.
+//   3. Supports `--migrate-from-repo` to copy existing `.github/autopilot/{engineering,CLAUDE}.md` and
+//      `.github/autopilot/{product,PRODUCT}.md` onto remote `refs/heads/autopilot-config` while deleting
+//      legacy `.github/autopilot/CLAUDE.md` & `.github/autopilot/PRODUCT.md` from the default branch in the PR.
+//   4. Provisions labels (7), Discussions, and Actions PR permissions via `gh`, and opens a SHA-pinned
+//      `.github/workflows/ai-qa-events.yml` + `ai-qa-schedules.yml` Pull Request.
+import { readFile, writeFile, mkdir, readdir, stat, lstat, realpath } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { assertSafeRefName, DEFAULT_CONFIG_BRANCH } from './fetch-autopilot-config.mjs';
+
+const ENGINE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SAFE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SHA40_RE = /^[0-9a-f]{40}$/i;
+const SAFE_CMD_VALUE_RE = /^[^\r\n\0]+$/;
+const RESERVED_PRIMARY_BRANCHES = new Set(['main', 'master', 'develop', 'trunk', 'production', 'staging', 'release']);
+const ALLOWED_CONFIG_TREE_PATHS = new Set(['engineering.md', 'autopilot.md', 'CLAUDE.md', 'product.md', 'PRODUCT.md']);
+const CONTRACT_CANDIDATES = new Set([
+  '.github/autopilot/engineering.md',
+  '.github/autopilot/CLAUDE.md',
+  'CLAUDE.md',
+  '.github/autopilot/product.md',
+  '.github/autopilot/PRODUCT.md',
+  'PRODUCT.md',
+]);
+
+export function assertDistinctOnboardingBranches({
+  defaultBranch = 'main',
+  configBranch = DEFAULT_CONFIG_BRANCH,
+  prBranch = 'autopilot/onboard',
+  syncConfigOnly = false,
+  forcePrBranch = false,
+}) {
+  const def = assertSafeRefName(defaultBranch, 'base-branch');
+  const cfg = assertSafeRefName(configBranch, 'config-branch');
+  if (cfg === def || RESERVED_PRIMARY_BRANCHES.has(cfg)) {
+    throw new Error(`Refusing unsafe --config-branch "${cfg}" (must be distinct from "${def}" and primary branches)`);
+  }
+  if (!syncConfigOnly) {
+    const pr = assertSafeRefName(prBranch, 'pr-branch');
+    if (pr === def || pr === cfg || RESERVED_PRIMARY_BRANCHES.has(pr)) {
+      throw new Error(`Refusing unsafe --pr-branch "${pr}" (must be distinct from "${def}", "${cfg}", and primary branches)`);
+    }
+    if (!forcePrBranch && !pr.startsWith('autopilot/')) {
+      throw new Error(`--pr-branch "${pr}" must start with "autopilot/" (or pass --force-pr-branch)`);
+    }
+  }
+}
+
+export const REQUIRED_LABELS = Object.freeze([
+  { name: 'deep-audit', color: 'B60205', description: 'Layer 1: re-run PR review with deep-audit models' },
+  { name: 'ai-nightly-tests', color: '0E8A16', description: 'Layer 2: AI-generated nightly test PRs' },
+  { name: 'ai-weekly-audit', color: '5319E7', description: 'Layer 3: weekly security/debt audit' },
+  { name: 'ai-fix', color: 'D93F0B', description: 'Layer 4: request a minimal-diff AI fix' },
+  { name: 'ai-prototype', color: '1D76DB', description: 'Layer 5: request a feature-flagged MVP Draft PR' },
+  { name: 'ai-cost-report', color: 'FBCA04', description: 'Monthly AI cost & credit report' },
+  { name: 'ai-doc-sync', color: 'C5DEF5', description: 'Layer 3: AI documentation-sync Draft PRs' },
+]);
+
+export const LEGACY_CONTRACT_PATHS = Object.freeze([
+  '.github/autopilot/CLAUDE.md',
+  '.github/autopilot/PRODUCT.md',
+]);
+
+function defaultExec(cmd, args, { cwd, input, maxBuffer = 16 * 1024 * 1024 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0;
+    let errLen = 0;
+    child.stdout.on('data', (buf) => {
+      outLen += buf.length;
+      if (outLen <= maxBuffer) outChunks.push(buf);
+    });
+    child.stderr.on('data', (buf) => {
+      errLen += buf.length;
+      if (errLen <= maxBuffer) errChunks.push(buf);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      const stdout = Buffer.concat(outChunks).toString('utf8');
+      const stderr = Buffer.concat(errChunks).toString('utf8');
+      if (code === 0) return resolve(stdout);
+      const err = new Error(`Command failed (${cmd} ${args.slice(0, 3).join(' ')}): ${stderr.trim() || `exit ${code}`}`);
+      err.code = code;
+      err.stdout = stdout;
+      err.stderr = stderr;
+      reject(err);
+    });
+    if (input !== undefined && input !== null) child.stdin.end(input);
+    else child.stdin.end();
+  });
+}
+
+export function parseGitHubRepoSlug(raw) {
+  const s = String(raw ?? '').trim();
+  if (SAFE_REPO_RE.test(s) && !s.endsWith('.git')) return s;
+  const m = s.match(/github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
+  if (m && SAFE_REPO_RE.test(m[1])) return m[1];
+  throw new Error(`Invalid GitHub repository slug (expected owner/name): ${JSON.stringify(raw)}`);
+}
+
+function parseJsonSafe(raw) {
+  try {
+    return JSON.parse(String(raw ?? ''));
+  } catch {
+    return null;
+  }
+}
+
+function cleanSingleLine(val, fallback) {
+  const s = String(val ?? '').replace(/\s+/g, ' ').trim();
+  return s && SAFE_CMD_VALUE_RE.test(s) ? s : fallback;
+}
+
+function extractFirstReadmeSummary(readme, repoName) {
+  const lines = String(readme ?? '').replace(/\r\n?/g, '\n').split('\n');
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#') || line.startsWith('![') || line.startsWith('[!') || line.startsWith('>') || line.startsWith('```') || line.startsWith('<!--') || line.startsWith('|') || line.startsWith('- ')) continue;
+    const stripped = line.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*_`]/g, '').trim();
+    if (stripped.length >= 16) return stripped.slice(0, 220);
+  }
+  return `${repoName} helps developers ship reliable software faster with minimal operational overhead.`;
+}
+
+function parseMajorNodeVersion(raw) {
+  const m = String(raw ?? '').match(/(\d{2})/);
+  if (!m) return '22';
+  const n = Number.parseInt(m[1], 10);
+  return n >= 18 && n <= 26 ? String(n) : '22';
+}
+
+// ---------------------------------------------------------------------------
+// Stack auto-detection (`node` | `python` | `go`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Inspect repository manifest files and file list to infer stack & canonical commands.
+ * @param {object} snapshot
+ * @param {Record<string, string>} [snapshot.files] map of repo-relative path -> UTF-8 content
+ * @param {string[]} [snapshot.paths] repo-relative file paths present at HEAD
+ * @param {object} [opts]
+ */
+export function detectRepoStack(snapshot = {}, opts = {}) {
+  const files = snapshot.files ?? {};
+  const pathSet = new Set([...Object.keys(files), ...(snapshot.paths ?? [])].map((p) => p.replace(/\\/g, '/')));
+  const has = (p) => pathSet.has(p);
+  const repoName = String(opts.repoName || 'project').split('/').pop();
+  const readme = files['README.md'] || files['readme.md'] || '';
+  const oneLiner = extractFirstReadmeSummary(readme, repoName);
+
+  const forcedRuntime = opts.runtimeOverride ? String(opts.runtimeOverride).trim() : '';
+  if (forcedRuntime && !['node', 'python', 'go'].includes(forcedRuntime)) {
+    throw new Error(`Invalid runtime "${forcedRuntime}" (expected node, python or go)`);
+  }
+
+  let runtime = forcedRuntime;
+  if (!runtime) {
+    if (has('package.json')) runtime = 'node';
+    else if (has('pyproject.toml') || has('requirements.txt') || has('setup.py')) runtime = 'python';
+    else if (has('go.mod')) runtime = 'go';
+    else runtime = 'node';
+  }
+
+  if (runtime === 'go') {
+    const goMod = files['go.mod'] ?? '';
+    const goVer = goMod.match(/^go\s+(\d+\.\d+)/m)?.[1] ?? '1.22';
+    return {
+      runtime: 'go',
+      language: 'Go',
+      framework: 'Go module',
+      package_manager: 'go',
+      version_key: 'go_version',
+      version_value: goVer,
+      install: 'go mod download',
+      typecheck: 'go vet ./...',
+      lint: has('.golangci.yml') || has('.golangci.yaml') ? 'golangci-lint run' : 'go vet ./...',
+      test: 'go test ./...',
+      test_single: 'go test ./{dir}',
+      test_coverage: 'go test -coverprofile=coverage.out ./...',
+      coverage_output: 'coverage.out',
+      test_file_regex: '(^|/)[^/]+_test\\.go$',
+      source_dirs: has('cmd') || has('internal') ? '`cmd/`, `internal/`' : 'repository root packages',
+      test_dirs: 'colocated `*_test.go`',
+      security_critical_paths: ['**/auth/**', '**/crypto/**', '.github/**'],
+      oneLiner,
+    };
+  }
+
+  if (runtime === 'python') {
+    const pyproj = files['pyproject.toml'] ?? '';
+    const pm = has('uv.lock') || /\[tool\.uv\]/.test(pyproj)
+      ? 'uv'
+      : has('poetry.lock') || /\[tool\.poetry\]/.test(pyproj)
+        ? 'poetry'
+        : 'pip';
+    const runPrefix = pm === 'uv' ? 'uv run ' : pm === 'poetry' ? 'poetry run ' : '';
+    const install = pm === 'uv'
+      ? 'uv sync'
+      : pm === 'poetry'
+        ? 'poetry install'
+        : has('requirements-dev.txt')
+          ? 'pip install -r requirements-dev.txt'
+          : has('requirements.txt')
+            ? 'pip install -r requirements.txt'
+            : 'pip install -e .';
+    const hasMypy = /mypy/.test(pyproj) || has('mypy.ini');
+    const hasRuff = /ruff/.test(pyproj) || has('ruff.toml');
+    const framework = /fastapi/i.test(pyproj) ? 'FastAPI' : /django/i.test(pyproj) ? 'Django' : /flask/i.test(pyproj) ? 'Flask' : 'Python';
+    return {
+      runtime: 'python',
+      language: 'Python',
+      framework,
+      package_manager: pm,
+      version_key: 'python_version',
+      version_value: '3.12',
+      install,
+      typecheck: hasMypy ? `${runPrefix}mypy .` : `${runPrefix}python -m compileall -q .`,
+      lint: hasRuff ? `${runPrefix}ruff check .` : `${runPrefix}python -m compileall -q .`,
+      test: `${runPrefix}pytest`,
+      test_single: `${runPrefix}pytest <file>`,
+      test_coverage: `${runPrefix}pytest --cov --cov-report=json:coverage.json`,
+      coverage_output: 'coverage.json',
+      test_file_regex: '(^|/)(tests?/.+\\.py|test_[^/]+\\.py|[^/]+_test\\.py)$',
+      source_dirs: has('src') ? '`src/`' : '`app/` / package directories',
+      test_dirs: '`tests/` (`test_*.py` / `*_test.py`)',
+      security_critical_paths: ['**/migrations/**', '**/auth/**', '.github/**'],
+      oneLiner,
+    };
+  }
+
+  // Node.js / TypeScript
+  const pkg = parseJsonSafe(files['package.json']) ?? {};
+  const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+  const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+  const pm = String(pkg.packageManager ?? '').startsWith('pnpm') || has('pnpm-lock.yaml')
+    ? 'pnpm'
+    : String(pkg.packageManager ?? '').startsWith('yarn') || has('yarn.lock')
+      ? 'yarn'
+      : 'npm';
+  const runScript = (name) => (pm === 'npm' ? `npm run ${name}` : `${pm} run ${name}`);
+  const hasTs = Boolean(allDeps.typescript || has('tsconfig.json') || [...pathSet].some((p) => p.endsWith('/tsconfig.json')));
+  const nodeVersion = parseMajorNodeVersion(files['.nvmrc'] || files['.node-version'] || pkg.engines?.node || '22');
+
+  let framework = hasTs ? 'TypeScript (Node.js)' : 'Node.js (ESM)';
+  if (allDeps.next) framework = 'Next.js';
+  else if (allDeps.wrangler || [...pathSet].some((p) => p.endsWith('wrangler.toml') || p.endsWith('wrangler.jsonc'))) framework = 'Cloudflare Workers + Node.js';
+  else if (allDeps.vite) framework = 'Vite';
+  else if (allDeps.fastify) framework = 'Fastify';
+  else if (allDeps.hono) framework = 'Hono';
+  else if (allDeps.express) framework = 'Express';
+
+  const install = pm === 'pnpm'
+    ? 'pnpm install --frozen-lockfile'
+    : pm === 'yarn'
+      ? 'yarn install --immutable'
+      : has('package-lock.json')
+        ? 'npm ci'
+        : 'npm install';
+
+  const typecheck = scripts.typecheck
+    ? runScript('typecheck')
+    : scripts['check:types']
+      ? runScript('check:types')
+      : hasTs && has('tsconfig.json')
+        ? 'npx tsc --noEmit'
+        : 'node --version';
+
+  const lint = scripts.lint ? runScript('lint') : typecheck;
+  const test = scripts.test ? (pm === 'npm' ? 'npm test' : `${pm} test`) : 'node --test';
+
+  const testScriptBody = String(scripts.test ?? '');
+  const covScriptName = ['test:coverage', 'coverage', 'test:cov'].find((k) => Boolean(scripts[k]));
+  const covScriptBody = covScriptName ? String(scripts[covScriptName]) : '';
+  const usesVitest = Boolean(allDeps.vitest || /vitest/.test(testScriptBody) || /vitest/.test(covScriptBody));
+  const usesJest = Boolean(allDeps.jest || /jest/.test(testScriptBody));
+  const usesNodeTest = /node\s+.*--test/.test(testScriptBody) || (!usesVitest && !usesJest && !scripts.test);
+
+  let testSingle = 'node --test <file>';
+  if (usesVitest) testSingle = pm === 'pnpm' ? 'pnpm exec vitest run <file>' : 'npx vitest run <file>';
+  else if (usesJest) testSingle = pm === 'pnpm' ? 'pnpm exec jest <file>' : 'npx jest <file>';
+  else if (hasTs && (allDeps.tsx || /--import\s+tsx/.test(testScriptBody))) testSingle = 'npx tsx --test <file>';
+
+  let testCoverage;
+  let coverageOutput = 'coverage/lcov.info';
+  if (covScriptName) {
+    testCoverage = runScript(covScriptName);
+    if (/coverage-summary\.json|json-summary/.test(covScriptBody)) coverageOutput = 'coverage/coverage-summary.json';
+    else if (/lcov/.test(covScriptBody)) coverageOutput = 'coverage/lcov.info';
+    else if (usesVitest || usesJest) coverageOutput = 'coverage/coverage-summary.json';
+  } else if (usesVitest) {
+    testCoverage = `${pm === 'pnpm' ? 'pnpm exec' : 'npx'} vitest run --coverage --coverage.reporter=json-summary`;
+    coverageOutput = 'coverage/coverage-summary.json';
+  } else if (usesJest) {
+    testCoverage = `${pm === 'pnpm' ? 'pnpm exec' : 'npx'} jest --coverage --coverageReporters=json-summary`;
+    coverageOutput = 'coverage/coverage-summary.json';
+  } else if (usesNodeTest) {
+    testCoverage = 'node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info';
+    coverageOutput = 'coverage/lcov.info';
+  } else {
+    testCoverage = test;
+    coverageOutput = 'coverage/lcov.info';
+  }
+
+  const isMonorepo = Boolean(pkg.workspaces || has('pnpm-workspace.yaml') || [...pathSet].some((p) => /^packages\/[^/]+\/package\.json$/.test(p)));
+  return {
+    runtime: 'node',
+    language: hasTs ? 'TypeScript' : 'JavaScript',
+    framework: isMonorepo ? `${framework} (monorepo)` : framework,
+    package_manager: pm,
+    version_key: 'node_version',
+    version_value: nodeVersion,
+    install,
+    typecheck,
+    lint,
+    test,
+    test_single: testSingle,
+    test_coverage: testCoverage,
+    coverage_output: coverageOutput,
+    test_file_regex: '(^|/)(__tests__/.*|tests?/.+|.+\\.(test|spec))\\.[cm]?[jt]sx?$',
+    source_dirs: isMonorepo ? '`packages/*/src/`' : has('src') ? '`src/`' : 'repository root modules',
+    test_dirs: isMonorepo ? '`packages/*/test/` or colocated `*.test.ts`' : '`tests/` and/or colocated `*.test.*`',
+    security_critical_paths: ['**/migrations/**', '**/auth*', '.github/**'],
+    oneLiner: cleanSingleLine(pkg.description, '') || oneLiner,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Contract & caller-workflow renderers (zero `CLAUDE.md` / `AGENTS.md` naming)
+// ---------------------------------------------------------------------------
+
+export function renderEngineeringContract(stack, { repo } = {}) {
+  const titleRepo = repo || 'repository';
+  const secList = (stack.security_critical_paths ?? ['**/auth/**', '.github/**']).map((g) => `  - "${g}"`).join('\n');
+  return `# Engineering Contract — ${titleRepo}
+
+> Stored on the remote-only \`${DEFAULT_CONFIG_BRANCH}\` branch (\`engineering.md\`) and read in CI by \`repo-autopilot\`
+> (Layers 1–5). Keeping this file off the default branch ensures interactive local coding agents never treat CI bot
+> constraints as local workspace instructions.
+
+---
+
+## 1. Tech Stack & Runtime
+
+\`\`\`autopilot
+runtime: ${stack.runtime}
+language: ${cleanSingleLine(stack.language, 'TypeScript')}
+framework: ${cleanSingleLine(stack.framework, 'Application')}
+package_manager: ${stack.package_manager}
+${stack.version_key}: ${stack.version_value}
+\`\`\`
+
+- Source code lives in: ${stack.source_dirs}
+- Tests live in: ${stack.test_dirs}
+
+---
+
+## 2. Canonical Commands
+
+\`\`\`autopilot
+install: ${stack.install}
+typecheck: ${stack.typecheck}
+lint: ${stack.lint}
+test: ${stack.test}
+test_single: ${stack.test_single}
+test_coverage: ${stack.test_coverage}
+coverage_output: ${stack.coverage_output}
+\`\`\`
+
+\`\`\`autopilot
+coverage_exclude:
+  - "**/*.generated.*"
+  - "**/dist/**"
+  - "**/vendor/**"
+\`\`\`
+
+---
+
+## 3. Test File Conventions & Gate 1 (Test-Files-Only) Regex
+
+\`\`\`autopilot
+test_file_regex: ${stack.test_file_regex}
+\`\`\`
+
+- Follow existing assertion and fixture conventions in the repository.
+- Run every test or typecheck command as a standalone \`node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>\` call from the repository root.
+
+---
+
+## 4. Mocking & Determinism Policy
+
+- **Offline deterministic tests ONLY:** no live external network calls, real cloud APIs, or unseeded randomness in tests.
+- Stub clocks, timers, and external HTTP boundaries with local fakes/mocks.
+- Clean up temporary directories and environment overrides in \`afterEach\` / \`finally\`.
+
+---
+
+## 5. Security-Critical Paths
+
+\`\`\`autopilot
+security_critical_paths:
+${secList}
+\`\`\`
+
+Changes touching \`security_critical_paths\` require human review and are rejected by automated fix/prototype gates.
+
+---
+
+## 6. Per-Layer Bot Constraints
+
+### Layer 2 (\`ai-nightly-tests\`)
+- **Test files ONLY** matching \`test_file_regex\`; **never modify production code** and **never weaken assertions**.
+- Every target file's line coverage must strictly increase with zero regressions across existing covered files.
+
+### Layer 4 (\`ai-fix\`)
+- **Minimal diff** directly addressing the labeled Issue/PR; add or update a regression test proving the fix.
+- **Never touch** migrations, auth, billing, secrets, or workflow definitions without human review.
+
+### Layer 5 (\`ai-prototype\`)
+- Respect **Strict Non-Goals** in \`product.md\`, keep operational footprint zero-cost unless explicitly requested, and open as a **Draft PR** with behavior-verifying tests.
+`;
+}
+
+export function renderProductContract(stack, {
+  repo,
+  stage = 'pre-pmf',
+  monetization = 'none',
+  bottleneck = 'activation',
+  flagMechanism = 'env',
+} = {}) {
+  const titleRepo = repo || 'repository';
+  const useNone = flagMechanism === 'none';
+  return `# Product Strategy Contract — ${titleRepo}
+
+> Stored on the remote-only \`${DEFAULT_CONFIG_BRANCH}\` branch (\`product.md\`) and read by \`repo-autopilot\` Layer 5
+> (\`ux-friction\`, \`pm-ideation\`, and \`ai-prototype\`).
+
+---
+
+## 1. One-Liner & Value Proposition
+
+- **One-liner:** ${cleanSingleLine(stack.oneLiner, `${titleRepo} delivers fast, reliable developer/user workflows.`)}
+- **Value proposition:** High leverage, low operational overhead, clear diagnostics, and fast time-to-first-value.
+
+---
+
+## 2. Target Users & Core Jobs-to-be-Done
+
+| Persona | Context | Core Job-to-be-Done | Current Alternative |
+|---|---|---|---|
+| Primary user / solo developer | Daily workflow in ${titleRepo} | Complete core tasks quickly with clear feedback and zero manual toil | Ad-hoc scripts or manual checks |
+
+---
+
+## 3. Differentiators
+
+- Simple, reliable architecture with minimal moving parts and clear failure diagnostics.
+- Fast local and CI feedback loops without paid external infrastructure dependencies.
+
+---
+
+## 4. Current Stage & Monetization Model
+
+\`\`\`autopilot
+stage: ${stage}
+monetization: ${monetization}
+\`\`\`
+
+- **Revenue / cost constraint:** Keep recurring infrastructure cost at \$0 (solo-developer friendly).
+
+---
+
+## 5. Current #1 Bottleneck & North Star Metric
+
+\`\`\`autopilot
+bottleneck: ${bottleneck}
+north_star_metric: Weekly active completed workflows with zero unhandled user-facing errors
+focus_areas:
+  - "First-run onboarding clarity, actionable error messages, and self-service diagnostics"
+  - "Surface high-value insights from data/state the project already computes or stores"
+\`\`\`
+
+---
+
+## 6. Strict Non-Goals (NEVER Propose or Prototype)
+
+> Layer 5 AI MUST treat every bullet below as a **hard exclusion**. Proposals or prototypes that touch
+> any of these are rejected automatically.
+
+- Never introduce paid SaaS dependencies, external telemetry SDKs, or recurring cloud infrastructure costs.
+- Never weaken authentication, secret handling, or permission boundaries.
+- Never add multi-tenant billing, account management, or heavy background daemons unless explicitly requested.
+
+---
+
+## 7. User Feedback & Competitor Notes
+
+- Prioritize small, self-contained improvements (\`xs\`–\`m\` effort) that eliminate user friction or leverage existing state.
+
+---
+
+## 8. \`ai-prototype\` Acceptance Criteria & Feature Flag Convention
+
+\`\`\`autopilot
+feature_flag_default: off
+feature_flag_pattern: ${useNone ? 'NONE' : 'FEATURE_AI_<UPPER_SNAKE>'}
+feature_flag_mechanism: ${useNone ? 'none' : 'env'}
+\`\`\`
+
+${useNone
+    ? '- Flagless MVP mode (`feature_flag_mechanism: none`): keep diffs small, additive, backward-compatible, and directly verified by automated tests.'
+    : '- Gate new prototype behavior behind `FEATURE_AI_<UPPER_SNAKE>` defaulting to off (`false` when unset), with tests covering both flag-off and flag-on paths.'}
+`;
+}
+
+/**
+ * Clean up legacy heading/placement banners when migrating `.github/autopilot/CLAUDE.md` or `PRODUCT.md`
+ * to remote `autopilot-config` (`engineering.md` / `product.md`), while preserving all `autopilot` blocks
+ * and project-specific rules intact.
+ */
+export function sanitizeMigratedContract(markdown, kind = 'engineering') {
+  let out = String(markdown ?? '').replace(/\r\n?/g, '\n');
+  if (kind === 'engineering') {
+    out = out.replace(/^#\s+CLAUDE\.md\b/m, '# Engineering Contract');
+  } else {
+    out = out.replace(/^#\s+PRODUCT\.md\b/m, '# Product Strategy Contract');
+  }
+  return out.endsWith('\n') ? out : `${out}\n`;
+}
+
+const DEFAULT_TIER_SCHEDULES = Object.freeze({
+  S: { layer2: '0 18 * * *', layer3: '0 19 * * 0', ux: '0 20 1,15 * *', pm: '0 21 1 * *', crons: ['0 18 * * *', '0 19 * * 0', '0 20 1,15 * *', '0 21 1 * *'] },
+  A: { layer2: '0 18 * * 1,3,5', layer3: '0 19 * * 0', ux: '0 20 1 * *', pm: '0 21 1 * *', crons: ['0 18 * * 1,3,5', '0 20 1 * *', '0 21 1 * *'] },
+  // Tier B enables Layer 3 monthly (`shouldRunForSchedule('monthly')` gates on days 1..7 of `0 19 * * 0`).
+  B: { layer2: '0 18 * * 1', layer3: '0 19 * * 0', ux: '0 20 1 * *', pm: '0 21 1 * *', crons: ['0 19 * * 0'] },
+});
+
+export function renderCallerWorkflows({
+  engineRepo,
+  engineRef,
+  engineTag = '',
+  tier = 'A',
+  runtime = 'node',
+  privateEngine = false,
+  activeTriggers = false,
+  allowMutableRef = false,
+}) {
+  const cleanEngineRepo = parseGitHubRepoSlug(engineRepo);
+  const cleanRef = assertSafeRefName(engineRef, 'engine-ref');
+  if (!allowMutableRef && !SHA40_RE.test(cleanRef)) {
+    throw new Error(`Immutable 40-char commit SHA required for engineRef (got "${cleanRef}"); pass --allow-mutable-ref to override`);
+  }
+  if (!['S', 'A', 'B'].includes(tier)) throw new Error(`Invalid tier "${tier}" (expected S, A or B)`);
+  if (!['node', 'python', 'go'].includes(runtime)) throw new Error(`Invalid runtime "${runtime}" (expected node, python or go)`);
+
+  const tagComment = engineTag ? ` # ${String(engineTag).replace(/[\r\n]/g, '').trim()}` : '';
+  const usesOf = (wf) => `${cleanEngineRepo}/.github/workflows/${wf}@${cleanRef}${tagComment}`;
+  const secretLines = [
+    '      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}',
+    '      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}',
+    '      COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}',
+    '      COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}',
+    ...(privateEngine ? ['      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}'] : []),
+  ].join('\n');
+
+  const prTriggerBlock = activeTriggers
+    ? `  pull_request:\n    types: [opened, synchronize, reopened, labeled]`
+    : `  pull_request:\n    types: [labeled]\n    # After verifying ANTHROPIC_API_KEY and OPENAI_API_KEY secrets, switch to:\n    # types: [opened, synchronize, reopened, labeled]`;
+
+  const eventsYml = `# Event-driven AI QA caller workflow (Layer 1 PR review / Layer 4 ai-fix / Layer 5 ai-prototype).
+# Contracts (engineering.md & product.md) are loaded from the remote \`${DEFAULT_CONFIG_BRANCH}\` branch.
+
+name: AI QA (events)
+
+on:
+${prTriggerBlock}
+  issues:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  pr-review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'deep-audit')
+    concurrency:
+      group: ai-qa-pr-review-\${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ${usesOf('layer1-pr-review.yml')}
+    with:
+      repo_tier: '${tier}'
+      runtime: '${runtime}'
+    secrets:
+${secretLines}
+
+  label-fix:
+    if: >-
+      github.event.label.name == 'ai-fix' &&
+      (github.event_name == 'issues' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
+    concurrency:
+      group: ai-qa-label-fix-\${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ${usesOf('layer4-label-fix.yml')}
+    with:
+      repo_tier: '${tier}'
+      runtime: '${runtime}'
+    secrets:
+${secretLines}
+
+  product-prototype:
+    if: >-
+      github.event.label.name == 'ai-prototype' &&
+      (github.event_name == 'issues' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
+    concurrency:
+      group: ai-qa-product-prototype-\${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ${usesOf('layer5-prototype.yml')}
+    with:
+      repo_tier: '${tier}'
+      runtime: '${runtime}'
+    secrets:
+${secretLines}
+`;
+
+  const sched = DEFAULT_TIER_SCHEDULES[tier];
+  const cronLines = sched.crons.map((c) => `    - cron: '${c}'`).join('\n');
+  const scheduleBlock = activeTriggers
+    ? `  schedule:\n${cronLines}`
+    : `  # Uncomment after verifying ANTHROPIC_API_KEY and OPENAI_API_KEY repository secrets:\n  # schedule:\n${sched.crons.map((c) => `  #   - cron: '${c}'`).join('\n')}`;
+
+  const schedulesYml = `# Scheduled & manual AI QA caller workflow (Layer 2 nightly tests / Layer 3 audit / Layer 5 product evolution).
+# Contracts (engineering.md & product.md) are loaded from the remote \`${DEFAULT_CONFIG_BRANCH}\` branch.
+
+name: AI QA (schedules)
+
+on:
+${scheduleBlock}
+  workflow_dispatch:
+    inputs:
+      layer:
+        description: 'Layer to run'
+        required: true
+        type: choice
+        options:
+          - nightly-tests
+          - weekly-audit
+          - ux-friction
+          - pm-ideation
+      max_targets:
+        description: 'Max targets for nightly-tests'
+        required: false
+        type: number
+        default: 2
+      focus:
+        description: 'Optional focus theme for Layer 5 ux-friction / pm-ideation'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  nightly-tests:
+    if: >-
+      github.event.schedule == '${sched.layer2}' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'nightly-tests')
+    concurrency:
+      group: ai-qa-nightly-tests
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ${usesOf('layer2-nightly-tests.yml')}
+    with:
+      repo_tier: '${tier}'
+      runtime: '${runtime}'
+      max_targets: \${{ fromJSON(github.event_name == 'workflow_dispatch' && format('{0}', inputs.max_targets) != '' && format('{0}', inputs.max_targets) || '2') }}
+    secrets:
+${secretLines}
+
+  weekly-audit:
+    if: >-
+      github.event.schedule == '${sched.layer3}' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'weekly-audit')
+    concurrency:
+      group: ai-qa-weekly-audit
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ${usesOf('layer3-weekly-audit.yml')}
+    with:
+      repo_tier: '${tier}'
+      runtime: '${runtime}'
+    secrets:
+${secretLines}
+
+  ux-friction:
+    if: >-
+      github.event.schedule == '${sched.ux}' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'ux-friction')
+    concurrency:
+      group: ai-qa-ux-friction
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      discussions: write
+      issues: read
+      pull-requests: read
+    uses: ${usesOf('layer5-product-evolve.yml')}
+    with:
+      repo_tier: '${tier}'
+      runtime: '${runtime}'
+      mode: 'ux-friction'
+      focus: \${{ inputs.focus || '' }}
+    secrets:
+${secretLines}
+
+  pm-ideation:
+    if: >-
+      github.event.schedule == '${sched.pm}' ||
+      (github.event_name == 'workflow_dispatch' && inputs.layer == 'pm-ideation')
+    concurrency:
+      group: ai-qa-pm-ideation
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      discussions: write
+      issues: read
+      pull-requests: read
+    uses: ${usesOf('layer5-product-evolve.yml')}
+    with:
+      repo_tier: '${tier}'
+      runtime: '${runtime}'
+      mode: 'pm-ideation'
+      focus: \${{ inputs.focus || '' }}
+    secrets:
+${secretLines}
+`;
+
+  return { eventsYml, schedulesYml };
+}
+
+// ---------------------------------------------------------------------------
+// Local / Remote repository inspection & Git Data API publishing
+// ---------------------------------------------------------------------------
+
+const MANIFEST_CANDIDATES = Object.freeze([
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  'yarn.lock',
+  'package-lock.json',
+  '.nvmrc',
+  '.node-version',
+  'tsconfig.json',
+  'pyproject.toml',
+  'requirements.txt',
+  'requirements-dev.txt',
+  'uv.lock',
+  'poetry.lock',
+  'mypy.ini',
+  'ruff.toml',
+  'go.mod',
+  '.golangci.yml',
+  '.golangci.yaml',
+  'README.md',
+  '.github/autopilot/engineering.md',
+  '.github/autopilot/CLAUDE.md',
+  'CLAUDE.md',
+  '.github/autopilot/product.md',
+  '.github/autopilot/PRODUCT.md',
+  'PRODUCT.md',
+]);
+
+export async function inspectLocalRepo(localDir, {
+  migrateFromRepo = false,
+  execImpl = defaultExec,
+  readFileImpl = readFile,
+  readdirImpl = readdir,
+  statImpl = stat,
+  lstatImpl = lstat,
+  realpathImpl = realpath,
+} = {}) {
+  const files = {};
+  const paths = [];
+  const rootReal = await realpathImpl(localDir);
+  const normRoot = String(rootReal).replace(/\\/g, '/').replace(/\/+$/, '');
+  const isContainedRegularFile = async (abs) => {
+    const lst = await lstatImpl(abs).catch(() => null);
+    if (!lst || lst.isSymbolicLink?.() || !lst.isFile()) return false;
+    const rp = await realpathImpl(abs).catch(() => null);
+    const normRp = typeof rp === 'string' ? rp.replace(/\\/g, '/') : '';
+    return Boolean(normRp && (normRp === normRoot || normRp.startsWith(`${normRoot}/`)));
+  };
+
+  for (const rel of MANIFEST_CANDIDATES) {
+    if (migrateFromRepo && CONTRACT_CANDIDATES.has(rel)) continue; // Read committed blobs below.
+    const abs = path.join(rootReal, ...rel.split('/'));
+    if (!(await isContainedRegularFile(abs))) continue;
+    paths.push(rel);
+    if (!rel.endsWith('.lock') && rel !== 'package-lock.json' && rel !== 'pnpm-lock.yaml') {
+      const text = await readFileImpl(abs, 'utf8').catch(() => null);
+      if (typeof text === 'string') files[rel] = text;
+    }
+  }
+
+  if (migrateFromRepo) {
+    // Read automatic migration contracts ONLY from committed regular Git blobs (never symlinks/untracked files).
+    const cands = [...CONTRACT_CANDIDATES];
+    const lsOut = await execImpl('git', ['-C', rootReal, 'ls-tree', 'HEAD', '--', ...cands]);
+    for (const line of String(lsOut ?? '').split(/\r?\n/)) {
+      const m = line.match(/^(\d+)\s+(\w+)\s+([0-9a-f]{40})\t(.+)$/i);
+      if (!m) continue;
+      const [, mode, type, , rel] = m;
+      if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) {
+        throw new Error(`Refusing non-regular contract entry in HEAD:${rel} (mode ${mode}, type ${type})`);
+      }
+      const content = await execImpl('git', ['-C', rootReal, 'show', `HEAD:${rel}`]);
+      files[rel] = content;
+      paths.push(rel);
+    }
+  }
+
+  for (const top of ['src', 'cmd', 'internal', 'packages']) {
+    const abs = path.join(rootReal, top);
+    const lst = await lstatImpl(abs).catch(() => null);
+    if (lst && !lst.isSymbolicLink?.() && lst.isDirectory()) paths.push(top);
+  }
+  const pkgsDir = path.join(rootReal, 'packages');
+  const pkgEntries = await readdirImpl(pkgsDir, { withFileTypes: true }).catch(() => []);
+  for (const ent of pkgEntries) {
+    if (!ent.isDirectory() || ent.isSymbolicLink?.()) continue;
+    for (const sub of ['package.json', 'tsconfig.json', 'wrangler.toml', 'wrangler.jsonc']) {
+      const rel = `packages/${ent.name}/${sub}`;
+      const abs = path.join(rootReal, 'packages', ent.name, sub);
+      if (await isContainedRegularFile(abs)) paths.push(rel);
+    }
+  }
+  return { files, paths };
+}
+
+async function ghApiJson(execImpl, endpoint, { method = 'GET', payload = undefined } = {}) {
+  const args = ['api', endpoint];
+  if (method !== 'GET') args.push('-X', method);
+  let input;
+  if (payload !== undefined) {
+    args.push('--input', '-');
+    input = JSON.stringify(payload);
+  }
+  const out = await execImpl('gh', args, { input });
+  return parseJsonSafe(out);
+}
+
+async function inspectRemoteRepo(repo, baseTreeSha, { migrateFromRepo = false, execImpl }) {
+  const files = {};
+  const paths = [];
+  const treeRes = await ghApiJson(execImpl, `repos/${repo}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`);
+  if (!Array.isArray(treeRes?.tree)) {
+    throw new Error(`Failed to inspect base tree ${baseTreeSha} on ${repo}`);
+  }
+  const blobShas = new Map();
+  for (const item of treeRes.tree) {
+    if (!item?.path) continue;
+    paths.push(item.path);
+    if (migrateFromRepo && CONTRACT_CANDIDATES.has(item.path)) {
+      if (item.type !== 'blob' || (item.mode && item.mode !== '100644' && item.mode !== '100755')) {
+        throw new Error(`Refusing non-regular remote contract ${item.path} (mode ${item.mode}, type ${item.type})`);
+      }
+    }
+    if (item.type === 'blob' && item.sha && (!item.mode || item.mode === '100644' || item.mode === '100755')) {
+      blobShas.set(item.path, item.sha);
+    }
+  }
+  const toRead = MANIFEST_CANDIDATES.filter((rel) =>
+    blobShas.has(rel) && !rel.endsWith('.lock') && rel !== 'package-lock.json' && rel !== 'pnpm-lock.yaml',
+  );
+  for (const rel of toRead) {
+    const isRequiredMigrationContract = migrateFromRepo && CONTRACT_CANDIDATES.has(rel);
+    let blob = null;
+    try {
+      blob = await ghApiJson(execImpl, `repos/${repo}/git/blobs/${blobShas.get(rel)}`);
+    } catch (err) {
+      if (isRequiredMigrationContract) {
+        throw new Error(`Failed to read contract blob ${rel} during migration: ${err?.message ?? err}`);
+      }
+    }
+    if (blob?.encoding === 'base64' && typeof blob.content === 'string') {
+      files[rel] = Buffer.from(blob.content.replace(/\s+/g, ''), 'base64').toString('utf8');
+    } else if (isRequiredMigrationContract) {
+      throw new Error(`Contract blob ${rel} returned invalid encoding during migration`);
+    }
+  }
+  return { files, paths, treePaths: new Set(blobShas.keys()) };
+}
+
+async function readExistingRemoteContracts(repo, configBranch, { execImpl }) {
+  const branch = assertSafeRefName(configBranch, 'config-branch');
+  const ref = await ghApiJson(execImpl, `repos/${repo}/git/ref/heads/${branch}`).catch(() => null);
+  if (!ref?.object?.sha) return { exists: false, engineeringMd: '', productMd: '' };
+  const commit = await ghApiJson(execImpl, `repos/${repo}/git/commits/${ref.object.sha}`);
+  const tree = await ghApiJson(execImpl, `repos/${repo}/git/trees/${commit?.tree?.sha}`);
+  const shas = new Map();
+  for (const item of tree?.tree ?? []) {
+    if (item?.type === 'blob' && (item.mode === '100644' || item.mode === '100755')) shas.set(item.path, item.sha);
+  }
+  const readOne = async (cands) => {
+    for (const c of cands) {
+      if (!shas.has(c)) continue;
+      const b = await ghApiJson(execImpl, `repos/${repo}/git/blobs/${shas.get(c)}`);
+      if (b?.encoding === 'base64' && typeof b.content === 'string') {
+        return Buffer.from(b.content.replace(/\s+/g, ''), 'base64').toString('utf8');
+      }
+    }
+    return '';
+  };
+  return {
+    exists: true,
+    engineeringMd: await readOne(['engineering.md', 'autopilot.md', 'CLAUDE.md']),
+    productMd: await readOne(['product.md', 'PRODUCT.md']),
+  };
+}
+
+/**
+ * Publish `engineering.md` & `product.md` onto `refs/heads/<configBranch>` without touching any local working tree.
+ */
+export async function publishConfigBranch({
+  repo,
+  configBranch = DEFAULT_CONFIG_BRANCH,
+  engineeringMd,
+  productMd,
+  commitMessage = 'chore(autopilot): update remote engineering & product contracts',
+  execImpl = defaultExec,
+  dryRun = false,
+}) {
+  const cleanRepo = parseGitHubRepoSlug(repo);
+  const branch = assertSafeRefName(configBranch, 'config-branch');
+  if (RESERVED_PRIMARY_BRANCHES.has(branch)) {
+    throw new Error(`Refusing to publish orphan contracts onto primary branch "${branch}"`);
+  }
+  if (dryRun) {
+    return { dryRun: true, branch, changed: true, commitSha: null };
+  }
+
+  let parentSha = null;
+  let parentTreeSha = null;
+  const existingRef = await ghApiJson(execImpl, `repos/${cleanRepo}/git/ref/heads/${branch}`).catch(() => null);
+  if (existingRef?.object?.sha) {
+    parentSha = existingRef.object.sha;
+    const parentCommit = await ghApiJson(execImpl, `repos/${cleanRepo}/git/commits/${parentSha}`);
+    parentTreeSha = parentCommit?.tree?.sha ?? null;
+    if (!parentTreeSha) throw new Error(`Could not inspect existing tree on branch "${branch}"`);
+    const existingTree = await ghApiJson(execImpl, `repos/${cleanRepo}/git/trees/${parentTreeSha}`);
+    if (Array.isArray(existingTree?.tree)) {
+      const unexpected = existingTree.tree.map((e) => e?.path).filter((p) => p && !ALLOWED_CONFIG_TREE_PATHS.has(p));
+      if (unexpected.length > 0) {
+        throw new Error(`Refusing to overwrite branch "${branch}": contains non-contract files (${unexpected.slice(0, 3).join(', ')})`);
+      }
+    }
+  }
+
+  const engBlob = await ghApiJson(execImpl, `repos/${cleanRepo}/git/blobs`, {
+    method: 'POST',
+    payload: { content: engineeringMd, encoding: 'utf-8' },
+  });
+  const prodBlob = await ghApiJson(execImpl, `repos/${cleanRepo}/git/blobs`, {
+    method: 'POST',
+    payload: { content: productMd, encoding: 'utf-8' },
+  });
+  if (!engBlob?.sha || !prodBlob?.sha) throw new Error(`Failed to create contract blobs on ${cleanRepo}`);
+
+  // Root-only tree (no `base_tree`) so `refs/heads/<configBranch>` contains ONLY `engineering.md` and `product.md`.
+  const tree = await ghApiJson(execImpl, `repos/${cleanRepo}/git/trees`, {
+    method: 'POST',
+    payload: {
+      tree: [
+        { path: 'engineering.md', mode: '100644', type: 'blob', sha: engBlob.sha },
+        { path: 'product.md', mode: '100644', type: 'blob', sha: prodBlob.sha },
+      ],
+    },
+  });
+  if (!tree?.sha) throw new Error(`Failed to create contract tree on ${cleanRepo}`);
+
+  if (parentSha && parentTreeSha === tree.sha) {
+    return { dryRun: false, branch, changed: false, commitSha: parentSha };
+  }
+
+  const commit = await ghApiJson(execImpl, `repos/${cleanRepo}/git/commits`, {
+    method: 'POST',
+    payload: {
+      message: commitMessage,
+      tree: tree.sha,
+      parents: parentSha ? [parentSha] : [],
+    },
+  });
+  if (!commit?.sha) throw new Error(`Failed to create contract commit on ${cleanRepo}`);
+
+  if (parentSha) {
+    await ghApiJson(execImpl, `repos/${cleanRepo}/git/refs/heads/${branch}`, {
+      method: 'PATCH',
+      payload: { sha: commit.sha, force: false },
+    });
+  } else {
+    await ghApiJson(execImpl, `repos/${cleanRepo}/git/refs`, {
+      method: 'POST',
+      payload: { ref: `refs/heads/${branch}`, sha: commit.sha },
+    });
+  }
+
+  return { dryRun: false, branch, changed: true, commitSha: commit.sha };
+}
+
+/**
+ * Provision labels, Discussions, Actions PR permissions, and check secret names.
+ */
+export async function provisionRepoSettings({
+  repo,
+  tier = 'A',
+  configBranch = DEFAULT_CONFIG_BRANCH,
+  enableDiscussions = true,
+  privateEngine = false,
+  execImpl = defaultExec,
+  dryRun = false,
+}) {
+  const cleanRepo = parseGitHubRepoSlug(repo);
+  const branch = assertSafeRefName(configBranch, 'config-branch');
+  if (dryRun) {
+    return {
+      dryRun: true,
+      labelsCreated: REQUIRED_LABELS.map((l) => l.name),
+      discussionsEnabled: enableDiscussions && tier !== 'B',
+      workflowPrApproveEnabled: true,
+      configBranchVarSet: branch !== DEFAULT_CONFIG_BRANCH,
+      configuredSecrets: [],
+      missingSecrets: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', ...(privateEngine ? ['AUTOPILOT_PAT'] : [])],
+    };
+  }
+
+  for (const label of REQUIRED_LABELS) {
+    await execImpl('gh', [
+      'label', 'create', label.name,
+      '--repo', cleanRepo,
+      '--color', label.color,
+      '--description', label.description,
+      '--force',
+    ]);
+  }
+
+  if (branch !== DEFAULT_CONFIG_BRANCH) {
+    await execImpl('gh', ['variable', 'set', 'AUTOPILOT_CONFIG_BRANCH', '--repo', cleanRepo, '--body', branch]);
+  }
+
+  let discussionsOk = false;
+  if (enableDiscussions && tier !== 'B') {
+    await execImpl('gh', ['repo', 'edit', cleanRepo, '--enable-discussions']).then(() => {
+      discussionsOk = true;
+    }).catch(() => {
+      discussionsOk = false;
+    });
+  }
+
+  let workflowPrOk = false;
+  await ghApiJson(execImpl, `repos/${cleanRepo}/actions/permissions/workflow`, {
+    method: 'PUT',
+    payload: { default_workflow_permissions: 'read', can_approve_pull_request_reviews: true },
+  }).then(() => {
+    workflowPrOk = true;
+  }).catch(() => {
+    workflowPrOk = false;
+  });
+
+  const secretListRaw = await execImpl('gh', ['secret', 'list', '--repo', cleanRepo]).catch(() => '');
+  const configuredSecrets = secretListRaw
+    .split(/\r?\n/)
+    .map((l) => l.trim().split(/\s+/)[0])
+    .filter(Boolean);
+  const requiredNames = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', ...(privateEngine ? ['AUTOPILOT_PAT'] : [])];
+  const missingSecrets = requiredNames.filter((n) => !configuredSecrets.includes(n));
+
+  return {
+    dryRun: false,
+    labelsCreated: REQUIRED_LABELS.map((l) => l.name),
+    discussionsEnabled: discussionsOk,
+    workflowPrApproveEnabled: workflowPrOk,
+    configuredSecrets,
+    missingSecrets,
+  };
+}
+
+/**
+ * Commit `.github/workflows/ai-qa-{events,schedules}.yml` (and optional removals of legacy `.github/autopilot/{CLAUDE,PRODUCT}.md`)
+ * onto `refs/heads/<prBranch>` via Git Data API and open or update a Pull Request.
+ */
+export async function publishWorkflowsPr({
+  repo,
+  baseBranch = 'main',
+  baseCommitSha: preResolvedBaseSha = null,
+  baseTreeSha: preResolvedBaseTreeSha = null,
+  prBranch = 'autopilot/onboard',
+  forcePrBranch = false,
+  eventsYml,
+  schedulesYml,
+  removePaths = [],
+  existingBasePaths = null,
+  tier = 'A',
+  runtime = 'node',
+  configBranch = DEFAULT_CONFIG_BRANCH,
+  engineRepo,
+  engineRef,
+  engineTag = '',
+  activeTriggers = false,
+  execImpl = defaultExec,
+  dryRun = false,
+}) {
+  const cleanRepo = parseGitHubRepoSlug(repo);
+  assertDistinctOnboardingBranches({ defaultBranch: baseBranch, configBranch, prBranch, syncConfigOnly: false, forcePrBranch });
+  const safeBase = assertSafeRefName(baseBranch, 'base-branch');
+  const safePrBranch = assertSafeRefName(prBranch, 'pr-branch');
+
+  const deletions = [];
+  for (const rel of removePaths) {
+    if (!existingBasePaths || existingBasePaths.has(rel)) deletions.push(rel);
+  }
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      branch: safePrBranch,
+      baseBranch: safeBase,
+      deletedPaths: deletions,
+      prUrl: null,
+    };
+  }
+
+  let baseCommitSha = preResolvedBaseSha;
+  let baseTreeSha = preResolvedBaseTreeSha;
+  if (!baseCommitSha || !baseTreeSha) {
+    const baseRefObj = await ghApiJson(execImpl, `repos/${cleanRepo}/git/ref/heads/${safeBase}`);
+    baseCommitSha = baseRefObj?.object?.sha;
+    if (!baseCommitSha) throw new Error(`Could not resolve base branch ${safeBase} on ${cleanRepo}`);
+    const baseCommit = await ghApiJson(execImpl, `repos/${cleanRepo}/git/commits/${baseCommitSha}`);
+    baseTreeSha = baseCommit?.tree?.sha;
+    if (!baseTreeSha) throw new Error(`Could not resolve base tree for ${safeBase} on ${cleanRepo}`);
+  }
+
+  // If `existingBasePaths` wasn't pre-fetched, probe each candidate path before requesting `sha: null` deletion.
+  const verifiedDeletions = [];
+  for (const rel of removePaths) {
+    if (existingBasePaths) {
+      if (existingBasePaths.has(rel)) verifiedDeletions.push(rel);
+    } else {
+      const exists = await ghApiJson(execImpl, `repos/${cleanRepo}/contents/${rel}?ref=${encodeURIComponent(safeBase)}`).catch(() => null);
+      if (exists?.sha) verifiedDeletions.push(rel);
+    }
+  }
+
+  const evBlob = await ghApiJson(execImpl, `repos/${cleanRepo}/git/blobs`, {
+    method: 'POST',
+    payload: { content: eventsYml, encoding: 'utf-8' },
+  });
+  const scBlob = await ghApiJson(execImpl, `repos/${cleanRepo}/git/blobs`, {
+    method: 'POST',
+    payload: { content: schedulesYml, encoding: 'utf-8' },
+  });
+
+  const treeEntries = [
+    { path: '.github/workflows/ai-qa-events.yml', mode: '100644', type: 'blob', sha: evBlob.sha },
+    { path: '.github/workflows/ai-qa-schedules.yml', mode: '100644', type: 'blob', sha: scBlob.sha },
+    ...verifiedDeletions.map((p) => ({ path: p, mode: '100644', type: 'blob', sha: null })),
+  ];
+
+  const newTree = await ghApiJson(execImpl, `repos/${cleanRepo}/git/trees`, {
+    method: 'POST',
+    payload: { base_tree: baseTreeSha, tree: treeEntries },
+  });
+  if (!newTree?.sha) throw new Error(`Failed to build onboarding workflow tree on ${cleanRepo}`);
+
+  if (newTree.sha === baseTreeSha) {
+    return { dryRun: false, branch: safePrBranch, baseBranch: safeBase, deletedPaths: [], prUrl: null, unchanged: true };
+  }
+
+  const isMigration = verifiedDeletions.length > 0;
+  const commitMsg = isMigration
+    ? `ci(autopilot): migrate contracts to remote ${configBranch} & pin ${engineTag || engineRef.slice(0, 7)}`
+    : `ci(autopilot): onboard repo-autopilot caller workflows (Tier ${tier})`;
+
+  const commit = await ghApiJson(execImpl, `repos/${cleanRepo}/git/commits`, {
+    method: 'POST',
+    payload: { message: commitMsg, tree: newTree.sha, parents: [baseCommitSha] },
+  });
+
+  const openPrsRaw = await execImpl('gh', [
+    'pr', 'list', '--repo', cleanRepo, '--head', safePrBranch, '--base', safeBase, '--state', 'open', '--json', 'number,url',
+  ]).catch(() => '[]');
+  const openPrs = parseJsonSafe(openPrsRaw) ?? [];
+  const hasOpenOnboardingPr = Array.isArray(openPrs) && Boolean(openPrs[0]?.url);
+
+  const existingPrBranch = await ghApiJson(execImpl, `repos/${cleanRepo}/git/ref/heads/${safePrBranch}`).catch(() => null);
+  if (existingPrBranch?.object?.sha) {
+    if (!hasOpenOnboardingPr && !forcePrBranch) {
+      const prevCommit = await ghApiJson(execImpl, `repos/${cleanRepo}/git/commits/${existingPrBranch.object.sha}`).catch(() => null);
+      if (!String(prevCommit?.message ?? '').startsWith('ci(autopilot):')) {
+        throw new Error(`Refusing to overwrite existing branch "${safePrBranch}" without an open PR or autopilot commit; pass --force-pr-branch to override`);
+      }
+    }
+    await ghApiJson(execImpl, `repos/${cleanRepo}/git/refs/heads/${safePrBranch}`, {
+      method: 'PATCH',
+      payload: { sha: commit.sha, force: true },
+    });
+  } else {
+    await ghApiJson(execImpl, `repos/${cleanRepo}/git/refs`, {
+      method: 'POST',
+      payload: { ref: `refs/heads/${safePrBranch}`, sha: commit.sha },
+    });
+  }
+
+  const prTitle = isMigration
+    ? `ci(autopilot): move contracts to remote ${configBranch} branch & pin ${engineTag || engineRef.slice(0, 7)}`
+    : `ci(autopilot): onboard repo-autopilot workflows (Tier ${tier}, ${runtime})`;
+  const deletionNote = verifiedDeletions.length
+    ? `\n- Removed ${verifiedDeletions.map((d) => `\`${d}\``).join(', ')} from \`${safeBase}\` so local checkouts contain zero \`CLAUDE.md\` / \`PRODUCT.md\` files.`
+    : '';
+  const prBody = [
+    '## Summary',
+    `- Published \`engineering.md\` and \`product.md\` to remote-only branch \`refs/heads/${configBranch}\` (keeping \`${safeBase}\` and local working trees free of \`CLAUDE.md\` / \`AGENTS.md\` / \`PRODUCT.md\`).${deletionNote}`,
+    `- Configured \`.github/workflows/ai-qa-events.yml\` and \`.github/workflows/ai-qa-schedules.yml\` pinned to \`${engineRepo}@${engineRef}\`${engineTag ? ` (\`${engineTag}\`)` : ''} (\`repo_tier: '${tier}'\`, \`runtime: '${runtime}'\`, rollout: \`${activeTriggers ? 'active' : 'safe-rollout'}\`).`,
+    '',
+    '## Verification',
+    `- Trigger a manual check after merging: \`gh workflow run ai-qa-schedules.yml -R ${cleanRepo} -f layer=ux-friction\``,
+  ].join('\n');
+
+  let prUrl = null;
+  if (hasOpenOnboardingPr) {
+    prUrl = openPrs[0].url;
+    await execImpl('gh', ['pr', 'edit', String(openPrs[0].number), '--repo', cleanRepo, '--title', prTitle, '--body', prBody]);
+  } else {
+    const out = await execImpl('gh', [
+      'pr', 'create', '--repo', cleanRepo, '--base', safeBase, '--head', safePrBranch, '--title', prTitle, '--body', prBody,
+    ]);
+    prUrl = out.trim().split(/\r?\n/).pop() || null;
+  }
+
+  return {
+    dryRun: false,
+    branch: safePrBranch,
+    baseBranch: safeBase,
+    deletedPaths: verifiedDeletions,
+    prUrl,
+    commitSha: commit.sha,
+  };
+}
+
+async function resolveEngineDefaults({ engineRoot = ENGINE_ROOT, engineRepo, engineRef, engineTag, allowMutableRef = false, dryRun = false, execImpl }) {
+  let resolvedRepo = engineRepo ? parseGitHubRepoSlug(engineRepo) : '';
+  if (!resolvedRepo) {
+    const remoteUrl = (await execImpl('git', ['-C', engineRoot, 'remote', 'get-url', 'origin']).catch(() => '')).trim();
+    if (!remoteUrl) throw new Error('Could not infer --engine-repo from git remote origin; pass --engine-repo <owner/repo>');
+    resolvedRepo = parseGitHubRepoSlug(remoteUrl);
+  }
+  let resolvedRef = String(engineRef ?? '').trim();
+  let resolvedTag = String(engineTag ?? '').trim();
+  if (!resolvedRef) {
+    resolvedRef = (await execImpl('git', ['-C', engineRoot, 'rev-parse', 'HEAD'])).trim();
+    if (!resolvedTag) {
+      resolvedTag = (await execImpl('git', ['-C', engineRoot, 'describe', '--tags', '--exact-match', 'HEAD']).catch(() => '')).trim();
+    }
+  } else if (!SHA40_RE.test(resolvedRef)) {
+    const safeCandidate = assertSafeRefName(resolvedRef, 'engine-ref');
+    let maybeSha = (await execImpl('git', ['-C', engineRoot, 'rev-parse', `${safeCandidate}^{commit}`]).catch(() => '')).trim();
+    if (!SHA40_RE.test(maybeSha) && !dryRun) {
+      const remoteCommit = await ghApiJson(execImpl, `repos/${resolvedRepo}/commits/${encodeURIComponent(safeCandidate)}`).catch(() => null);
+      if (SHA40_RE.test(remoteCommit?.sha ?? '')) maybeSha = remoteCommit.sha;
+    }
+    if (SHA40_RE.test(maybeSha)) {
+      if (!resolvedTag) resolvedTag = safeCandidate;
+      resolvedRef = maybeSha;
+    } else if (!allowMutableRef) {
+      throw new Error(`Could not resolve --engine-ref "${safeCandidate}" to an immutable 40-char commit SHA`);
+    }
+  }
+  return { engineRepo: resolvedRepo, engineRef: resolvedRef, engineTag: resolvedTag };
+}
+
+export async function onboardRepo(options = {}) {
+  const {
+    repo: rawRepo = '',
+    localDir = '',
+    tier = 'A',
+    runtime = '',
+    engineRepo = '',
+    engineRef = '',
+    engineTag = '',
+    allowMutableRef = false,
+    configBranch = DEFAULT_CONFIG_BRANCH,
+    prBranch = 'autopilot/onboard',
+    forcePrBranch = false,
+    overwriteConfig = false,
+    engineeringFile = '',
+    productFile = '',
+    migrateFromRepo = false,
+    exportDir = '',
+    syncConfigOnly = false,
+    activeTriggers = null, // null = auto (safe-rollout unless explicitly --active)
+    flagless = false,
+    enableDiscussions = true,
+    configureSettings = true,
+    privateEngine = null,
+    dryRun = false,
+    engineRoot = ENGINE_ROOT,
+    execImpl = defaultExec,
+    readFileImpl = readFile,
+    writeFileImpl = writeFile,
+    mkdirImpl = mkdir,
+    readdirImpl = readdir,
+    statImpl = stat,
+    lstatImpl = lstat,
+    realpathImpl = realpath,
+    logger = console,
+  } = options;
+
+  let repo = rawRepo ? parseGitHubRepoSlug(rawRepo) : '';
+  if (!repo && localDir) {
+    const url = (await execImpl('git', ['-C', localDir, 'remote', 'get-url', 'origin'])).trim();
+    repo = parseGitHubRepoSlug(url);
+  }
+  if (!repo) throw new Error('Missing target repository: pass --repo <owner/name> or --local <dir>');
+
+  const engine = await resolveEngineDefaults({ engineRoot, engineRepo, engineRef, engineTag, allowMutableRef, dryRun, execImpl });
+
+  let isPrivateEngine = Boolean(privateEngine);
+  let defaultBranch = 'main';
+  let baseCommitSha = null;
+  let baseTreeSha = null;
+  if (!dryRun) {
+    const repoMeta = await ghApiJson(execImpl, `repos/${repo}`);
+    if (repoMeta?.default_branch) defaultBranch = repoMeta.default_branch;
+    assertDistinctOnboardingBranches({ defaultBranch, configBranch, prBranch, syncConfigOnly, forcePrBranch });
+    const baseRefObj = await ghApiJson(execImpl, `repos/${repo}/git/ref/heads/${assertSafeRefName(defaultBranch, 'base-branch')}`);
+    baseCommitSha = baseRefObj?.object?.sha ?? null;
+    if (!baseCommitSha) throw new Error(`Could not resolve HEAD SHA for ${defaultBranch} on ${repo}`);
+    const baseCommit = await ghApiJson(execImpl, `repos/${repo}/git/commits/${baseCommitSha}`);
+    baseTreeSha = baseCommit?.tree?.sha ?? null;
+    if (!baseTreeSha) throw new Error(`Could not resolve root tree SHA for ${defaultBranch} on ${repo}`);
+    if (privateEngine === null) {
+      const engMeta = await ghApiJson(execImpl, `repos/${engine.engineRepo}`).catch(() => null);
+      isPrivateEngine = engMeta?.private === true;
+    }
+  } else {
+    assertDistinctOnboardingBranches({ defaultBranch, configBranch, prBranch, syncConfigOnly, forcePrBranch });
+  }
+
+  const snapshot = localDir
+    ? await inspectLocalRepo(localDir, { migrateFromRepo, execImpl, readFileImpl, readdirImpl, statImpl, lstatImpl, realpathImpl })
+    : dryRun
+      ? { files: {}, paths: [], treePaths: new Set() }
+      : await inspectRemoteRepo(repo, baseTreeSha, { migrateFromRepo, execImpl });
+
+  const stack = detectRepoStack(snapshot, { repoName: repo, runtimeOverride: runtime });
+
+  const existingRemote = !dryRun
+    ? await readExistingRemoteContracts(repo, configBranch, { execImpl }).catch(() => ({ exists: false, engineeringMd: '', productMd: '' }))
+    : { exists: false, engineeringMd: '', productMd: '' };
+
+  let engineeringMd = '';
+  let productMd = '';
+  let migratedEngineering = false;
+  let migratedProduct = false;
+  if (engineeringFile) {
+    engineeringMd = await readFileImpl(engineeringFile, 'utf8');
+  } else if (migrateFromRepo) {
+    const existingEng = snapshot.files['.github/autopilot/engineering.md']
+      ?? snapshot.files['.github/autopilot/CLAUDE.md']
+      ?? snapshot.files['CLAUDE.md'];
+    if (existingEng) {
+      engineeringMd = sanitizeMigratedContract(existingEng, 'engineering');
+      migratedEngineering = true;
+    } else if (existingRemote.engineeringMd) {
+      engineeringMd = existingRemote.engineeringMd;
+      migratedEngineering = true;
+    }
+  } else if (!overwriteConfig && existingRemote.engineeringMd) {
+    engineeringMd = existingRemote.engineeringMd;
+  }
+  if (!engineeringMd) engineeringMd = renderEngineeringContract(stack, { repo });
+
+  if (productFile) {
+    productMd = await readFileImpl(productFile, 'utf8');
+  } else if (migrateFromRepo) {
+    const existingProd = snapshot.files['.github/autopilot/product.md']
+      ?? snapshot.files['.github/autopilot/PRODUCT.md']
+      ?? snapshot.files['PRODUCT.md'];
+    if (existingProd) {
+      productMd = sanitizeMigratedContract(existingProd, 'product');
+      migratedProduct = true;
+    } else if (existingRemote.productMd) {
+      productMd = existingRemote.productMd;
+      migratedProduct = true;
+    }
+  } else if (!overwriteConfig && existingRemote.productMd) {
+    productMd = existingRemote.productMd;
+  }
+  if (!productMd) {
+    productMd = renderProductContract(stack, {
+      repo,
+      flagMechanism: flagless ? 'none' : 'env',
+    });
+  }
+
+  let settingsResult = null;
+  if (configureSettings && !syncConfigOnly) {
+    settingsResult = await provisionRepoSettings({
+      repo,
+      tier,
+      configBranch,
+      enableDiscussions,
+      privateEngine: isPrivateEngine,
+      execImpl,
+      dryRun,
+    });
+  }
+
+  const useActive = activeTriggers === true;
+  const { eventsYml, schedulesYml } = renderCallerWorkflows({
+    engineRepo: engine.engineRepo,
+    engineRef: engine.engineRef,
+    engineTag: engine.engineTag,
+    tier,
+    runtime: stack.runtime,
+    privateEngine: isPrivateEngine,
+    activeTriggers: useActive,
+    allowMutableRef,
+  });
+
+  if (exportDir) {
+    const absExport = path.resolve(exportDir);
+    await mkdirImpl(path.join(absExport, 'workflows'), { recursive: true });
+    await writeFileImpl(path.join(absExport, 'engineering.md'), engineeringMd, 'utf8');
+    await writeFileImpl(path.join(absExport, 'product.md'), productMd, 'utf8');
+    await writeFileImpl(path.join(absExport, 'workflows', 'ai-qa-events.yml'), eventsYml, 'utf8');
+    await writeFileImpl(path.join(absExport, 'workflows', 'ai-qa-schedules.yml'), schedulesYml, 'utf8');
+  }
+
+  const configResult = await publishConfigBranch({
+    repo,
+    configBranch,
+    engineeringMd,
+    productMd,
+    execImpl,
+    dryRun,
+  });
+
+  const safeRemovePaths = [];
+  if (migrateFromRepo) {
+    if (migratedEngineering || dryRun) safeRemovePaths.push('.github/autopilot/CLAUDE.md');
+    if (migratedProduct || dryRun) safeRemovePaths.push('.github/autopilot/PRODUCT.md');
+  }
+
+  let prResult = null;
+  if (!syncConfigOnly) {
+    prResult = await publishWorkflowsPr({
+      repo,
+      baseBranch: defaultBranch,
+      baseCommitSha,
+      baseTreeSha,
+      prBranch,
+      forcePrBranch,
+      eventsYml,
+      schedulesYml,
+      removePaths: safeRemovePaths,
+      existingBasePaths: snapshot.treePaths ?? null,
+      tier,
+      runtime: stack.runtime,
+      configBranch,
+      engineRepo: engine.engineRepo,
+      engineRef: engine.engineRef,
+      engineTag: engine.engineTag,
+      activeTriggers: useActive,
+      execImpl,
+      dryRun,
+    });
+  }
+
+  const summary = {
+    repo,
+    tier,
+    runtime: stack.runtime,
+    engine: `${engine.engineRepo}@${engine.engineRef}${engine.engineTag ? ` (${engine.engineTag})` : ''}`,
+    configBranch: configResult.branch,
+    configCommitSha: configResult.commitSha,
+    configChanged: configResult.changed,
+    prUrl: prResult?.prUrl ?? null,
+    deletedLegacyPaths: prResult?.deletedPaths ?? [],
+    missingSecrets: settingsResult?.missingSecrets ?? [],
+    dryRun,
+  };
+  logger.log?.(`onboard-repo: ${JSON.stringify(summary)}`);
+  return { summary, stack, engineeringMd, productMd, eventsYml, schedulesYml, settingsResult, configResult, prResult };
+}
+
+const HELP_TEXT = `Usage: node scripts/onboard-repo.mjs --repo <owner/name> [options]
+
+Options:
+  --repo <owner/name>         Target child GitHub repository (or inferred from --local)
+  --local <dir>               Optional local clone path for stack detection / contract migration
+  --tier <S|A|B>              Repository tier (default: A)
+  --runtime <node|python|go>  Override auto-detected runtime
+  --engine-repo <owner/name>  Engine repository slug (default: origin remote of repo-autopilot)
+  --engine-ref <sha-or-tag>   Engine commit SHA or tag to pin (default: HEAD of repo-autopilot)
+  --engine-tag <tag>          Optional version comment on uses: lines (e.g. v0.2.0)
+  --config-branch <name>      Remote-only contract branch name (default: autopilot-config)
+  --pr-branch <name>          Branch name for the caller-workflow PR (default: autopilot/onboard)
+  --engineering-file <path>   Custom engineering.md file to publish
+  --product-file <path>       Custom product.md file to publish
+  --migrate-from-repo         Migrate existing .github/autopilot/{CLAUDE,PRODUCT}.md to remote config branch & delete from main
+  --export-dir <dir>          Export rendered engineering.md, product.md, and workflows locally
+  --sync-config-only          Only publish engineering.md & product.md to remote config branch (skip PR)
+  --active                    Enable full PR & cron schedule triggers immediately (default: safe-rollout)
+  --safe-rollout              Keep automatic PR/cron triggers gated until secrets are verified (default)
+  --flagless                  Default product.md to feature_flag_mechanism: none
+  --no-discussions            Skip enabling GitHub Discussions
+  --no-settings               Skip GitHub label / Discussions / workflow-permission provisioning
+  --private-engine            Always forward AUTOPILOT_PAT secret for a private engine repo
+  --dry-run                   Preview detection & rendered outputs without calling GitHub write APIs
+  --help                      Show this help message
+`;
+
+export async function main(argv = process.argv.slice(2), logger = console, deps = {}) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      repo: { type: 'string', default: '' },
+      local: { type: 'string', default: '' },
+      tier: { type: 'string', default: 'A' },
+      runtime: { type: 'string', default: '' },
+      'engine-repo': { type: 'string', default: '' },
+      'engine-ref': { type: 'string', default: '' },
+      'engine-tag': { type: 'string', default: '' },
+      'config-branch': { type: 'string', default: DEFAULT_CONFIG_BRANCH },
+      'pr-branch': { type: 'string', default: 'autopilot/onboard' },
+      'force-pr-branch': { type: 'boolean', default: false },
+      'overwrite-config': { type: 'boolean', default: false },
+      'allow-mutable-ref': { type: 'boolean', default: false },
+      'engineering-file': { type: 'string', default: '' },
+      'product-file': { type: 'string', default: '' },
+      'migrate-from-repo': { type: 'boolean', default: false },
+      'export-dir': { type: 'string', default: '' },
+      'sync-config-only': { type: 'boolean', default: false },
+      active: { type: 'boolean', default: false },
+      'safe-rollout': { type: 'boolean', default: false },
+      flagless: { type: 'boolean', default: false },
+      'no-discussions': { type: 'boolean', default: false },
+      'no-settings': { type: 'boolean', default: false },
+      'private-engine': { type: 'boolean', default: false },
+      'dry-run': { type: 'boolean', default: false },
+      help: { type: 'boolean', default: false },
+    },
+    strict: true,
+  });
+  if (values.help) {
+    logger.log?.(HELP_TEXT);
+    return { help: true };
+  }
+  return onboardRepo({
+    ...deps,
+    repo: values.repo,
+    localDir: values.local,
+    tier: values.tier,
+    runtime: values.runtime,
+    engineRepo: values['engine-repo'],
+    engineRef: values['engine-ref'],
+    engineTag: values['engine-tag'],
+    configBranch: values['config-branch'],
+    prBranch: values['pr-branch'],
+    forcePrBranch: values['force-pr-branch'],
+    overwriteConfig: values['overwrite-config'],
+    allowMutableRef: values['allow-mutable-ref'],
+    engineeringFile: values['engineering-file'],
+    productFile: values['product-file'],
+    migrateFromRepo: values['migrate-from-repo'],
+    exportDir: values['export-dir'],
+    syncConfigOnly: values['sync-config-only'],
+    activeTriggers: values.active && !values['safe-rollout'],
+    flagless: values.flagless,
+    enableDiscussions: !values['no-discussions'],
+    configureSettings: !values['no-settings'],
+    privateEngine: values['private-engine'] ? true : null,
+    dryRun: values['dry-run'],
+    logger,
+  });
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  try {
+    await main();
+  } catch (err) {
+    console.error(`onboard-repo error: ${err?.message ?? err}`);
+    process.exitCode = 1;
+  }
+}

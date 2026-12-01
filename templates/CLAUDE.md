@@ -1,8 +1,10 @@
 # CLAUDE.md — Engineering Contract for AI Agents
 
-> **Placement:** save this file as `.github/autopilot/CLAUDE.md` (recommended when your root `CLAUDE.md`
-> is gitignored or holds interactive local instructions) or as root `CLAUDE.md`. The
-> `.github/autopilot/` copy takes priority when both exist.
+> **Placement (Zero-Local-Footprint Recommended):** publish this file as `engineering.md` onto the remote-only
+> `autopilot-config` branch via `node scripts/onboard-repo.mjs --repo <owner/repo>` so your default branch (`main`)
+> and local working tree contain **zero** `CLAUDE.md` / `AGENTS.md` files that could collide with interactive local
+> coding agents. Fallback placements on `main` (`.github/autopilot/engineering.md`, `.github/autopilot/CLAUDE.md`,
+> or root `CLAUDE.md`) remain supported.
 
 <!-- TODO: Customize for your repository -->
 <!--

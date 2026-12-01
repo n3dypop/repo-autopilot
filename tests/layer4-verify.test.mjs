@@ -118,7 +118,7 @@ describe('schema, prompts & workflow', () => {
     assert.ok(publishPart, 'verify-and-publish job block not found');
     for (const part of [testPart, publishPart]) {
       assert.match(part, /\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)/);
-      assert.match(part, /git show "origin\/\$\{BASE_REF\}:CLAUDE\.md" > \/tmp\/ai-work\/baseline-CLAUDE\.md/);
+      assert.match(part, /fetch-autopilot-config\.mjs "\$\{PR_ARGS\[@\]\}"[\s\S]*?--engineering-out \/tmp\/ai-work\/baseline-CLAUDE\.md/);
     }
     assert.match(testPart, /claude -p/);
     assert.match(testPart, /cp \.git\/index \/tmp\/ai-work\/tmp\.index/);
@@ -556,7 +556,8 @@ describe('REQ-010 fixes: unreviewed files, enumeration failure, pre-test gate, f
   test('workflow: label guard, pre-test gate before tests, trusted base CLAUDE.md, /tmp denied', async () => {
     const wf = await readFile(new URL('../.github/workflows/layer4-label-fix.yml', import.meta.url), 'utf8');
     assert.match(wf, /github\.event_name == 'workflow_dispatch' \|\| github\.event\.label\.name == 'ai-fix'/);
-    assert.match(wf, /git show "origin\/\$\{BASE_REF\}:CLAUDE\.md" > \/tmp\/ai-work\/baseline-CLAUDE\.md/);
+    assert.match(wf, /if \[ -n "\$\{PR_NUMBER:-\}" \]; then PR_ARGS=\(--pr-run --base-ref "\$\{BASE_REF:-\}"\); fi/);
+    assert.match(wf, /fetch-autopilot-config\.mjs "\$\{PR_ARGS\[@\]\}"[\s\S]*?--engineering-out \/tmp\/ai-work\/baseline-CLAUDE\.md/);
     assert.match(wf, /--claude-md-source \/tmp\/ai-work\/baseline-CLAUDE\.md/);
     const gateAt = wf.indexOf('--phase gate');
     assert.ok(gateAt > 0 && gateAt < wf.indexOf('name: Child typecheck + full test suite'));

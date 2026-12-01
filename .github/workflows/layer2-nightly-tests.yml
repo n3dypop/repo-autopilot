@@ -220,6 +220,8 @@ jobs:
         id: cfg
         if: steps.guard.outputs.run == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
           IN_TEST_FILE_REGEX: ${{ inputs.test_file_regex }}
           IN_INSTALL_CMD: ${{ inputs.install_cmd }}
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
@@ -230,10 +232,13 @@ jobs:
           IN_NODE_VERSION: ${{ inputs.node_version }}
         run: |
           set -euo pipefail
+          node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs \
+            --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
+            --product-out /tmp/ai-work/baseline-PRODUCT.md
           node --input-type=module -e "
-            import { resolveChildConfig, buildClaudeAllowedTools, readContractFile } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
-            // Contract priority: .github/autopilot/CLAUDE.md, then root CLAUDE.md.
-            const md = (await readContractFile(process.env.GITHUB_WORKSPACE, 'claude')).content;
+            import { readFile } from 'node:fs/promises';
+            import { resolveChildConfig, buildClaudeAllowedTools } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
+            const md = await readFile('/tmp/ai-work/baseline-CLAUDE.md', 'utf8').catch(() => '');
             const e = process.env;
             const cfg = resolveChildConfig(md, e.RUNTIME, {
               test_file_regex: e.IN_TEST_FILE_REGEX, install_cmd: e.IN_INSTALL_CMD, typecheck_cmd: e.IN_TYPECHECK_CMD,
@@ -341,9 +346,8 @@ jobs:
           TEST_FILE_REGEX: ${{ steps.cfg.outputs.test_file_regex }}
         run: |
           set -euo pipefail
-          # Contract priority: .github/autopilot/CLAUDE.md, then root CLAUDE.md.
-          CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/CLAUDE.md"
-          if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md" ]; then CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md"; fi
+          # Trusted contract resolved in cfg (remote autopilot-config -> workspace engineering.md / CLAUDE.md).
+          CLAUDE_MD_PATH="/tmp/ai-work/baseline-CLAUDE.md"
           "${ENGINE_NODE:-node}" /tmp/repo-autopilot/scripts/select-coverage-targets.mjs \
             --tier "$REPO_TIER" \
             --runtime "$RUNTIME" \
@@ -369,8 +373,14 @@ jobs:
           set -euo pipefail
           {
             cat /tmp/repo-autopilot/prompts/layer2-claude-test.md
-            printf '\n\n## Run Context\n\n- Repository: %s\n- Runtime: %s\n- Tier: %s\n- test_file_regex: `%s`\n- Single-file test command: `%s` (placeholders: {file}, <file>, {dir})\n- Full test command: `%s`\n- Typecheck command: `%s`\n- Run every test / typecheck command through the secret-scrubbing wrapper: `node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>` as a standalone Bash tool call from the repository root (never combine with `cd`, `&&`, `;`, pipes `|`, redirects `2>&1`, or heredocs — use `Edit`/`Write` for files).\n\n## Targets\n\n```json\n' \
+            printf '\n\n## Run Context\n\n- Repository: %s\n- Runtime: %s\n- Tier: %s\n- test_file_regex: `%s`\n- Single-file test command: `%s` (placeholders: {file}, <file>, {dir})\n- Full test command: `%s`\n- Typecheck command: `%s`\n- Run every test / typecheck command through the secret-scrubbing wrapper: `node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>` as a standalone Bash tool call from the repository root (never combine with `cd`, `&&`, `;`, pipes `|`, redirects `2>&1`, or heredocs — use `Edit`/`Write` for files).\n' \
               "$GITHUB_REPOSITORY" "$RUNTIME" "$REPO_TIER" "$TEST_FILE_REGEX" "$TEST_SINGLE_CMD" "$TEST_CMD" "${TYPECHECK_CMD:-(none)}"
+            if [ -s /tmp/ai-work/baseline-CLAUDE.md ]; then
+              printf '\n## Trusted Engineering Contract (baseline)\n\n````markdown\n'
+              head -c 16384 /tmp/ai-work/baseline-CLAUDE.md | sed 's/`\{4,\}/```/g'
+              printf '\n````\n'
+            fi
+            printf '\n## Targets\n\n```json\n'
             cat /tmp/ai-work/targets.json
             printf '```\n'
           } > /tmp/ai-work/claude-prompt.md
@@ -614,10 +624,12 @@ jobs:
           name: layer2-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: /tmp/ai-work/bundle
 
-      # test_file_regex is re-resolved here from the clean checkout (Job 1 outputs are not trusted).
+      # test_file_regex is re-resolved here from the trusted remote config / clean checkout (Job 1 outputs are not trusted).
       - name: Resolve test_file_regex
         id: cfg
         env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
           IN_TEST_FILE_REGEX: ${{ inputs.test_file_regex }}
           IN_INSTALL_CMD: ${{ inputs.install_cmd }}
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
@@ -627,9 +639,13 @@ jobs:
           IN_COVERAGE_FILE: ${{ inputs.coverage_file }}
         run: |
           set -euo pipefail
+          node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs \
+            --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
+            --product-out /tmp/ai-work/baseline-PRODUCT.md
           node --input-type=module -e "
-            import { resolveChildConfig, readContractFile } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
-            const md = (await readContractFile(process.env.GITHUB_WORKSPACE, 'claude')).content;
+            import { readFile } from 'node:fs/promises';
+            import { resolveChildConfig } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
+            const md = await readFile('/tmp/ai-work/baseline-CLAUDE.md', 'utf8').catch(() => '');
             const e = process.env;
             const cfg = resolveChildConfig(md, e.RUNTIME, {
               test_file_regex: e.IN_TEST_FILE_REGEX, install_cmd: e.IN_INSTALL_CMD, typecheck_cmd: e.IN_TYPECHECK_CMD,

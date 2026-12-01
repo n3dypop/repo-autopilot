@@ -193,7 +193,7 @@ export function parseMockOpenAi(data, fallbackModel) {
 
 const SENSITIVE_RE = /(^|\/)(\.env(\.[^/]*)?|\.npmrc|\.pypirc|id_(rsa|ed25519|ecdsa)[^/]*|credentials[^/]*\.json|[^/]*\.(pem|key|p12|pfx|jks|keystore|crt))$/i;
 const SKIP_RE = /(^|\/)(node_modules|vendor|dist|build|coverage|\.git)\/|(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|go\.sum|Cargo\.lock)$|\.(min\.js|map|png|jpe?g|gif|webp|ico|svg|pdf|zip|gz|woff2?|ttf|lock)$/i;
-const CONFIG_RE = /^(\.github\/workflows\/[^/]+\.ya?ml|\.github\/dependabot\.ya?ml|\.github\/autopilot\/(CLAUDE|PRODUCT)\.md|(.*\/)?(package\.json|pyproject\.toml|setup\.cfg|requirements[^/]*\.txt|go\.mod|Cargo\.toml|wrangler\.toml|wrangler\.jsonc?|Dockerfile|docker-compose[^/]*\.ya?ml)|(CLAUDE|PRODUCT|SECURITY|AGENTS)\.md|config\/[^/]+\.(json|ya?ml|toml))$/i;
+const CONFIG_RE = /^(\.github\/workflows\/[^/]+\.ya?ml|\.github\/dependabot\.ya?ml|\.github\/autopilot\/(engineering|product|CLAUDE|PRODUCT)\.md|(.*\/)?(package\.json|pyproject\.toml|setup\.cfg|requirements[^/]*\.txt|go\.mod|Cargo\.toml|wrangler\.toml|wrangler\.jsonc?|Dockerfile|docker-compose[^/]*\.ya?ml)|(CLAUDE|PRODUCT|SECURITY|AGENTS)\.md|config\/[^/]+\.(json|ya?ml|toml))$/i;
 const SECURITY_SRC_RE = /(auth|security|permission|access|session|token|crypto|middleware|polic(y|ies)|acl|rbac|login|admin|secret|guard|sanitiz|validat)/i;
 const ENTRYPOINT_RE = /(^|\/)(index|main|cli|server|app|router|routes)\.(?:[cm]?[jt]sx?|py|go|rs)$/i;
 
@@ -239,7 +239,7 @@ export async function isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl = lsta
   }
 }
 
-export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier = null, execImpl = defaultExec, readFileImpl = readFile, lstatImpl = lstat, realpathImpl = realpath } = {}) {
+export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier = null, claudeMdText: claudeMdInput = null, claudeMdPath = null, execImpl = defaultExec, readFileImpl = readFile, lstatImpl = lstat, realpathImpl = realpath } = {}) {
   const rootReal = await realpathImpl(cwd);
   const lsOut = await execImpl('git', ['ls-files', '-z'], { cwd });
   const tracked = String(lsOut).split('\0').filter(Boolean);
@@ -249,21 +249,33 @@ export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier
   } catch {
     commits = '(git log unavailable)';
   }
-  // Child contract: .github/autopilot/CLAUDE.md preferred, root CLAUDE.md fallback.
-  let claudeMdText = '';
-  for (const rel of ['.github/autopilot/CLAUDE.md', 'CLAUDE.md']) {
-    if (!tracked.includes(rel)) continue;
-    if (!(await isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl, realpathImpl }))) continue;
-    try {
-      claudeMdText = await readFileImpl(path.join(cwd, rel), 'utf8');
-      break;
-    } catch { /* try the fallback */ }
+  // Child contract: remote autopilot-config baseline if supplied, else .github/autopilot/{engineering,CLAUDE}.md, else root CLAUDE.md.
+  let claudeMdText = typeof claudeMdInput === 'string' ? claudeMdInput : '';
+  if (!claudeMdText && claudeMdPath) {
+    try { claudeMdText = await readFileImpl(claudeMdPath, 'utf8'); } catch { claudeMdText = ''; }
+  }
+  const inTreeContract = ['.github/autopilot/engineering.md', '.github/autopilot/CLAUDE.md', 'CLAUDE.md'];
+  if (!claudeMdText) {
+    for (const rel of inTreeContract) {
+      if (!tracked.includes(rel)) continue;
+      if (!(await isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl, realpathImpl }))) continue;
+      try {
+        claudeMdText = await readFileImpl(path.join(cwd, rel), 'utf8');
+        break;
+      } catch { /* try the fallback */ }
+    }
   }
   const securityCriticalGlobs = extractSecurityCriticalPaths(claudeMdText);
   const { config, docs, critical = [], security, entrypoints = [] } = selectContextFiles(tracked, { securityCriticalGlobs });
   const sections = [];
   let budget = MAX_CONTEXT_FILE_BYTES;
   const included = [];
+  if (claudeMdText.trim() && !inTreeContract.some((rel) => tracked.includes(rel)) && !claudeMdText.includes('\0')) {
+    const text = truncateUtf8(claudeMdText, Math.min(MAX_FILE_BYTES, budget));
+    budget -= Buffer.byteLength(text, 'utf8');
+    included.push('autopilot-config/engineering.md');
+    sections.push(`### FILE: autopilot-config/engineering.md\n\n\`\`\`\`\n${text}\n\`\`\`\``);
+  }
   for (const rel of [...config, ...docs, ...critical, ...security, ...entrypoints]) {
     if (budget <= 0) break;
     if (!(await isSafeWorkspaceFile(rootReal, rel, { cwd, lstatImpl, realpathImpl }))) continue;
@@ -721,6 +733,8 @@ export async function runLayer3Audit(options = {}) {
     tier,
     repo = null,
     workspace = process.cwd(),
+    claudeMdPath = null,
+    claudeMdText = null,
     context: contextInput,
     eventName = 'schedule',
     out = null,
@@ -769,7 +783,7 @@ export async function runLayer3Audit(options = {}) {
   if (!shouldRunForSchedule(tierCfg.schedule, { eventName, now })) return skip(`tier ${tier} layer3 schedule is ${tierCfg.schedule}; not due this week`);
 
   let ctx = null;
-  if (contextInput === undefined) ctx = await buildAuditContext({ cwd: workspace, repo, tier, execImpl, readFileImpl, lstatImpl, realpathImpl });
+  if (contextInput === undefined) ctx = await buildAuditContext({ cwd: workspace, repo, tier, claudeMdPath, claudeMdText, execImpl, readFileImpl, lstatImpl, realpathImpl });
   const input = contextInput !== undefined ? contextInput : ctx.input;
 
   const apiKey = env?.OPENAI_API_KEY || '';
@@ -911,6 +925,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       tier: { type: 'string' },
       repo: { type: 'string' },
       workspace: { type: 'string' },
+      'claude-md': { type: 'string', default: '' },
       'event-name': { type: 'string' },
       out: { type: 'string', default: '/tmp/ai-work/audit.json' },
       audit: { type: 'string', default: '/tmp/ai-work/audit.json' },
@@ -956,6 +971,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     tier: values.tier,
     repo,
     workspace,
+    claudeMdPath: values['claude-md'] || null,
     eventName: values['event-name'] ?? env.GITHUB_EVENT_NAME ?? 'workflow_dispatch',
     out: values.out,
     openaiUsageOut: values['openai-usage-out'],

@@ -5,8 +5,10 @@
   Read by `repo-autopilot` Layer 5 (UX friction audit, PM ideation, `ai-prototype`).
   Be concrete and honest: the AI prioritizes proposals against this file.
   "Strict Non-Goals" are HARD exclusions — Layer 5 must never propose or prototype them.
-  Placement: save this file as `.github/autopilot/PRODUCT.md` (preferred) or as root `PRODUCT.md`.
-  The `.github/autopilot/` copy wins when both exist.
+  Placement (Zero-Local-Footprint Recommended): publish this file as `product.md` onto the remote-only
+  `autopilot-config` branch via `node scripts/onboard-repo.mjs --repo <owner/repo>` so `main` and local checkouts
+  stay completely clean. Fallback placements on `main` (`.github/autopilot/product.md`,
+  `.github/autopilot/PRODUCT.md`, or root `PRODUCT.md`) remain supported.
   Delete these HTML comments once customized.
 -->
 

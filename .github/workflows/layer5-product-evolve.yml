@@ -123,9 +123,13 @@ jobs:
         id: cfg
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
           LAYER5_FOCUS: ${{ inputs.focus }}
         run: |
           set -euo pipefail
+          node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs \
+            --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
+            --product-out /tmp/ai-work/baseline-PRODUCT.md
           node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase prepare \
             --mode "$MODE" \
             --focus="$LAYER5_FOCUS" \
@@ -133,6 +137,8 @@ jobs:
             --tier "$REPO_TIER" \
             --runtime "$RUNTIME" \
             --workspace "$GITHUB_WORKSPACE" \
+            --claude-md-source /tmp/ai-work/baseline-CLAUDE.md \
+            --product-md-source /tmp/ai-work/baseline-PRODUCT.md \
             --claude-md /tmp/ai-work/claude-md-baseline.md \
             --product-md /tmp/ai-work/product-md-baseline.md \
             --prompt-out /tmp/ai-work/claude-prompt.md

@@ -778,6 +778,8 @@ export const REQUIRED_RELEASE_FILES = Object.freeze([
   'scripts/lib/cost-tracker.mjs',
   'scripts/lib/coverage-parser.mjs',
   'scripts/lib/github-comment.mjs',
+  'scripts/fetch-autopilot-config.mjs',
+  'scripts/onboard-repo.mjs',
   'scripts/run-layer1-audit.mjs',
   'scripts/select-coverage-targets.mjs',
   'scripts/check-coverage-gain.mjs',

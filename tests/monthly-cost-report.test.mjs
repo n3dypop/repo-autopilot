@@ -414,11 +414,13 @@ describe('CLI', () => {
   test('subprocess --dry-run with --records-json prints the report and exits 0', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'monthly-cost-'));
     try {
+      const curMonth = currentUtcMonth();
+      const liveRecords = JSON.parse(JSON.stringify(RECORDS).split(MONTH).join(curMonth));
       const recordsPath = path.join(dir, 'records.json');
-      await writeFile(recordsPath, JSON.stringify(RECORDS));
+      await writeFile(recordsPath, JSON.stringify(liveRecords));
       const env = { ...process.env, GITHUB_STEP_SUMMARY: '', COST_WEBHOOK_URL: '', GITHUB_TOKEN: '', GH_TOKEN: '' };
-      const { stdout } = await execFileP(process.execPath, [SCRIPT, '--dry-run', '--month', MONTH, '--records-json', recordsPath, '--anthropic-budget-usd', '20', '--repo', 'o/r'], { env });
-      assert.match(stdout, /<!-- ai-monthly-cost-report:2026-11 -->/);
+      const { stdout } = await execFileP(process.execPath, [SCRIPT, '--dry-run', '--month', curMonth, '--records-json', recordsPath, '--anthropic-budget-usd', '20', '--repo', 'o/r'], { env });
+      assert.match(stdout, new RegExp(`<!-- ai-monthly-cost-report:${curMonth} -->`));
       assert.match(stdout, /\$4\.25/);
       assert.match(stdout, /\$15\.75/);
       assert.match(stdout, /max_targets=5/);

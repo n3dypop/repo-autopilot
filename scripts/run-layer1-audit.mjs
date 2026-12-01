@@ -320,14 +320,18 @@ export async function runLayer1Audit(options = {}) {
     const wsRoot = workspace ? path.resolve(workspace) : null;
     const rootClaude = wsRoot ? path.join(wsRoot, 'CLAUDE.md') : null;
     const explicit = claudeMdPath ? path.resolve(claudeMdPath) : null;
+    const autopilotEngineering = wsRoot ? path.join(wsRoot, '.github', 'autopilot', 'engineering.md') : null;
     const autopilotClaude = wsRoot ? path.join(wsRoot, '.github', 'autopilot', 'CLAUDE.md') : null;
     const candidates = [];
     if (explicit) {
       // An explicit path that exists wins; a missing <workspace>/CLAUDE.md falls back to the autopilot contract.
       candidates.push(claudeMdPath);
-      if (autopilotClaude && explicit === rootClaude) candidates.push(autopilotClaude);
+      if (explicit === rootClaude) {
+        if (autopilotEngineering) candidates.push(autopilotEngineering);
+        if (autopilotClaude) candidates.push(autopilotClaude);
+      }
     } else if (wsRoot) {
-      candidates.push(autopilotClaude, rootClaude);
+      candidates.push(autopilotEngineering, autopilotClaude, rootClaude);
     }
     claudeMd = null;
     for (const candidate of candidates) {

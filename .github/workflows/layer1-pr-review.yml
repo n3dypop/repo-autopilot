@@ -123,10 +123,19 @@ jobs:
       - name: Prepare diff, deep-audit flag and tier config
         id: cfg
         if: steps.ctx.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
           rm -rf /tmp/ai-work
           mkdir -p /tmp/ai-work/prompt
+          node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs \
+            --pr-run \
+            --base-ref "${BASE_REF:-}" \
+            --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
+            --product-out /tmp/ai-work/baseline-PRODUCT.md
           git diff --no-color "${BASE_SHA}...${HEAD_SHA}" > /tmp/ai-work/pr.diff
           # Claude only sees a read-only copy of the diff in /tmp/ai-work/prompt; the rest of /tmp/ai-work
           # (audit inputs/outputs) stays outside its directories.
@@ -148,6 +157,11 @@ jobs:
             cat /tmp/repo-autopilot/prompts/layer1-claude-explore.md
             printf '\n\n## Run Context\n\n- Repository: %s\n- Pull request: #%s\n- Runtime: %s\n- Tier: %s (deep-audit: %s)\n- PR diff file (read-only): /tmp/ai-work/prompt/pr.diff\n' \
               "$GITHUB_REPOSITORY" "$PR_NUMBER" "$RUNTIME" "$REPO_TIER" "$DEEP_AUDIT"
+            if [ -s /tmp/ai-work/baseline-CLAUDE.md ]; then
+              printf '\n## Trusted Engineering Contract (baseline)\n\n````markdown\n'
+              head -c 16384 /tmp/ai-work/baseline-CLAUDE.md | sed 's/`\{4,\}/```/g'
+              printf '\n````\n'
+            fi
           } > /tmp/ai-work/claude-prompt.md
 
       - name: Install Claude Code CLI
@@ -191,9 +205,8 @@ jobs:
           CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
         run: |
           set -euo pipefail
-          # Contract priority: .github/autopilot/CLAUDE.md, then root CLAUDE.md.
-          CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/CLAUDE.md"
-          if [ -f "${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md" ]; then CLAUDE_MD_PATH="${GITHUB_WORKSPACE}/.github/autopilot/CLAUDE.md"; fi
+          # Trusted contract resolved in cfg (remote autopilot-config -> base branch engineering.md / CLAUDE.md).
+          CLAUDE_MD_PATH="/tmp/ai-work/baseline-CLAUDE.md"
           ARGS=(
             --tier "$REPO_TIER"
             --diff-file /tmp/ai-work/pr.diff
