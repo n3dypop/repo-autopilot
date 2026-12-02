@@ -58,10 +58,30 @@ const isUnrootedAbsolute = (rawPath, workspaceRoot) => isAbsolutePath(String(raw
 // Report adapters
 // ---------------------------------------------------------------------------
 
-function fileEntry(path, { linesPct, statementsPct = null, branchesPct = null, functionsPct = null, coveredLines, totalLines }, unrootedAbsolute = false) {
+/** Compact sorted 1-based line numbers into bounded range strings (`['12', '20-24']`). */
+export function compressLineRanges(lines, maxRanges = 30) {
+  const nums = [...new Set((lines ?? []).filter((n) => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b);
+  const ranges = [];
+  let i = 0;
+  while (i < nums.length && ranges.length < maxRanges) {
+    const start = nums[i];
+    let end = start;
+    while (i + 1 < nums.length && nums[i + 1] === end + 1) {
+      i++;
+      end = nums[i];
+    }
+    ranges.push(start === end ? String(start) : `${start}-${end}`);
+    i++;
+  }
+  if (i < nums.length) ranges.push(`+${nums.length - i} more`);
+  return ranges;
+}
+
+function fileEntry(path, { linesPct, statementsPct = null, branchesPct = null, functionsPct = null, coveredLines, totalLines, uncoveredLines = [] }, unrootedAbsolute = false) {
   const entry = { path, linesPct, statementsPct, branchesPct, functionsPct, coveredLines, totalLines };
   // Non-enumerable so deepEqual / JSON output of file entries is unaffected.
   Object.defineProperty(entry, 'unrootedAbsolute', { value: Boolean(unrootedAbsolute), enumerable: false });
+  Object.defineProperty(entry, 'uncoveredLines', { value: Array.isArray(uncoveredLines) ? uncoveredLines : [], enumerable: false });
   return entry;
 }
 
@@ -90,7 +110,7 @@ function parseNode(data, workspaceRoot) {
   return { total, files };
 }
 
-function pythonSummary(path, s, unrooted = false) {
+function pythonSummary(path, s, unrooted = false, missingLines = []) {
   const statements = toCount(s?.num_statements);
   const covered = toCount(s?.covered_lines);
   const hasBranches = s && 'num_branches' in s;
@@ -101,12 +121,15 @@ function pythonSummary(path, s, unrooted = false) {
     functionsPct: null,
     coveredLines: covered,
     totalLines: statements,
+    uncoveredLines: compressLineRanges(missingLines),
   }, unrooted);
 }
 
 function parsePython(data, workspaceRoot) {
   if (!isPlainObject(data) || !isPlainObject(data.files)) throw new Error('Python coverage report must be coverage.py JSON with a "files" object');
-  const files = Object.entries(data.files).map(([key, f]) => pythonSummary(normalizeRepoPath(key, workspaceRoot), f?.summary ?? {}, isUnrootedAbsolute(key, workspaceRoot)));
+  const files = Object.entries(data.files).map(([key, f]) =>
+    pythonSummary(normalizeRepoPath(key, workspaceRoot), f?.summary ?? {}, isUnrootedAbsolute(key, workspaceRoot), f?.missing_lines ?? []),
+  );
   const total = isPlainObject(data.totals) ? pythonSummary('total', data.totals) : aggregateTotal(files);
   return { total, files };
 }
@@ -247,6 +270,9 @@ function parseLcov(text, workspaceRoot, goModulePath, runtime) {
     const totalLines = hasDa ? f.da.size : f.lf;
     const coveredLines = hasDa ? [...f.da.values()].filter((h) => h > 0).length : Math.min(f.lh, f.lf);
     const p = pct(coveredLines, totalLines);
+    const missed = hasDa
+      ? compressLineRanges([...f.da.entries()].filter(([, h]) => h === 0).map(([n]) => n))
+      : [];
     return fileEntry(path, {
       linesPct: p,
       statementsPct: p,
@@ -254,6 +280,7 @@ function parseLcov(text, workspaceRoot, goModulePath, runtime) {
       functionsPct: f.fnf > 0 ? pct(f.fnh, f.fnf) : null,
       coveredLines,
       totalLines,
+      uncoveredLines: missed,
     }, f.unrooted);
   });
   return { total: aggregateTotal(files), files };

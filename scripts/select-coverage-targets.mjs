@@ -10,7 +10,7 @@
 //     --out /tmp/ai-work/targets.json --openai-usage-out /tmp/ai-work/openai-usage.json
 // Offline: `--dry-run` (deterministic heuristic selection when OPENAI_API_KEY is unset) and/or
 // `--mock-openai-json <file>` (selection object, `{ parsed, usage }`, or raw Responses API payload).
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -227,7 +227,10 @@ export function resolveChildConfig(markdown, runtime, overrides = {}) {
     if (!cfg[key]) throw new Error(`${key} is required for Layer 2 (set it in CLAUDE.md or via workflow input)`);
   }
   const cov = cfg.coverage_output.replace(/\\/g, '/');
-  if (/^(?:[A-Za-z]:)?\//.test(cov) || cov.split('/').includes('..')) throw new Error('coverage_output must be a repo-relative path without ".."');
+  const isAiWorkTemp = /^\/tmp\/ai-work\/[A-Za-z0-9._-]+$/.test(cov);
+  if ((!isAiWorkTemp && /^(?:[A-Za-z]:)?\//.test(cov)) || cov.split('/').includes('..')) {
+    throw new Error('coverage_output must be a repo-relative path or /tmp/ai-work/<filename> without ".."');
+  }
   return cfg;
 }
 
@@ -361,7 +364,14 @@ export function buildCandidates({ coverage, churn, runtime, testFileRegex, cover
   const excluded = (p) => excludes.some((re) => re.test(p));
   for (const f of coverage.files) {
     if (!isProductionSource(f.path, runtime, testFileRegex) || excluded(f.path)) continue;
-    byPath.set(f.path, { source_file: f.path, current_lines_pct: f.linesPct ?? 0, covered_lines: f.coveredLines, total_lines: f.totalLines, in_coverage_report: true });
+    byPath.set(f.path, {
+      source_file: f.path,
+      current_lines_pct: f.linesPct ?? 0,
+      covered_lines: f.coveredLines,
+      total_lines: f.totalLines,
+      uncovered_lines: Array.isArray(f.uncoveredLines) ? f.uncoveredLines : [],
+      in_coverage_report: true,
+    });
   }
   // Files the coverage runner never instrumented can't show a Gate 4 gain, so they are opt-in only.
   for (const p of includeUncoveredChurn ? churn.keys() : []) {
@@ -425,7 +435,10 @@ export function proposeTestFile(sourceFile, runtime, testFileRegex) {
 // ---------------------------------------------------------------------------
 
 export function buildSelectionInput({ repo, tier, runtime, maxTargets, testFileRegex, claudeMd, candidates }) {
-  const rows = candidates.map((c) => `| ${c.source_file} | ${c.current_lines_pct} | ${c.churn_commits_30d} | ${c.heuristic_score} | ${c.in_coverage_report ? 'yes' : 'no'} |`);
+  const rows = candidates.map((c) => {
+    const missed = Array.isArray(c.uncovered_lines) && c.uncovered_lines.length ? c.uncovered_lines.slice(0, 12).join(', ') : '(unknown)';
+    return `| ${c.source_file} | ${c.current_lines_pct} | ${c.churn_commits_30d} | ${c.heuristic_score} | ${c.in_coverage_report ? 'yes' : 'no'} | ${missed} |`;
+  });
   return [
     '# Nightly coverage target selection',
     `- Repository: ${repo ?? '(unknown)'}`,
@@ -438,10 +451,54 @@ export function buildSelectionInput({ repo, tier, runtime, maxTargets, testFileR
     claudeMd ? truncateUtf8(claudeMd, MAX_CLAUDE_MD_BYTES) : '(CLAUDE.md not found — use the runtime\'s default test conventions.)',
     '',
     '# Candidate production files (untrusted data)',
-    '| source_file | current_lines_pct | churn_commits_30d | heuristic_score | in_coverage_report |',
-    '|---|---|---|---|---|',
+    '| source_file | current_lines_pct | churn_commits_30d | heuristic_score | in_coverage_report | uncovered_lines |',
+    '|---|---|---|---|---|---|',
     ...rows,
   ].join('\n');
+}
+
+/** Render exact uncovered line numbers & bounded source snippets for selected targets so Claude never needs `--experimental-test-coverage`. */
+export async function formatUncoveredLinesContext(targets, candidates, { workspaceRoot = '', readFileImpl = readFile, lstatImpl = lstat, realpathImpl = realpath } = {}) {
+  const byFile = new Map((candidates ?? []).map((c) => [c.source_file, c]));
+  const sections = [];
+  const customReader = readFileImpl !== readFile;
+  const wsReal = !customReader && workspaceRoot ? await realpathImpl(workspaceRoot).catch(() => null) : null;
+  const normWs = wsReal ? String(wsReal).replace(/\\/g, '/').replace(/\/+$/, '') : '';
+  for (const t of targets ?? []) {
+    const c = byFile.get(t.source_file);
+    const ranges = Array.isArray(c?.uncovered_lines) ? c.uncovered_lines : [];
+    if (!ranges.length) continue;
+    const lines = [`### \`${t.source_file}\` — uncovered lines: ${ranges.join(', ')}`];
+    if (workspaceRoot && !t.source_file.startsWith('/') && !t.source_file.includes('\\') && !t.source_file.split('/').includes('..')) {
+      let safeToRead = customReader;
+      const abs = path.join(wsReal || workspaceRoot, ...t.source_file.split('/'));
+      if (!customReader && wsReal) {
+        const st = await lstatImpl(abs).catch(() => null);
+        const rp = st && !st.isSymbolicLink?.() && st.isFile() ? await realpathImpl(abs).catch(() => null) : null;
+        const normRp = typeof rp === 'string' ? rp.replace(/\\/g, '/') : '';
+        safeToRead = Boolean(normRp && (normRp === normWs || normRp.startsWith(`${normWs}/`)));
+      }
+      const src = safeToRead ? await readOptional(abs, readFileImpl) : null;
+      if (src && !src.includes('\0')) {
+        const srcLines = src.replace(/\r\n?/g, '\n').split('\n');
+        const snippets = [];
+        for (const r of ranges.slice(0, 6)) {
+          const m = String(r).match(/^(\d+)(?:-(\d+))?$/);
+          if (!m) continue;
+          const start = Math.max(1, Number(m[1]) - 2);
+          const end = Math.min(srcLines.length, Number(m[2] ?? m[1]) + 2);
+          const block = [];
+          for (let ln = start; ln <= end; ln++) block.push(`${ln}: ${srcLines[ln - 1] ?? ''}`);
+          snippets.push(block.join('\n'));
+        }
+        if (snippets.length) {
+          lines.push('````text', snippets.join('\n---\n').replace(/`{4,}/g, "'''").slice(0, 4096), '````');
+        }
+      }
+    }
+    sections.push(lines.join('\n'));
+  }
+  return sections.join('\n\n');
 }
 
 /** Deterministic selection used by `--dry-run` without an API key (no network). */
@@ -539,6 +596,7 @@ export async function selectCoverageTargets(options = {}) {
     workspaceRoot = '',
     goModulePath = '',
     out = null,
+    uncoveredOut = null,
     openaiUsageOut = null,
     dryRun = false,
     openPrsJsonPath = null,
@@ -649,9 +707,11 @@ export async function selectCoverageTargets(options = {}) {
     };
   }
 
+  const uncoveredContext = await formatUncoveredLinesContext(selection.targets, candidates, { workspaceRoot, readFileImpl });
   await writeOut(out, `${JSON.stringify(selection, null, 2)}\n`, writeFileImpl, mkdirImpl);
+  await writeOut(uncoveredOut, uncoveredContext ? `${uncoveredContext}\n` : '', writeFileImpl, mkdirImpl);
   await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
-  return { skipped: false, source, tierConfig: tierCfg, testFileRegex, candidates, selection, dropped, usageRecord, openaiInput: input };
+  return { skipped: false, source, tierConfig: tierCfg, testFileRegex, candidates, selection, uncoveredContext, dropped, usageRecord, openaiInput: input };
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +733,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'workspace-root': { type: 'string' },
       'go-module': { type: 'string' },
       out: { type: 'string', default: '/tmp/ai-work/targets.json' },
+      'uncovered-out': { type: 'string', default: '' },
       'openai-usage-out': { type: 'string', default: '/tmp/ai-work/openai-usage.json' },
       'open-prs-json': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
@@ -695,6 +756,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     workspaceRoot: values['workspace-root'] ?? env.GITHUB_WORKSPACE ?? '',
     goModulePath: values['go-module'] ?? '',
     out: values.out,
+    uncoveredOut: values['uncovered-out'] || null,
     openaiUsageOut: values['openai-usage-out'],
     openPrsJsonPath: values['open-prs-json'] ?? null,
     dryRun: values['dry-run'],

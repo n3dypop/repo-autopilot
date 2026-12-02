@@ -31,14 +31,19 @@ automatically unless they pass four mechanical gates:
 
 ## Procedure
 
-1. Check the `## Trusted Engineering Contract (baseline)` section in Run Context first (or read
-   `.github/autopilot/engineering.md`, `.github/autopilot/CLAUDE.md`, or root `CLAUDE.md` if absent) and
-   inspect the `## Targets` JSON section provided inline in this prompt. For each target, read the
-   source file and any existing tests for it.
-2. Write tests for the listed `scenarios_to_test`, prioritising currently uncovered branches and error
-   paths. Assert on observable behaviour, not implementation details.
-3. Run each touched test file with the single-file test command from Run Context, then run it **a
-   second time** to confirm it is deterministic. Run the typecheck command if one is provided.
+1. Read the `## Trusted Engineering Contract (baseline)` section, the `## Uncovered Lines (baseline)`
+   section (which lists exact missed line numbers and code excerpts from the baseline coverage report),
+   and the `## Targets` JSON section provided inline in this prompt. Read each target source file and
+   any existing test file for it.
+2. Write deterministic tests targeting the exact uncovered lines/branches in `## Uncovered Lines` as
+   well as valid `scenarios_to_test` (if a suggested scenario does not match the actual function
+   signature in the source file, trust the source file and `## Uncovered Lines`). Assert on observable
+   behaviour, not implementation details.
+3. Run each touched test file through the secret-scrubbing wrapper from Run Context — for example,
+   `node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <single-file-test-cmd>` — as a **standalone**
+   `Bash` tool call (NEVER use `2>&1`, pipes `|`, `grep`, `&&`, `;`, `cd`, or `--experimental-test-coverage`,
+   which are denied by `--permission-mode dontAsk`). Run each touched test file a **second time** to
+   confirm determinism, and run the wrapped typecheck command if one is configured.
 4. If a test fails because the production code is genuinely buggy, **remove that failing case** (do not
    "fix" production code) and mention the suspected bug in your final message.
 5. Stop when the target files are meaningfully better covered or your budget is nearly exhausted.

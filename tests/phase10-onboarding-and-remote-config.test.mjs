@@ -268,7 +268,7 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
     });
     assert.equal(nodeMono.runtime, 'node');
     assert.equal(nodeMono.version_value, '24');
-    assert.equal(nodeMono.coverage_output, 'coverage/lcov.info');
+    assert.equal(nodeMono.coverage_output, '/tmp/ai-work/lcov.info');
 
     const pnpmVitest = detectRepoStack({
       files: {
@@ -314,8 +314,27 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
     assert.ok(dshShape.security_critical_paths.includes('AGENTS.md'));
     assert.equal(
       dshShape.test_coverage,
-      'node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info --test-concurrency=1 tests/*.test.mjs',
+      'node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=/tmp/ai-work/lcov.info --test-concurrency=1 tests/*.test.mjs',
     );
+    assert.equal(dshShape.coverage_output, '/tmp/ai-work/lcov.info');
+
+    // Verify `resolveChildConfig` accepts `/tmp/ai-work/lcov.info` while still rejecting arbitrary `/etc/passwd`
+    const { resolveChildConfig, formatUncoveredLinesContext } = await import('../scripts/select-coverage-targets.mjs');
+    const { compressLineRanges, parseCoverageReport } = await import('../scripts/lib/coverage-parser.mjs');
+    assert.deepEqual(compressLineRanges([10, 11, 12, 25, 30, 31]), ['10-12', '25', '30-31']);
+    const lcovParsed = parseCoverageReport('SF:src/foo.mjs\nDA:1,3\nDA:2,0\nDA:3,0\nDA:4,1\nLF:4\nLH:2\nend_of_record\n', 'node');
+    assert.deepEqual(lcovParsed.files[0].uncoveredLines, ['2-3']);
+    const uncovMd = await formatUncoveredLinesContext(
+      [{ source_file: 'src/foo.mjs' }],
+      [{ source_file: 'src/foo.mjs', uncovered_lines: ['2-3'] }],
+      { workspaceRoot: '/ws', readFileImpl: async () => 'const a = 1;\nif (!a) {\n  throw new Error("x");\n}\n' },
+    );
+    assert.match(uncovMd, /uncovered lines: 2-3/);
+    assert.match(uncovMd, /2: if \(!a\)/);
+
+    const renderedForResolve = renderEngineeringContract(dshShape, { repo: 'acme/plugins' });
+    assert.equal(resolveChildConfig(renderedForResolve, 'node').coverage_output, '/tmp/ai-work/lcov.info');
+    assert.throws(() => resolveChildConfig('```autopilot\ncoverage_output: /etc/passwd\n```\n', 'node'), /coverage_output/);
 
     // Verify `extractAutopilotConfigFromClaudeMd` resolves `install: none` and `typecheck: none` to `null` (not `npm ci`!)
     const rendered = renderEngineeringContract(dshShape, { repo: 'acme/plugins' });

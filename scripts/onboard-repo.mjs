@@ -320,11 +320,12 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
     testCoverage = `${pm === 'pnpm' ? 'pnpm exec' : 'npx'} jest --coverage --coverageReporters=json-summary`;
     coverageOutput = 'coverage/coverage-summary.json';
   } else if (usesNodeTest) {
-    // Preserve flags/globs from `scripts.test` (e.g. `node --test --test-concurrency=1 tests/*.test.mjs`).
+    // Write LCOV directly into `/tmp/ai-work/lcov.info` (outside `$GITHUB_WORKSPACE`) so strict workspace
+    // hygiene tests (e.g. `dsh-plugins` `checkPackage()`) never see a transient `coverage/` directory.
     const nodeTestMatch = testScriptBody.match(/^node\s+--test\b(.*)$/);
     const tail = nodeTestMatch && SAFE_CMD_VALUE_RE.test(nodeTestMatch[1]) ? nodeTestMatch[1] : '';
-    testCoverage = `node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info${tail}`;
-    coverageOutput = 'coverage/lcov.info';
+    testCoverage = `node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=/tmp/ai-work/lcov.info${tail}`;
+    coverageOutput = '/tmp/ai-work/lcov.info';
   } else {
     testCoverage = test;
     coverageOutput = 'coverage/lcov.info';

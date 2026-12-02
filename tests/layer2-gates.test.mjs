@@ -175,7 +175,7 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.match(publishPart, /- name: Record AI cost\n\s+if: always\(\)\n[\s\S]*GUARD_RUN: \$\{\{ needs\.generate-tests\.outputs\.run \}\}[\s\S]*GUARD_RUN" != "true"[\s\S]*>> "\$GITHUB_STEP_SUMMARY"[\s\S]*cost-tracker\.mjs \\\n\s+--layer layer2/);
     assert.doesNotMatch(yml, /GITHUB_WORKSPACE\}?\/[^\s'"]*(ai-work|repo-autopilot)/);
     // REQ-027 Rev 2: canonical realpath/lstat symlink checks + tracked created-cov-dirs.json cleanup + 1..10 max_targets check.
-    assert.equal((yml.match(/\/tmp\/ai-work\/created-cov-dirs\.json/g) ?? []).length, 6);
+    assert.equal((yml.match(/\/tmp\/ai-work\/created-cov-dirs\.json/g) ?? []).length, 8);
     assert.match(yml, /st\.isSymbolicLink\(\) \|\| !st\.isFile\(\)/);
     assert.match(yml, /max_targets must be an integer between 1 and 10/);
   });
