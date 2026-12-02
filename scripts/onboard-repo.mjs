@@ -633,6 +633,8 @@ export function renderCallerWorkflows({
   runtime = 'node',
   privateEngine = false,
   activeTriggers = false,
+  activeEvents = undefined,
+  activeSchedules = undefined,
   allowMutableRef = false,
   staggerMinute = 0,
 }) {
@@ -654,7 +656,10 @@ export function renderCallerWorkflows({
     ...(privateEngine ? ['      AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}'] : []),
   ].join('\n');
 
-  const prTriggerBlock = activeTriggers
+  const useActiveEvents = activeEvents !== undefined ? Boolean(activeEvents) : Boolean(activeTriggers);
+  const useActiveSchedules = activeSchedules !== undefined ? Boolean(activeSchedules) : Boolean(activeTriggers);
+
+  const prTriggerBlock = useActiveEvents
     ? `  pull_request:\n    types: [opened, synchronize, reopened, labeled, ready_for_review]`
     : `  pull_request:\n    types: [labeled]\n    # After verifying ANTHROPIC_API_KEY and OPENAI_API_KEY secrets, switch to:\n    # types: [opened, synchronize, reopened, labeled, ready_for_review]`;
 
@@ -675,6 +680,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
       !github.event.pull_request.draft &&
       (github.event.action != 'labeled' || github.event.label.name == 'deep-audit')
     concurrency:
@@ -733,7 +739,7 @@ ${secretLines}
 
   const sched = buildTierSchedules(tier, { staggerMinute });
   const cronLines = sched.crons.map((c) => `    - cron: '${c}'`).join('\n');
-  const scheduleBlock = activeTriggers
+  const scheduleBlock = useActiveSchedules
     ? `  schedule:\n${cronLines}`
     : `  # Uncomment after verifying ANTHROPIC_API_KEY and OPENAI_API_KEY repository secrets:\n  # schedule:\n${sched.crons.map((c) => `  #   - cron: '${c}'`).join('\n')}`;
 
@@ -1019,24 +1025,43 @@ function isNotFoundError(err) {
 
 /**
  * Inspect existing `.github/workflows/ai-qa-events.yml` & `ai-qa-schedules.yml` so version-bump
- * re-runs preserve active triggers and staggered cron minutes unless overridden explicitly.
+ * re-runs preserve `eventsActive`, `schedulesActive`, and staggered cron minutes independently.
  */
 export function detectExistingRolloutState(files = {}) {
   const events = String(files?.['.github/workflows/ai-qa-events.yml'] ?? '');
   const schedules = String(files?.['.github/workflows/ai-qa-schedules.yml'] ?? '');
   const exists = Boolean(events.trim() || schedules.trim());
-  if (!exists) return { exists: false, isActive: false, staggerMinute: 0 };
+  if (!exists) {
+    return { exists: false, eventsActive: false, schedulesActive: false, isActive: false, cronFound: false, staggerMinute: 0 };
+  }
 
   const uncommentedEvents = events.replace(/^\s*#.*$/gm, '');
   const uncommentedSchedules = schedules.replace(/^\s*#.*$/gm, '');
-  const eventsActive = /types:\s*\[[^\]]*\b(?:opened|synchronize)\b[^\]]*\]/.test(uncommentedEvents);
-  const schedulesActive = /^\s*schedule:\s*$/m.test(uncommentedSchedules);
-  const isActive = eventsActive || schedulesActive;
 
-  const cronMatch = schedules.match(/cron:\s*['"](\d{1,2})\s+(?:18|19|20|21)\s+/);
+  // Extract the `pull_request:` sub-block (up to the next 2-space or 0-space YAML key) to support
+  // inline `types: [...]`, block `- opened`, and bare `pull_request:` (which GitHub defaults to opened/synchronize/reopened).
+  const prBlockMatch = uncommentedEvents.match(/^[ \t]{2}pull_request:[ \t]*(?:\r?\n([\s\S]*?))?(?=^[ \t]{0,2}[A-Za-z_-]+:|(?![\s\S]))/m);
+  let eventsActive = false;
+  if (prBlockMatch) {
+    const prBody = prBlockMatch[1] ?? '';
+    const hasTypesKey = /\btypes\s*:/.test(prBody);
+    if (!hasTypesKey) {
+      eventsActive = true;
+    } else {
+      eventsActive =
+        /types:\s*\[[^\]]*\b(?:opened|synchronize|reopened|ready_for_review)\b[^\]]*\]/.test(prBody) ||
+        /^\s*-\s*(?:opened|synchronize|reopened|ready_for_review)\b/m.test(prBody);
+    }
+  }
+
+  const schedulesActive = /^\s*schedule:\s*$/m.test(uncommentedSchedules);
+  const isActive = eventsActive && schedulesActive;
+
+  const cronMatch = schedules.match(/cron:\s*['"](\d{1,2})\s+\d{1,2}\s+/);
+  const cronFound = Boolean(cronMatch);
   const parsedMin = cronMatch ? Number(cronMatch[1]) : 0;
   const staggerMinute = Number.isInteger(parsedMin) && parsedMin >= 0 && parsedMin <= 59 ? parsedMin : 0;
-  return { exists, isActive, staggerMinute };
+  return { exists, eventsActive, schedulesActive, isActive, cronFound, staggerMinute };
 }
 
 async function readExistingRemoteContracts(repo, configBranch, { execImpl }) {
@@ -1671,11 +1696,12 @@ export async function onboardRepo(options = {}) {
   }
 
   const existingRollout = detectExistingRolloutState(snapshot.files);
-  const useActive = activeTriggers === null || activeTriggers === undefined
-    ? existingRollout.isActive
-    : Boolean(activeTriggers);
+  const autoPreserve = activeTriggers === null || activeTriggers === undefined;
+  const useActiveEvents = autoPreserve ? existingRollout.eventsActive : Boolean(activeTriggers);
+  const useActiveSchedules = autoPreserve ? existingRollout.schedulesActive : Boolean(activeTriggers);
+  const useActive = useActiveEvents && useActiveSchedules;
   const staggerMinute = stagger
-    ? (existingRollout.exists && existingRollout.staggerMinute > 0 ? existingRollout.staggerMinute : computeRepoCronMinute(repo))
+    ? (existingRollout.cronFound ? existingRollout.staggerMinute : computeRepoCronMinute(repo))
     : existingRollout.staggerMinute;
   const { eventsYml, schedulesYml } = renderCallerWorkflows({
     engineRepo: engine.engineRepo,
@@ -1685,6 +1711,8 @@ export async function onboardRepo(options = {}) {
     runtime: stack.runtime,
     privateEngine: isPrivateEngine,
     activeTriggers: useActive,
+    activeEvents: useActiveEvents,
+    activeSchedules: useActiveSchedules,
     allowMutableRef,
     staggerMinute,
   });
@@ -1758,8 +1786,16 @@ export async function onboardRepo(options = {}) {
     configCommitSha: configResult.commitSha,
     configChanged: configResult.changed,
     rulesetStatus: rulesetResult?.status ?? null,
-    previousRolloutMode: existingRollout.exists ? (existingRollout.isActive ? 'active' : 'safe-rollout') : 'uninstalled',
-    rolloutMode: useActive ? 'active' : 'safe-rollout',
+    previousRolloutMode: !existingRollout.exists
+      ? 'uninstalled'
+      : existingRollout.isActive
+        ? 'active'
+        : (existingRollout.eventsActive || existingRollout.schedulesActive)
+          ? 'partial'
+          : 'safe-rollout',
+    rolloutMode: useActive ? 'active' : (useActiveEvents || useActiveSchedules) ? 'partial' : 'safe-rollout',
+    eventsActive: useActiveEvents,
+    schedulesActive: useActiveSchedules,
     staggerMinute,
     prUrl: prResult?.prUrl ?? null,
     deletedLegacyPaths: prResult?.deletedPaths ?? [],

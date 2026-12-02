@@ -216,7 +216,7 @@ describe('REQ-017: layer1 Claude CLI pin, read-only git deny rules, early-failur
       'Read(/proc/*)', 'Read(//proc/**)', 'Read(/tmp/repo-autopilot/*)', 'Read(//tmp/repo-autopilot/**)', 'Edit(/tmp/*)', 'Edit(//tmp/**)', 'Write(/tmp/*)', 'Write(//tmp/**)']) {
       assert.ok(deny.split(',').includes(rule), `--disallowedTools missing ${rule}`);
     }
-    assert.ok(!deny.split(',').some((r) => /^Read\(\/?\/home\b/.test(r)), 'must not block $GITHUB_WORKSPACE under /home/runner/work');
+    assert.ok(!deny.split(',').some((r) => /^Read\(\/?\/home\/(?:\*|\*\*|runner\/(?:\*|\*\*|work\/(?:\*|\*\*)))\)/.test(r)), 'must not block $GITHUB_WORKSPACE under /home/runner/work/<repo>');
     assert.match(yml, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
     assert.match(yml, /git -c core\.quotepath=false diff --no-color/);
     assert.match(yml, /timeout-minutes: 8/);
@@ -432,6 +432,66 @@ describe('REQ-039: mechanical risk/verdict enforcement & degradation banner', ()
     assert.match(body, /💬 comment/, 'approve downgraded to comment on truncated diff');
     assert.match(body, /Claude context exploration degraded \(`error_max_turns`\)/);
     assert.match(body, /Partially clipped: `src\/big\.rs`, `tests\/parity\.json`/);
+  });
+
+  test('REQ-040: P4-only fixture truncation keeps approve, lockfile-only PR downgrades approve, and stale head skips overwrite', async () => {
+    // 1. P4-only truncation (`truncatedSourceFiles: []`) preserves `approve`
+    const p4Only = formatLayer1Comment(
+      { summary: 'All source files reviewed in full.', overall_risk: 'low', verdict: 'approve', findings: [], verified_safe_areas: [] },
+      {
+        tier: 'A',
+        openaiModel: 'gpt-6.2-sol',
+        headSha: 'abcdef0123456789abcdef0123456789abcdef01',
+        diff: {
+          truncated: true,
+          excludedFiles: [],
+          includedFiles: ['src/app.ts'],
+          truncatedFiles: ['tests/parity.json'],
+          omittedFiles: [],
+          truncatedSourceFiles: [],
+          omittedSourceFiles: [],
+        },
+      },
+    );
+    assert.match(p4Only, /✅ approve/);
+    assert.match(p4Only, /Commit: `abcdef0`/);
+
+    // 2. Pure lockfile PR (`includedFiles: []`, `excludedFiles: ['package-lock.json']`) downgrades `approve` -> `comment`
+    const lockOnly = formatLayer1Comment(
+      { summary: 'Lockfile only.', overall_risk: 'low', verdict: 'approve', findings: [], verified_safe_areas: [] },
+      { tier: 'A', openaiModel: 'gpt-6.2-sol', diff: { truncated: false, excludedFiles: ['package-lock.json'], includedFiles: [] } },
+    );
+    assert.match(lockOnly, /💬 comment/);
+
+    // 3. Truncated JSON fragment & `is_error: true` (`subtype: "success"`) never leak as plainText
+    assert.deepEqual(parseClaudeExploration('{"type":"result","partial'), { review: null, plainText: null });
+    assert.equal(extractClaudeErrorSubtype('{"type":"result","partial'), 'unparseable_output');
+    assert.equal(extractClaudeErrorSubtype({ type: 'result', subtype: 'success', is_error: true }), 'api_error');
+    assert.equal(extractClaudeErrorSubtype('', 'skipped'), 'claude_skipped');
+
+    // 4. Stale rerun (`headSha` != live PR `head.sha`) skips overwriting newer review comment
+    let commentPosted = false;
+    const staleRes = await runLayer1Audit({
+      tier: 'A',
+      diffText: SAMPLE_DIFF,
+      claudeRaw: CLAUDE_RAW,
+      claudeMd: null,
+      repo: 'acme/app',
+      prNumber: 12,
+      headSha: '1111111111111111111111111111111111111111',
+      mockOpenaiJson: audit([]),
+      env: { GITHUB_TOKEN: 'tok' },
+      logger: silent,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/pulls/12')) {
+          return new Response(JSON.stringify({ head: { sha: '2222222222222222222222222222222222222222' } }), { status: 200 });
+        }
+        commentPosted = true;
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(staleRes.upsert.action, 'skipped-stale-head');
+    assert.equal(commentPosted, false);
   });
 });
 

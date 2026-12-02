@@ -66,47 +66,82 @@ function parseLooseJson(text) {
 const looksLikeReview = (o) => isPlainObject(o) && ('candidate_risks' in o || 'touched_modules' in o || 'missing_test_scenarios' in o);
 const isClaudeErrorEnvelope = (o) =>
   isPlainObject(o) && (o.is_error === true || (typeof o.subtype === 'string' && o.subtype.startsWith('error_')));
+const looksLikeTruncatedJson = (s) => typeof s === 'string' && /^\s*[{[]/.test(s);
 
-/** Extract a human-readable degradation reason (`max_turns`, `max_budget_usd`, `cli_error`) when Claude exited with an error envelope. */
-export function extractClaudeErrorSubtype(raw) {
+/** Extract a human-readable degradation reason (`error_max_turns`, `api_error`, `unparseable_output`, `claude_skipped`, ...) when Claude degraded. */
+export function extractClaudeErrorSubtype(raw, claudeOutcome = null) {
   let data = raw;
   if (typeof data === 'string') {
-    if (!data.trim()) return null;
-    data = parseLooseJson(data);
+    const trimmed = data.trim();
+    if (!trimmed) {
+      if (claudeOutcome && claudeOutcome !== 'success') return `claude_${claudeOutcome}`;
+      return null;
+    }
+    data = parseLooseJson(trimmed);
+    if (data === undefined) {
+      if (looksLikeTruncatedJson(trimmed)) return 'unparseable_output';
+      if (claudeOutcome && claudeOutcome !== 'success') return `claude_${claudeOutcome}`;
+      return null;
+    }
   }
   if (Array.isArray(data)) data = data.findLast((e) => isPlainObject(e) && (e.type === 'result' || 'structured_output' in e || e.is_error === true)) ?? null;
-  if (!isClaudeErrorEnvelope(data)) return null;
-  return typeof data.subtype === 'string' && data.subtype ? data.subtype : 'claude_error';
+  if (!isPlainObject(data)) {
+    return claudeOutcome && claudeOutcome !== 'success' ? `claude_${claudeOutcome}` : null;
+  }
+  if (isClaudeErrorEnvelope(data)) {
+    if (typeof data.subtype === 'string' && data.subtype.startsWith('error_')) return data.subtype;
+    return data.is_error === true ? 'api_error' : 'claude_error';
+  }
+  return null;
 }
 
-/** Extract `security_critical_paths` globs from `engineering.md` / `CLAUDE.md` frontmatter or YAML list blocks. */
+/** Extract telemetry metadata (`model`, `turns`, `costUsd`) from `claude -p --output-format json` envelope for runner logs. */
+export function extractClaudeTelemetry(raw) {
+  let data = raw;
+  if (typeof data === 'string') data = parseLooseJson(data.trim());
+  if (Array.isArray(data)) data = data.findLast((e) => isPlainObject(e) && e.type === 'result') ?? null;
+  if (!isPlainObject(data)) return { model: null, turns: null, costUsd: null };
+  const models = isPlainObject(data.modelUsage) ? Object.keys(data.modelUsage) : [];
+  return {
+    model: models[0] ?? (typeof data.model === 'string' ? data.model : null),
+    turns: Number.isFinite(data.num_turns) ? data.num_turns : null,
+    costUsd: Number.isFinite(data.total_cost_usd) ? Math.round(data.total_cost_usd * 1e6) / 1e6 : null,
+  };
+}
+
+/** Extract `security_critical_paths` globs from ```autopilot blocks first, with bare-YAML fallback. */
 export function extractSecurityCriticalGlobs(claudeMd) {
   if (typeof claudeMd !== 'string' || !claudeMd) return [];
+  const normalized = claudeMd.replace(/\r\n?/g, '\n');
+  const fencedBlocks = [...normalized.matchAll(/```autopilot\s*\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const sources = fencedBlocks.length > 0 ? fencedBlocks : [normalized];
   const out = [];
-  const lines = claudeMd.replace(/\r\n?/g, '\n').split('\n');
-  let inList = false;
-  for (const line of lines) {
-    const inlineMatch = line.match(/^\s*security_critical_paths:\s*\[(.*)\]\s*$/);
-    if (inlineMatch) {
-      for (const item of inlineMatch[1].split(',')) {
-        const clean = item.trim().replace(/^['"`]|['"`]$/g, '');
-        if (clean) out.push(clean);
-      }
-      inList = false;
-      continue;
-    }
-    if (/^\s*security_critical_paths:\s*$/.test(line)) {
-      inList = true;
-      continue;
-    }
-    if (inList) {
-      const itemMatch = line.match(/^\s*-\s*(.+?)\s*$/);
-      if (itemMatch) {
-        const clean = itemMatch[1].replace(/\s+#.*$/, '').trim().replace(/^['"`]|['"`]$/g, '');
-        if (clean) out.push(clean);
+  for (const block of sources) {
+    let inList = false;
+    for (const rawLine of block.split('\n')) {
+      const line = rawLine.replace(/\s+#.*$/, '');
+      const inlineMatch = line.match(/^\s*security_critical_paths:\s*\[(.*)\]\s*$/);
+      if (inlineMatch) {
+        for (const item of inlineMatch[1].split(',')) {
+          const clean = item.trim().replace(/^['"`]|['"`]$/g, '');
+          if (clean) out.push(clean);
+        }
+        inList = false;
         continue;
       }
-      if (line.trim() !== '' && !line.trim().startsWith('#')) inList = false;
+      if (/^\s*security_critical_paths:\s*$/.test(line)) {
+        inList = true;
+        continue;
+      }
+      if (inList) {
+        const itemMatch = line.match(/^\s*-\s*(.+?)\s*$/);
+        if (itemMatch) {
+          const clean = itemMatch[1].trim().replace(/^['"`]|['"`]$/g, '');
+          if (clean) out.push(clean);
+          continue;
+        }
+        if (line.trim() !== '' && !line.trim().startsWith('#')) inList = false;
+      }
     }
   }
   return [...new Set(out)];
@@ -116,14 +151,18 @@ export function extractSecurityCriticalGlobs(claudeMd) {
  * Extract the Claude exploration report from `claude -p --output-format json` output.
  * Accepts `.structured_output`, a JSON `.result` string/object, a stream-json array, or the raw
  * report object. Returns `{ review, plainText }` — `review` is null when no JSON report exists.
- * Error envelopes (`is_error: true`, `subtype: "error_*"`) are never forwarded as exploration text.
+ * Error envelopes and truncated JSON fragments are never forwarded as exploration text.
  */
 export function parseClaudeExploration(raw) {
   let data = raw;
   if (typeof data === 'string') {
-    if (!data.trim()) return { review: null, plainText: null };
-    const parsed = parseLooseJson(data);
-    if (parsed === undefined) return { review: null, plainText: data.trim() };
+    const trimmed = data.trim();
+    if (!trimmed) return { review: null, plainText: null };
+    const parsed = parseLooseJson(trimmed);
+    if (parsed === undefined) {
+      if (looksLikeTruncatedJson(trimmed)) return { review: null, plainText: null };
+      return { review: null, plainText: trimmed };
+    }
     data = parsed;
   }
   if (Array.isArray(data)) data = data.findLast((e) => isPlainObject(e) && (e.type === 'result' || 'structured_output' in e || e.is_error === true)) ?? null;
@@ -169,6 +208,18 @@ export function parseMockOpenAi(data, fallbackModel) {
 }
 
 const SEVERITY_RANK = Object.freeze({ low: 0, medium: 1, high: 2, critical: 3 });
+
+function shouldDowngradeApproveForDiff(diff) {
+  if (!diff || typeof diff !== 'object') return false;
+  if (Array.isArray(diff.excludedFiles) && diff.excludedFiles.length > 0 && (!Array.isArray(diff.includedFiles) || diff.includedFiles.length === 0)) {
+    return true;
+  }
+  if (!diff.truncated) return false;
+  if (Array.isArray(diff.truncatedSourceFiles) || Array.isArray(diff.omittedSourceFiles)) {
+    return (diff.truncatedSourceFiles?.length ?? 0) > 0 || (diff.omittedSourceFiles?.length ?? 0) > 0;
+  }
+  return true;
+}
 
 export function normalizeAudit(parsed, { diffTruncated = false } = {}) {
   if (!isPlainObject(parsed)) throw new Error('OpenAI audit result must be a JSON object');
@@ -269,7 +320,7 @@ const indent = (s) => s.split('\n').map((l) => `  ${l}`).join('\n');
  */
 export function formatLayer1Comment(auditResult, meta = {}) {
   const diff = meta.diff;
-  const audit = normalizeAudit(auditResult, { diffTruncated: Boolean(diff?.truncated) });
+  const audit = normalizeAudit(auditResult, { diffTruncated: shouldDowngradeApproveForDiff(diff) });
   const lines = [MARKER, '## 🤖 AI Dual Review (Claude × OpenAI)', ''];
   lines.push(`**Overall risk:** ${RISK_BADGE[audit.overall_risk]} · **Verdict:** ${VERDICT_LABEL[audit.verdict]} · **Findings:** ${audit.findings.length}`);
   if (meta.dryRun) lines.push('', '> ℹ️ Offline run — synthetic or mocked audit; no live OpenAI result.');
@@ -322,12 +373,16 @@ export function formatLayer1Comment(auditResult, meta = {}) {
   }
 
   const claudeModel = meta.claudeModel ?? null;
+  const shortSha = typeof meta.headSha === 'string' && /^[0-9a-f]{7,40}$/i.test(meta.headSha.trim())
+    ? meta.headSha.trim().slice(0, 7)
+    : null;
   lines.push(
     '',
     '---',
     `<sub>Tier ${sanitizeText(meta.tier ?? '?', { inline: true })}${meta.deepAudit ? ' · deep-audit' : ''}` +
       `${claudeModel ? ` · Claude: ${sanitizeText(claudeModel, { inline: true })}` : ''}` +
       ` · OpenAI: ${sanitizeText(meta.openaiModel ?? '?', { inline: true })}${meta.reasoningEffort ? ` (${sanitizeText(meta.reasoningEffort, { inline: true })})` : ''}` +
+      `${shortSha ? ` · Commit: \`${shortSha}\`` : ''}` +
       `${meta.failOnCritical ? ' · fail_on_critical' : ''} · repo-autopilot Layer 1</sub>`,
   );
   return `${lines.join('\n')}\n`;
@@ -371,6 +426,8 @@ export async function runLayer1Audit(options = {}) {
     schemaPath = DEFAULT_SCHEMA_PATH,
     promptPath = DEFAULT_PROMPT_PATH,
     claudeModel = null,
+    claudeOutcome = null,
+    headSha = null,
     workspace = env?.GITHUB_WORKSPACE ?? null,
     callResponsesApiImpl = callResponsesApi,
     upsertIssueCommentImpl = upsertIssueComment,
@@ -415,9 +472,17 @@ export async function runLayer1Audit(options = {}) {
   }
 
   const claudeSource = claudeRaw !== undefined ? claudeRaw : await readOptional(claudeJsonPath, readFileImpl);
-  const claudeErrorSubtype = extractClaudeErrorSubtype(claudeSource ?? '');
+  const claudeErrorSubtype = extractClaudeErrorSubtype(claudeSource ?? '', claudeOutcome);
+  const claudeTelemetry = extractClaudeTelemetry(claudeSource ?? '');
   const { review: claudeReview, plainText: claudePlainText } = parseClaudeExploration(claudeSource ?? '');
-  if (!claudeReview) logger.warn?.('::warning::layer1: Claude exploration JSON unavailable; auditing the diff without it.');
+  if (!claudeReview) {
+    logger.warn?.(`::warning::layer1: Claude exploration JSON unavailable (${claudeErrorSubtype ?? 'missing'}); auditing the diff without it.`);
+  } else {
+    logger.log?.(
+      `layer1-claude: status=ok model=${claudeTelemetry.model ?? claudeModel ?? tierCfg.claude.model} ` +
+      `turns=${claudeTelemetry.turns ?? '?'} cost_usd=${claudeTelemetry.costUsd ?? '?'}`,
+    );
+  }
 
   // 2. Risk-prioritized, fair per-file budgeted diff (60 KB max).
   const rawDiff = diffText ?? (await readOptional(diffFile, readFileImpl));
@@ -463,7 +528,7 @@ export async function runLayer1Audit(options = {}) {
       throw err;
     }
   }
-  const audit = normalizeAudit(response.parsed, { diffTruncated: diff.truncated });
+  const audit = normalizeAudit(response.parsed, { diffTruncated: shouldDowngradeApproveForDiff(diff) });
 
   // 4. Usage record for cost-tracker.mjs.
   const usageRecord = {
@@ -483,6 +548,7 @@ export async function runLayer1Audit(options = {}) {
     reasoningEffort: tierCfg.openai.reasoningEffort,
     claudeReview,
     claudeErrorSubtype,
+    headSha,
     diff,
     dryRun: source !== 'openai',
     failOnCritical,
@@ -494,11 +560,33 @@ export async function runLayer1Audit(options = {}) {
     const r = splitRepo(repo);
     if (!r) throw new Error(`--repo must be "owner/name" (got ${JSON.stringify(repo)})`);
     if (!Number.isInteger(Number(prNumber)) || Number(prNumber) <= 0) throw new Error(`--pr-number must be a positive integer (got ${JSON.stringify(prNumber)})`);
-    upsert = await upsertIssueCommentImpl({
-      owner: r.owner, repo: r.name, issueNumber: Number(prNumber), marker: MARKER, body: comment, token, fetchImpl,
-    });
-    if (upsert?.action === 'skipped-incomplete-scan') {
-      logger.warn?.('::warning::layer1: could not prove absence of an existing review comment; skipped posting to avoid a duplicate.');
+    let staleHead = false;
+    if (headSha && /^[0-9a-f]{40}$/i.test(headSha.trim()) && token) {
+      try {
+        const prRes = await fetchImpl(`https://api.github.com/repos/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}/pulls/${Number(prNumber)}`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+        });
+        if (prRes?.ok) {
+          const prJson = await prRes.json();
+          const liveHead = prJson?.head?.sha;
+          if (typeof liveHead === 'string' && /^[0-9a-f]{40}$/i.test(liveHead) && liveHead.toLowerCase() !== headSha.trim().toLowerCase()) {
+            staleHead = true;
+            logger.log?.(`::notice::layer1: PR #${prNumber} head advanced (${headSha.slice(0, 7)} -> ${liveHead.slice(0, 7)}); skipping stale comment overwrite.`);
+          }
+        }
+      } catch {
+        // Non-fatal: proceed with upsert if PR metadata check fails transiently.
+      }
+    }
+    if (staleHead) {
+      upsert = { action: 'skipped-stale-head', commentId: null, body: comment };
+    } else {
+      upsert = await upsertIssueCommentImpl({
+        owner: r.owner, repo: r.name, issueNumber: Number(prNumber), marker: MARKER, body: comment, token, fetchImpl,
+      });
+      if (upsert?.action === 'skipped-incomplete-scan') {
+        logger.warn?.('::warning::layer1: could not prove absence of an existing review comment; skipped posting to avoid a duplicate.');
+      }
     }
   }
   await writeOut(commentOut, upsert?.body ?? comment, writeFileImpl, mkdirImpl);
@@ -545,6 +633,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'claude-json': { type: 'string' },
       'claude-md': { type: 'string' },
       'claude-model': { type: 'string' },
+      'claude-outcome': { type: 'string' },
+      'head-sha': { type: 'string' },
       workspace: { type: 'string' },
       repo: { type: 'string' },
       'pr-number': { type: 'string' },
@@ -565,6 +655,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     claudeJsonPath: values['claude-json'] ?? null,
     claudeMdPath: values['claude-md'] ?? null,
     claudeModel: values['claude-model'] ?? null,
+    claudeOutcome: values['claude-outcome'] ?? null,
+    headSha: values['head-sha'] ?? null,
     workspace: values.workspace ?? env.GITHUB_WORKSPACE ?? null,
     repo: values.repo ?? env.GITHUB_REPOSITORY ?? null,
     prNumber: values['pr-number'] ?? null,

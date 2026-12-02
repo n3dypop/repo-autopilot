@@ -152,47 +152,70 @@ export function sanitizeAndTruncateDiff(diffText, options = {}) {
   return { text, truncated, excludedFiles, originalBytes, finalBytes: Buffer.byteLength(text, 'utf8') };
 }
 
-const HIGH_RISK_PATH_RE = /(^|\/)(\.github\/workflows\/|migrations\/|auth|session|token|secret|crypto|sign|selfupdate|updater|permission|acl)|(\.(pem|key|pub|cer|crt|entitlements))$/i;
+const HIGH_RISK_PATH_RE = /(?:^|\/)(?:\.github\/workflows\/|migrations\/|auth(?!or\b)[\w-]*|(?:session|sessions|token|tokens|secret|secrets|crypto|sign|signing|signature|release-signing|selfupdate|updater|permission|permissions|acl)(?:[._/-]|$))|\.(?:pem|key|pub|cer|crt|entitlements)$/i;
 const TEST_OR_FIXTURE_DIR_RE = /(^|\/)(__tests__|__snapshots__|__fixtures__|tests?|testdata|fixtures?|spec)\//i;
 const TEST_FILE_RE = /(\.(test|spec)\.[A-Za-z0-9]+|_test\.(py|go)|Tests\.swift)$/i;
-const FIXTURE_OR_DOC_RE = /(\.snap$|\.(md|mdx|rst|txt)$|(^|\/)docs\/|(^|\/)(__snapshots__|__fixtures__|tests?|testdata|fixtures?)\/.*\.(json|jsonl|csv|tsv|xml|html|svg|txt|snap)$)/i;
+const PROMPT_OR_REQ_RE = /(^|\/)(prompts\/.*\.md|requirements[^/]*\.txt)$/i;
+const FIXTURE_OR_DOC_RE = /(\.snap$|\.(md|mdx|rst)$|(^|\/)docs\/.*\.(md|mdx|rst|txt)$|(^|\/)(__snapshots__|__fixtures__|tests?|testdata|fixtures?)\/.*\.(json|jsonl|csv|tsv|xml|html|svg|txt|snap)$)/i;
 const SOURCE_CODE_EXT_RE = /\.(c|cc|cjs|cpp|cs|go|h|hpp|java|js|jsx|kt|m|mjs|mm|php|ps1|py|rb|rs|sh|bash|sql|swift|ts|tsx|vue|svelte)$/i;
 
-function simpleGlobToRegExp(glob) {
-  const g = String(glob ?? '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
-  if (!g) return null;
-  let re = '^';
-  for (let i = 0; i < g.length; i++) {
-    if (g[i] === '*' && g[i + 1] === '*') {
-      if (g[i + 2] === '/') {
-        re += '(?:.*/)?';
-        i += 2;
+function expandBraceGlobs(glob) {
+  const m = String(glob ?? '').match(/^(.*?)\{([^{}]+)\}(.*)$/);
+  if (!m) return [String(glob ?? '')];
+  const [, pre, body, post] = m;
+  return body.split(',').flatMap((part) => expandBraceGlobs(`${pre}${part.trim()}${post}`));
+}
+
+function compileCriticalGlob(rawGlob) {
+  let g = String(rawGlob ?? '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+  if (!g) return [];
+  if (g.endsWith('/')) g = `${g}**`;
+  return expandBraceGlobs(g).map((pat) => {
+    let re = '';
+    for (let i = 0; i < pat.length; i++) {
+      if (pat[i] === '*' && pat[i + 1] === '*') {
+        const atSegStart = i === 0 || pat[i - 1] === '/';
+        if (atSegStart && pat[i + 2] === '/') {
+          re += '(?:[^/]*/)*';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else if (pat[i] === '*') {
+        re += '[^/]*';
+      } else if (pat[i] === '?') {
+        re += '[^/]';
       } else {
-        re += '.*';
-        i += 1;
+        re += pat[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
       }
-    } else if (g[i] === '*') {
-      re += '[^/]*';
-    } else if (g[i] === '?') {
-      re += '[^/]';
-    } else {
-      re += g[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
     }
+    try {
+      return new RegExp(`^${re}$`, 'i');
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+}
+
+function matchesAnyCriticalRegex(filePath, criticalRegexes) {
+  if (!criticalRegexes.length) return false;
+  const p = String(filePath ?? '').replace(/^(?:\.\/|\/)+/, '');
+  if (criticalRegexes.some((re) => re.test(p))) return true;
+  const segs = p.split('/');
+  for (let i = 1; i < segs.length; i++) {
+    const parent = segs.slice(0, i).join('/');
+    if (criticalRegexes.some((re) => re.test(parent))) return true;
   }
-  re += '$';
-  try {
-    return new RegExp(re, 'i');
-  } catch {
-    return null;
-  }
+  return false;
 }
 
 function classifyDiffPriority(paths, criticalRegexes) {
   if (!paths.length) return 2;
-  if (paths.some((p) => HIGH_RISK_PATH_RE.test(p) || criticalRegexes.some((re) => re.test(p)))) return 0;
-  if (paths.every((p) => FIXTURE_OR_DOC_RE.test(p))) return 4;
+  if (paths.some((p) => HIGH_RISK_PATH_RE.test(p) || matchesAnyCriticalRegex(p, criticalRegexes))) return 0;
+  if (paths.every((p) => !PROMPT_OR_REQ_RE.test(p) && FIXTURE_OR_DOC_RE.test(p))) return 4;
   if (paths.every((p) => TEST_OR_FIXTURE_DIR_RE.test(p) || TEST_FILE_RE.test(p))) return 3;
-  if (paths.some((p) => SOURCE_CODE_EXT_RE.test(p))) return 1;
+  if (paths.some((p) => SOURCE_CODE_EXT_RE.test(p) || PROMPT_OR_REQ_RE.test(p))) return 1;
   return 2;
 }
 
@@ -221,14 +244,15 @@ export function budgetAndPrioritizeDiff(diffText, options = {}) {
       includedFiles: [],
       truncatedFiles: [],
       omittedFiles: [],
+      truncatedSourceFiles: [],
+      omittedSourceFiles: [],
       originalBytes: 0,
       finalBytes: 0,
     };
   }
 
   const criticalRegexes = (Array.isArray(criticalGlobs) ? criticalGlobs : [])
-    .map(simpleGlobToRegExp)
-    .filter(Boolean);
+    .flatMap(compileCriticalGlob);
 
   const rawSections = input.split(/^(?=diff --git )/m);
   let preamble = '';
@@ -267,6 +291,8 @@ export function budgetAndPrioritizeDiff(diffText, options = {}) {
       includedFiles: [],
       truncatedFiles: [],
       omittedFiles: [],
+      truncatedSourceFiles: [],
+      omittedSourceFiles: [],
     };
   }
 
@@ -279,64 +305,98 @@ export function budgetAndPrioritizeDiff(diffText, options = {}) {
       includedFiles: kept.map((k) => k.primaryPath),
       truncatedFiles: [],
       omittedFiles: [],
+      truncatedSourceFiles: [],
+      omittedSourceFiles: [],
       originalBytes,
       finalBytes: Buffer.byteLength(fullJoined, 'utf8'),
     };
   }
 
-  // Over budget: prioritize security/source before tests/fixtures, cap fixtures first, then water-fill fairly.
+  // Over budget: prioritize security/source before tests/fixtures, and water-fill tier by tier (P0 -> P4)
+  // while reserving a minimum representation floor for active downstream tiers when budget permits.
   const ordered = [...kept].sort((a, b) => (a.priority - b.priority) || (a.index - b.index));
   const noticeBytes = Buffer.byteLength(truncationNotice, 'utf8');
   const fileNoticeBytes = Buffer.byteLength(fileTruncationNotice, 'utf8');
   const totalAvail = Math.max(0, maxBytes - noticeBytes);
   const preBytes = Math.min(Buffer.byteLength(preamble, 'utf8'), Math.floor(totalAvail * 0.1));
   const keptPreamble = preBytes > 0 ? truncateUtf8(preamble, preBytes) : '';
-  let budgetLeft = Math.max(0, totalAvail - Buffer.byteLength(keptPreamble, 'utf8'));
+  const budgetLeft = Math.max(0, totalAvail - Buffer.byteLength(keptPreamble, 'utf8'));
 
-  // Soft-cap Priority 4 fixtures/docs first so a huge golden JSON doesn't compete equally with code.
-  const desired = ordered.map((item) => (
-    item.priority === 4 ? Math.min(item.bytes, Math.max(MIN_SECTION_BUDGET_BYTES, fixtureCapBytes)) : item.bytes
-  ));
-
-  // Select how many prioritized sections can receive at least MIN_SECTION_BUDGET_BYTES.
   const minPerSection = Math.min(MIN_SECTION_BUDGET_BYTES, Math.max(1, budgetLeft));
   const maxActiveCount = minPerSection > 0 ? Math.min(ordered.length, Math.max(1, Math.floor(budgetLeft / minPerSection))) : 1;
   const active = ordered.slice(0, maxActiveCount);
   const omitted = ordered.slice(maxActiveCount);
 
-  // Water-filling cap `cap` across `active` so smaller files are included 100% in full.
-  const sortedDesired = active.map((_, i) => desired[i]).sort((a, b) => a - b);
-  let remaining = budgetLeft;
-  let cap = remaining;
-  for (let i = 0; i < sortedDesired.length; i++) {
-    const leftCount = sortedDesired.length - i;
-    const share = Math.floor(remaining / leftCount);
-    if (sortedDesired[i] <= share) {
-      remaining -= sortedDesired[i];
-    } else {
-      cap = share;
-      break;
+  // Soft-cap Priority 4 fixtures/docs first; water-fill tier by tier (0 -> 4) while reserving a
+  // small representation floor (up to 1 KB per remaining active file) so P0/P1 get priority without starving tail files.
+  const desired = active.map((item) => (
+    item.priority === 4 ? Math.min(item.bytes, Math.max(MIN_SECTION_BUDGET_BYTES, fixtureCapBytes)) : item.bytes
+  ));
+  const allocations = new Array(active.length).fill(0);
+  let poolLeft = budgetLeft;
+
+  for (let tierIdx = 0; tierIdx <= 4; tierIdx++) {
+    const indices = [];
+    let laterFiles = 0;
+    let laterDesiredSum = 0;
+    for (let i = 0; i < active.length; i++) {
+      if (active[i].priority === tierIdx) indices.push(i);
+      else if (active[i].priority > tierIdx) {
+        laterFiles++;
+        laterDesiredSum += Math.min(desired[i], 2048);
+      }
     }
+    if (!indices.length) continue;
+    const reserveForLater = laterFiles > 0 ? Math.min(laterDesiredSum, Math.floor(poolLeft * 0.25)) : 0;
+    let tierPool = Math.max(0, poolLeft - reserveForLater);
+
+    const sortedIdx = [...indices].sort((a, b) => desired[a] - desired[b]);
+    let rem = tierPool;
+    let cap = rem;
+    for (let k = 0; k < sortedIdx.length; k++) {
+      const leftCount = sortedIdx.length - k;
+      const share = Math.floor(rem / leftCount);
+      const want = desired[sortedIdx[k]];
+      if (want <= share) {
+        rem -= want;
+      } else {
+        cap = share;
+        break;
+      }
+    }
+    let spent = 0;
+    for (const idxItem of indices) {
+      const a = Math.min(desired[idxItem], cap);
+      allocations[idxItem] = a;
+      spent += a;
+    }
+    poolLeft = Math.max(0, poolLeft - spent);
   }
 
   const outChunks = keptPreamble ? [keptPreamble] : [];
   const includedFiles = [];
   const truncatedFiles = [];
   const omittedFiles = omitted.map((o) => o.primaryPath);
+  const truncatedSourceFiles = [];
+  const omittedSourceFiles = omitted.filter((o) => o.priority <= 2).map((o) => o.primaryPath);
 
   for (let i = 0; i < active.length; i++) {
     const item = active[i];
-    const alloc = Math.min(desired[i], cap);
+    const alloc = allocations[i];
     if (alloc >= item.bytes) {
       outChunks.push(item.section);
       includedFiles.push(item.primaryPath);
     } else if (alloc > fileNoticeBytes + 32) {
       const bodyLimit = Math.max(0, alloc - fileNoticeBytes - 1);
-      const clipped = truncateUtf8(item.section, bodyLimit);
+      let clipped = truncateUtf8(item.section, bodyLimit);
+      const lastNl = clipped.lastIndexOf('\n');
+      if (lastNl > 64) clipped = clipped.slice(0, lastNl);
       outChunks.push(`${clipped}${fileTruncationNotice}\n`);
       truncatedFiles.push(item.primaryPath);
+      if (item.priority <= 2) truncatedSourceFiles.push(item.primaryPath);
     } else {
       omittedFiles.push(item.primaryPath);
+      if (item.priority <= 2) omittedSourceFiles.push(item.primaryPath);
     }
   }
 
@@ -355,6 +415,8 @@ export function budgetAndPrioritizeDiff(diffText, options = {}) {
     includedFiles,
     truncatedFiles,
     omittedFiles,
+    truncatedSourceFiles,
+    omittedSourceFiles,
     originalBytes,
     finalBytes: Buffer.byteLength(text, 'utf8'),
   };

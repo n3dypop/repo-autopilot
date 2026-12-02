@@ -99,26 +99,42 @@ export async function checkRequiredSecrets(repo, { privateEngine = false, execIm
 export async function mergeOnboardingPr(repo, {
   prBranch = 'autopilot/onboard',
   waitChecks = true,
+  checkPollAttempts = 4,
   execImpl = defaultExec,
+  sleepImpl = defaultSleep,
   dryRun = false,
 } = {}) {
   const cleanRepo = parseGitHubRepoSlug(repo);
   const safeHead = assertSafeRefName(prBranch, 'pr-branch');
   if (dryRun) return { dryRun: true, merged: false, prNumber: null, prUrl: null };
 
-  const raw = await execImpl('gh', [
-    'pr', 'list', '--repo', cleanRepo, '--head', safeHead, '--state', 'open', '--json', 'number,url,headRefOid,statusCheckRollup',
-  ]);
-  const prs = parseJsonSafe(raw) ?? [];
-  if (!Array.isArray(prs) || !prs[0]?.number) {
+  const listOpenPr = async () => {
+    const raw = await execImpl('gh', [
+      'pr', 'list', '--repo', cleanRepo, '--head', safeHead, '--state', 'open', '--json', 'number,url,headRefOid,statusCheckRollup',
+    ]);
+    const prs = parseJsonSafe(raw) ?? [];
+    return Array.isArray(prs) && prs[0]?.number ? prs[0] : null;
+  };
+
+  let pr = await listOpenPr();
+  if (!pr) {
     return { dryRun: false, merged: false, alreadyMergedOrAbsent: true, prNumber: null, prUrl: null };
   }
-  const prNumber = String(prs[0].number);
-  const prUrl = prs[0].url ?? null;
-  const headOid = typeof prs[0].headRefOid === 'string' && prs[0].headRefOid ? prs[0].headRefOid : null;
-  if (waitChecks && Array.isArray(prs[0].statusCheckRollup) && prs[0].statusCheckRollup.length > 0) {
-    await execImpl('gh', ['pr', 'checks', prNumber, '--repo', cleanRepo, '--watch']);
+  const prNumber = String(pr.number);
+  const prUrl = pr.url ?? null;
+  if (waitChecks) {
+    // Poll briefly so freshly-created PRs register status checks before we decide `--watch` vs merge.
+    for (let attempt = 0; (!Array.isArray(pr.statusCheckRollup) || pr.statusCheckRollup.length === 0) && attempt < checkPollAttempts; attempt++) {
+      await sleepImpl(3_000);
+      const refreshed = await listOpenPr();
+      if (!refreshed) return { dryRun: false, merged: false, alreadyMergedOrAbsent: true, prNumber: Number(prNumber), prUrl };
+      pr = refreshed;
+    }
+    if (Array.isArray(pr.statusCheckRollup) && pr.statusCheckRollup.length > 0) {
+      await execImpl('gh', ['pr', 'checks', prNumber, '--repo', cleanRepo, '--watch']);
+    }
   }
+  const headOid = typeof pr.headRefOid === 'string' && pr.headRefOid ? pr.headRefOid : null;
   const mergeArgs = ['pr', 'merge', prNumber, '--repo', cleanRepo, '--squash', '--delete-branch'];
   if (headOid) mergeArgs.push('--match-head-commit', headOid);
   await execImpl('gh', mergeArgs);
@@ -179,7 +195,19 @@ export async function runManualVerifyGate(repo, {
     );
   }
 
-  const beforeStartedAt = Date.now() - 5_000;
+  // Snapshot existing run IDs before dispatching (fail-closed if listing fails) + monotonic ID / timestamp floor.
+  const beforeStartedAt = Date.now() - 60_000;
+  const preListRaw = await execImpl('gh', [
+    'run', 'list', '--repo', cleanRepo, '--workflow', 'ai-qa-schedules.yml',
+    '--event', 'workflow_dispatch', '--limit', '10', '--json', 'databaseId',
+  ]);
+  const priorParsed = parseJsonSafe(preListRaw);
+  if (!Array.isArray(priorParsed)) {
+    throw new Error(`Failed to list prior workflow_dispatch runs on ${cleanRepo} before verification dispatch`);
+  }
+  const priorIds = new Set(priorParsed.map((r) => String(r?.databaseId ?? '')).filter(Boolean));
+  const maxPriorId = priorParsed.reduce((mx, r) => Math.max(mx, Number(r?.databaseId) || 0), 0);
+
   const dispatchArgs = ['workflow', 'run', 'ai-qa-schedules.yml', '--repo', cleanRepo, '-f', `layer=${chosenLayer}`];
   if (chosenLayer === 'nightly-tests') {
     dispatchArgs.push('-f', `max_targets=${maxTargets}`);
@@ -195,13 +223,20 @@ export async function runManualVerifyGate(repo, {
     await sleepImpl(2_500);
     const listRaw = await execImpl('gh', [
       'run', 'list', '--repo', cleanRepo, '--workflow', 'ai-qa-schedules.yml',
-      '--event', 'workflow_dispatch', '--limit', '5', '--json', 'databaseId,createdAt,url',
+      '--event', 'workflow_dispatch', '--limit', '10', '--json', 'databaseId,createdAt,url',
     ]);
     const runs = parseJsonSafe(listRaw) ?? [];
-    const recent = runs.find((r) => r?.databaseId && Date.parse(r.createdAt || '') >= beforeStartedAt);
-    if (recent) {
-      runId = String(recent.databaseId);
-      runUrl = recent.url ?? null;
+    const unseen = runs
+      .filter((r) => {
+        const idNum = Number(r?.databaseId);
+        if (!idNum || priorIds.has(String(r.databaseId))) return false;
+        if (maxPriorId > 0) return idNum > maxPriorId;
+        return !r.createdAt || Date.parse(r.createdAt) >= beforeStartedAt;
+      })
+      .sort((a, b) => Number(a.databaseId) - Number(b.databaseId));
+    if (unseen[0]) {
+      runId = String(unseen[0].databaseId);
+      runUrl = unseen[0].url ?? null;
     }
   }
   if (!runId) throw new Error(`Triggered ai-qa-schedules.yml (${chosenLayer}) on ${cleanRepo}, but could not locate the workflow run ID`);
@@ -313,7 +348,7 @@ export async function rolloutSingleRepo(options = {}) {
 
   // Stage 2: Merge the safe-rollout onboarding PR onto the default branch
   if (phase === 'merge' || phase === 'full') {
-    report.mergedSetupPr = await mergeOnboardingPr(repo, { prBranch, waitChecks, execImpl, dryRun });
+    report.mergedSetupPr = await mergeOnboardingPr(repo, { prBranch, waitChecks, execImpl, sleepImpl, dryRun });
     if (phase === 'merge') {
       logger.log?.(`rollout-repo [${repo}]: ${JSON.stringify(report)}`);
       return report;
@@ -341,7 +376,7 @@ export async function rolloutSingleRepo(options = {}) {
 
   // Stage 4: Enable `--active` triggers (PR review + staggered cron schedules) while preserving remote contracts
   if (phase === 'activate' || phase === 'full') {
-    if (phase === 'full' && report.setup?.rolloutMode === 'active') {
+    if (phase === 'full' && report.setup?.eventsActive === true && report.setup?.schedulesActive === true) {
       report.activate = { skippedAlreadyActive: true };
     } else {
       if (!dryRun && phase === 'activate') {
@@ -374,6 +409,7 @@ export async function rolloutSingleRepo(options = {}) {
           prBranch: `${prBranch}-activate`,
           waitChecks,
           execImpl,
+          sleepImpl,
           dryRun,
         });
       }

@@ -109,7 +109,12 @@ export function findModelPricing(providerTable, model) {
       }
     }
   }
-  return best ? { key: best.key, rates: best.rates } : null;
+  if (best) return { key: best.key, rates: best.rates };
+  const claudeFamily = model.match(/^claude-(opus|sonnet)(?:-|$)/i)?.[1]?.toLowerCase();
+  if (claudeFamily && isPlainObject(providerTable[claudeFamily])) {
+    return { key: claudeFamily, rates: providerTable[claudeFamily] };
+  }
+  return null;
 }
 
 function normalizeOpenAiUsage(usage) {
@@ -498,7 +503,14 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   try {
-    await main();
+    const res = await main();
+    const s = res?.summary;
+    if (s) {
+      console.log(
+        `cost-tracker: layer=${s.layer ?? 'unknown'} tier=${s.tier ?? '?'} ` +
+        `claude=$${s.claude?.costUsd ?? 0} openai=$${s.openai?.costUsd ?? 0} total=$${s.totalCostUsd ?? 0}`,
+      );
+    }
   } catch (err) {
     // Cost tracking must never fail CI (runs under `if: always()`).
     console.warn(`::warning::cost-tracker: ${err?.message ?? err}`);

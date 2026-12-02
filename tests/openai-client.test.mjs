@@ -520,4 +520,18 @@ describe('REQ-039: budgetAndPrioritizeDiff risk-ordered water-filling budgeter',
     assert.match(r.text, /Write-FileHash/);
     assert.ok(r.text.endsWith('\n...[TRUNCATED_TO_60KB]'));
   });
+
+  test('REQ-040: tiered water-fill prioritizes P0 security code over P3 tests and supports parent-dir & brace globs', () => {
+    // 48 KB critical security file + 48 KB unit test > 60 KB total: P0 security file must be included 100% in full!
+    const secBody = `+${'verify_signature(payload);\n'.repeat(1800)}`; // ~48.6 KB
+    const testBody = `+${'assert_eq!(1, 1);\n'.repeat(2700)}`; // ~48.6 KB
+    const diff = section('src/custom-sec/handler.ts', secBody) + section('tests/handler.test.ts', testBody);
+    const r = budgetAndPrioritizeDiff(diff, { criticalGlobs: ['src/{custom-sec,billing}/'] });
+    assert.equal(r.truncated, true);
+    assert.ok(r.finalBytes <= 61440);
+    assert.ok(r.includedFiles.includes('src/custom-sec/handler.ts'), 'P0 security file must be included in full before P3 test');
+    assert.ok(r.truncatedFiles.includes('tests/handler.test.ts'));
+    assert.deepEqual(r.truncatedSourceFiles, []);
+    assert.deepEqual(r.omittedSourceFiles, []);
+  });
 });

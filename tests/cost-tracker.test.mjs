@@ -71,8 +71,10 @@ describe('calculateOpenAiCost', () => {
     assert.equal(dated.usd, 2);
   });
 
-  test('findModelPricing resolves anthropic model_id', () => {
+  test('findModelPricing resolves anthropic model_id and claude-opus-5-5 / claude-sonnet-5-5 families', () => {
     assert.equal(findModelPricing(pricing.anthropic, 'claude-opus-4-6').key, 'opus');
+    assert.equal(findModelPricing(pricing.anthropic, 'claude-opus-5-5').key, 'opus');
+    assert.equal(findModelPricing(pricing.anthropic, 'claude-sonnet-5-5').key, 'sonnet');
   });
 });
 

@@ -225,6 +225,7 @@ describe('templates/child-workflows', async () => {
 
     const ifOf = (id) => scalar(jobs[id].get('if'));
     assert.ok(ifOf('pr-review').includes(FORK_GUARD));
+    assert.ok(ifOf('pr-review').includes("github.actor != 'dependabot[bot]'"));
     assert.ok(ifOf('pr-review').includes('!github.event.pull_request.draft'));
     assert.match(scalar(jobs['pr-review'].get('uses')), /layer1-pr-review\.yml@/);
 

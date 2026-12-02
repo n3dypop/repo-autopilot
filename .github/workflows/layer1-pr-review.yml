@@ -71,6 +71,8 @@ jobs:
     steps:
       - name: Check pull request context
         id: ctx
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
           case "$REPO_TIER" in
@@ -79,6 +81,9 @@ jobs:
           esac
           if [ -z "${PR_NUMBER:-}" ]; then
             echo "::notice::Layer 1 runs only for pull_request events; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "${OPENAI_API_KEY:-}" ]; then
+            echo "::notice::OPENAI_API_KEY unavailable (e.g. Dependabot or restricted event); skipping Layer 1."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -137,7 +142,11 @@ jobs:
             --base-ref "${BASE_REF:-}" \
             --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
             --product-out /tmp/ai-work/baseline-PRODUCT.md
-          git -c core.quotepath=false diff --no-color "${BASE_SHA}...${HEAD_SHA}" > /tmp/ai-work/pr.diff
+          if DIFF_BASE="$(git merge-base "origin/${BASE_REF}" "$HEAD_SHA" 2>/dev/null)" && [ -n "$DIFF_BASE" ]; then
+            git -c core.quotepath=false diff --no-color "${DIFF_BASE}" "${HEAD_SHA}" > /tmp/ai-work/pr.diff
+          else
+            git -c core.quotepath=false diff --no-color "${BASE_SHA}...${HEAD_SHA}" > /tmp/ai-work/pr.diff
+          fi
           # Claude only sees a read-only copy of the diff in /tmp/ai-work/prompt; the rest of /tmp/ai-work
           # (audit inputs/outputs) stays outside its directories.
           cp -- /tmp/ai-work/pr.diff /tmp/ai-work/prompt/pr.diff
@@ -174,6 +183,7 @@ jobs:
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude read-only exploration
+        id: claude_explore
         if: steps.ctx.outputs.skip != 'true' && steps.cfg.outputs.enabled == 'true' && steps.claude_cli.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 8
@@ -197,7 +207,7 @@ jobs:
             --add-dir /tmp/ai-work/prompt \
             --tools "Read,Grep,Glob,Bash" \
             --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)" \
-            --disallowedTools "Bash(git diff *--no-index*),Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/proc/*),Read(//proc/**),Read(/tmp/repo-autopilot/*),Read(//tmp/repo-autopilot/**),Edit(/tmp/*),Edit(//tmp/**),Write(/tmp/*),Write(//tmp/**)" \
+            --disallowedTools "Bash(git diff *--no-index*),Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/proc/*),Read(//proc/**),Read(/etc/*),Read(//etc/**),Read(//home/runner/work/_temp/**),Read(/tmp/repo-autopilot/*),Read(//tmp/repo-autopilot/**),Edit(/tmp/*),Edit(//tmp/**),Write(/tmp/*),Write(//tmp/**)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: OpenAI adversarial audit and PR comment
@@ -207,6 +217,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           DEEP_AUDIT: ${{ steps.cfg.outputs.deep_audit }}
           CLAUDE_MODEL: ${{ steps.cfg.outputs.claude_model }}
+          CLAUDE_OUTCOME: ${{ steps.claude_explore.outcome }}
         run: |
           set -euo pipefail
           # Trusted contract resolved in cfg (remote autopilot-config -> base branch engineering.md / CLAUDE.md).
@@ -217,6 +228,8 @@ jobs:
             --claude-json /tmp/ai-work/claude-raw.json
             --claude-md "$CLAUDE_MD_PATH"
             --claude-model "$CLAUDE_MODEL"
+            --claude-outcome "${CLAUDE_OUTCOME:-}"
+            --head-sha "${HEAD_SHA:-}"
             --repo "$GITHUB_REPOSITORY"
             --pr-number "$PR_NUMBER"
             --openai-usage-out /tmp/ai-work/openai-usage.json

@@ -616,6 +616,7 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
         if (args[0] === 'pr' && args[1] === 'list') return JSON.stringify([{ number: args.includes('autopilot/onboard-activate') ? 2 : 1, url: 'https://github.com/acme/app/pull/1', statusCheckRollup: [] }]);
         if (args[0] === 'pr' && args[1] === 'merge') return '';
         if (args[0] === 'secret' && args[1] === 'list') return 'ANTHROPIC_API_KEY\tnow\nOPENAI_API_KEY\tnow\n';
+        if (args[0] === 'run' && args[1] === 'list') return '[]';
         if (args[0] === 'workflow' && args[1] === 'run') return 'https://github.com/acme/app/actions/runs/99999\n';
         if (args[0] === 'run' && args[1] === 'watch') return '';
         if (args[0] === 'run' && args[1] === 'view') return JSON.stringify({ conclusion: 'success', url: 'https://github.com/acme/app/actions/runs/99999' });
@@ -644,6 +645,7 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
         execImpl: async (_cmd, args) => {
           if (args[0] === 'pr' && args[1] === 'list') return '[]';
           if (args[0] === 'secret' && args[1] === 'list') return 'ANTHROPIC_API_KEY\tnow\nOPENAI_API_KEY\tnow\n';
+          if (args[0] === 'run' && args[1] === 'list') return '[]';
           if (args[0] === 'workflow' && args[1] === 'run') return 'https://github.com/acme/broken/actions/runs/88888\n';
           if (args[0] === 'run' && args[1] === 'watch') throw new Error('Run 88888 failed');
           return '';
@@ -669,12 +671,37 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
     });
     assert.match(activeWfs.eventsYml, /types: \[opened, synchronize, reopened, labeled, ready_for_review\]/);
 
-    // 2. detectExistingRolloutState preserves active mode & staggerMinute=25
+    // 2. detectExistingRolloutState preserves active mode & staggerMinute=25, AND preserves mixed partial state independently (REQ-040)
     const detected = detectExistingRolloutState({
       '.github/workflows/ai-qa-events.yml': activeWfs.eventsYml,
       '.github/workflows/ai-qa-schedules.yml': activeWfs.schedulesYml,
     });
-    assert.deepEqual(detected, { exists: true, isActive: true, staggerMinute: 25 });
+    assert.equal(detected.exists, true);
+    assert.equal(detected.eventsActive, true);
+    assert.equal(detected.schedulesActive, true);
+    assert.equal(detected.isActive, true);
+    assert.equal(detected.cronFound, true);
+    assert.equal(detected.staggerMinute, 25);
+
+    const safeOnlyWfs = renderCallerWorkflows({
+      engineRepo: 'acme/repo-autopilot',
+      engineRef: SAMPLE_SHA,
+      tier: 'A',
+      runtime: 'node',
+      activeTriggers: false,
+    });
+    const mixedDetected = detectExistingRolloutState({
+      '.github/workflows/ai-qa-events.yml': activeWfs.eventsYml,
+      '.github/workflows/ai-qa-schedules.yml': safeOnlyWfs.schedulesYml,
+    });
+    assert.equal(mixedDetected.eventsActive, true);
+    assert.equal(mixedDetected.schedulesActive, false);
+    assert.equal(mixedDetected.isActive, false);
+    assert.match(activeWfs.eventsYml, /github\.actor != 'dependabot\[bot\]'/);
+
+    // Block-style `types:\n      - opened` and bare `pull_request:` also count as eventsActive
+    assert.equal(detectExistingRolloutState({ '.github/workflows/ai-qa-events.yml': 'on:\n  pull_request:\n    types:\n      - opened\n' }).eventsActive, true);
+    assert.equal(detectExistingRolloutState({ '.github/workflows/ai-qa-events.yml': 'on:\n  pull_request:\n  issues:\n    types: [labeled]\n' }).eventsActive, true);
 
     // 3. Passing both --active and --safe-rollout fails closed
     await assert.rejects(() => onboardMain(['--repo', 'acme/app', '--active', '--safe-rollout', '--dry-run']), /Cannot pass both --active and --safe-rollout/);
@@ -700,17 +727,25 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
       /403|PERMISSION_DENIED/,
     );
 
-    // 5. mergeOnboardingPr passes --match-head-commit and runManualVerifyGate rejects missing conclusion
+    // 5. mergeOnboardingPr polls until checks register, passes --match-head-commit, and runManualVerifyGate rejects missing conclusion
     let mergeCmdArgs = null;
+    let prListReads = 0;
+    let watchedChecks = false;
     await mergeOnboardingPr('acme/app', {
+      sleepImpl: async () => {},
       execImpl: async (_cmd, args) => {
         if (args[0] === 'pr' && args[1] === 'list') {
-          return JSON.stringify([{ number: 7, url: 'https://github.com/acme/app/pull/7', headRefOid: SAMPLE_SHA, statusCheckRollup: [] }]);
+          prListReads++;
+          const rollup = prListReads >= 2 ? [{ name: 'Check', status: 'COMPLETED' }] : [];
+          return JSON.stringify([{ number: 7, url: 'https://github.com/acme/app/pull/7', headRefOid: SAMPLE_SHA, statusCheckRollup: rollup }]);
         }
+        if (args[0] === 'pr' && args[1] === 'checks') watchedChecks = true;
         if (args[0] === 'pr' && args[1] === 'merge') mergeCmdArgs = args;
         return '';
       },
     });
+    assert.equal(prListReads, 2);
+    assert.equal(watchedChecks, true);
     assert.ok(mergeCmdArgs?.includes('--match-head-commit'));
     assert.ok(mergeCmdArgs?.includes(SAMPLE_SHA));
 
@@ -719,6 +754,7 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
         sleepImpl: async () => {},
         execImpl: async (_cmd, args) => {
           if (args[0] === 'secret') return 'ANTHROPIC_API_KEY\tx\nOPENAI_API_KEY\tx\n';
+          if (args[0] === 'run' && args[1] === 'list') return '[]';
           if (args[0] === 'workflow') return 'https://github.com/acme/app/actions/runs/12345\n';
           if (args[0] === 'run' && args[1] === 'watch') return '';
           if (args[0] === 'run' && args[1] === 'view') return JSON.stringify({ conclusion: '', url: 'https://github.com/acme/app/actions/runs/12345' });
@@ -726,6 +762,19 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
         },
       }),
       /concluded "unknown"/,
+    );
+
+    // B-1 regression: failed pre-dispatch `gh run list` fails closed, and old run IDs <= maxPriorId are never adopted
+    await assert.rejects(
+      () => runManualVerifyGate('acme/app', {
+        sleepImpl: async () => {},
+        execImpl: async (_cmd, args) => {
+          if (args[0] === 'secret') return 'ANTHROPIC_API_KEY\tx\nOPENAI_API_KEY\tx\n';
+          if (args[0] === 'run' && args[1] === 'list') throw new Error('API 502 Bad Gateway');
+          return '';
+        },
+      }),
+      /API 502 Bad Gateway/,
     );
   });
 });
