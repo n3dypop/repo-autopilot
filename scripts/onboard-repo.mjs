@@ -320,12 +320,18 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
     testCoverage = `${pm === 'pnpm' ? 'pnpm exec' : 'npx'} jest --coverage --coverageReporters=json-summary`;
     coverageOutput = 'coverage/coverage-summary.json';
   } else if (usesNodeTest) {
-    // Write LCOV directly into `/tmp/ai-work/lcov.info` (outside `$GITHUB_WORKSPACE`) so strict workspace
-    // hygiene tests (e.g. `dsh-plugins` `checkPackage()`) never see a transient `coverage/` directory.
-    const nodeTestMatch = testScriptBody.match(/^node\s+--test\b(.*)$/);
-    const tail = nodeTestMatch && SAFE_CMD_VALUE_RE.test(nodeTestMatch[1]) ? nodeTestMatch[1] : '';
-    testCoverage = `node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=/tmp/ai-work/lcov.info${tail}`;
-    coverageOutput = '/tmp/ai-work/lcov.info';
+    // Write LCOV into dedicated `/tmp/ai-work/cov-out/lcov.info` (outside `$GITHUB_WORKSPACE` and workflow metadata)
+    // while preserving pre-`--test` Node flags (`--import tsx`) and test globs, unless custom reporters are already set.
+    const nodeTestMatch = testScriptBody.match(/^node\s+(.*?)--test\b(.*)$/);
+    const hasCustomReporter = /--test-reporter\b/.test(testScriptBody);
+    if (nodeTestMatch && !hasCustomReporter && SAFE_CMD_VALUE_RE.test(nodeTestMatch[1] + nodeTestMatch[2])) {
+      testCoverage = `node ${nodeTestMatch[1]}--test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=/tmp/ai-work/cov-out/lcov.info${nodeTestMatch[2]}`;
+    } else if (!testScriptBody) {
+      testCoverage = 'node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=/tmp/ai-work/cov-out/lcov.info';
+    } else {
+      testCoverage = test;
+    }
+    coverageOutput = '/tmp/ai-work/cov-out/lcov.info';
   } else {
     testCoverage = test;
     coverageOutput = 'coverage/lcov.info';
@@ -342,15 +348,17 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
         : 'repository root modules';
   const secPaths = ['**/migrations/**', '**/auth*', '.github/**'];
   if (has('AGENTS.md')) secPaths.push('AGENTS.md');
-  const flatTestsGlob = /\b(tests?)\/\*\.(?:test|spec)\./.test(testScriptBody) && !/\*\*/.test(testScriptBody);
+  const flatMatch = !/\*\*/.test(testScriptBody)
+    ? testScriptBody.match(/(?:^|\s)(tests?)\/\*\.(test|spec)\.([A-Za-z0-9]+)(?:\s|$)/)
+    : null;
   const recursiveTestsGlob = /\b(tests?)\/\*\*/.test(testScriptBody);
-  const testFileRegex = flatTestsGlob
-    ? '^tests?/[^/]+\\.(test|spec)\\.[cm]?[jt]sx?$'
+  const testFileRegex = flatMatch
+    ? `^${flatMatch[1]}/[^/]+\\.${flatMatch[2]}\\.${flatMatch[3]}$`
     : recursiveTestsGlob
       ? '^tests?/.+\\.(test|spec)\\.[cm]?[jt]sx?$'
       : '(^|/)(__tests__/.*|tests?/.+|.+\\.(test|spec))\\.[cm]?[jt]sx?$';
-  const testDirs = flatTestsGlob
-    ? '`tests/*.test.*` (flat `tests/` directory)'
+  const testDirs = flatMatch
+    ? `\`${flatMatch[1]}/*.${flatMatch[2]}.${flatMatch[3]}\` (flat \`${flatMatch[1]}/\` directory)`
     : isMonorepo
       ? '`packages/*/test/` or colocated `*.test.ts`'
       : '`tests/` and/or colocated `*.test.*`';
@@ -1423,22 +1431,29 @@ export async function onboardRepo(options = {}) {
   }
 
   let snapshot;
+  let remoteInspected = !dryRun;
   if (localDir) {
     snapshot = await inspectLocalRepo(localDir, { migrateFromRepo, execImpl, readFileImpl, readdirImpl, statImpl, lstatImpl, realpathImpl });
+    remoteInspected = false;
   } else if (dryRun) {
     // Attempt read-only remote inspection so `--repo X --dry-run` previews real stack details when `gh` is available.
     try {
       const repoMeta = await ghApiJson(execImpl, `repos/${repo}`);
       if (repoMeta?.default_branch) defaultBranch = repoMeta.default_branch;
-      assertDistinctOnboardingBranches({ defaultBranch, configBranch, prBranch, syncConfigOnly, forcePrBranch });
       const baseRefObj = await ghApiJson(execImpl, `repos/${repo}/git/ref/heads/${assertSafeRefName(defaultBranch, 'base-branch')}`);
       const dryTreeSha = (await ghApiJson(execImpl, `repos/${repo}/git/commits/${baseRefObj?.object?.sha}`))?.tree?.sha;
-      snapshot = dryTreeSha
-        ? await inspectRemoteRepo(repo, dryTreeSha, { migrateFromRepo: false, execImpl })
-        : { files: {}, paths: [], treePaths: new Set() };
-    } catch {
+      if (dryTreeSha) {
+        snapshot = await inspectRemoteRepo(repo, dryTreeSha, { migrateFromRepo: false, execImpl });
+        remoteInspected = true;
+      } else {
+        snapshot = { files: {}, paths: [], treePaths: new Set() };
+      }
+    } catch (err) {
+      if (/\b403\b|PERMISSION_DENIED/i.test(String(err?.message ?? ''))) throw err;
+      logger.warn?.(`onboard-repo --dry-run: remote inspection unavailable (${String(err?.message ?? err).slice(0, 120)}); using offline defaults.`);
       snapshot = { files: {}, paths: [], treePaths: new Set() };
     }
+    assertDistinctOnboardingBranches({ defaultBranch, configBranch, prBranch, syncConfigOnly, forcePrBranch });
   } else {
     snapshot = await inspectRemoteRepo(repo, baseTreeSha, { migrateFromRepo, execImpl });
   }
@@ -1579,6 +1594,7 @@ export async function onboardRepo(options = {}) {
     prUrl: prResult?.prUrl ?? null,
     deletedLegacyPaths: prResult?.deletedPaths ?? [],
     missingSecrets: settingsResult?.missingSecrets ?? [],
+    remoteInspected,
     dryRun,
   };
   logger.log?.(`onboard-repo: ${JSON.stringify(summary)}`);

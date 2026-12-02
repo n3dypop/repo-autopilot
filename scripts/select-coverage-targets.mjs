@@ -227,9 +227,9 @@ export function resolveChildConfig(markdown, runtime, overrides = {}) {
     if (!cfg[key]) throw new Error(`${key} is required for Layer 2 (set it in CLAUDE.md or via workflow input)`);
   }
   const cov = cfg.coverage_output.replace(/\\/g, '/');
-  const isAiWorkTemp = /^\/tmp\/ai-work\/[A-Za-z0-9._-]+$/.test(cov);
+  const isAiWorkTemp = /^\/tmp\/ai-work\/cov-out\/[A-Za-z0-9._-]+$/.test(cov);
   if ((!isAiWorkTemp && /^(?:[A-Za-z]:)?\//.test(cov)) || cov.split('/').includes('..')) {
-    throw new Error('coverage_output must be a repo-relative path or /tmp/ai-work/<filename> without ".."');
+    throw new Error('coverage_output must be a repo-relative path or /tmp/ai-work/cov-out/<filename> without ".."');
   }
   return cfg;
 }
@@ -291,8 +291,10 @@ export function extractTargetsFromOpenNightlyPrs(prs) {
   const targets = new Set();
   for (const pr of prs) {
     const login = String(pr?.author?.login ?? pr?.user?.login ?? '').trim();
+    const headRef = pr?.headRefName ? String(pr.headRefName).trim() : null;
     const body = String(pr?.body ?? '');
     if (!TRUSTED_NIGHTLY_BOT_LOGINS.has(login)) continue;
+    if (headRef !== null && !headRef.startsWith('ai/nightly-tests-')) continue;
     if (!body.includes('<!-- ai-nightly-tests -->') || !body.includes('repo-autopilot Layer 2')) continue;
     for (const m of body.matchAll(/^\|\s*`([^`\r\n]+)`\s*✅\s*\|/gm)) {
       const p = normalizeRepoPath(m[1].trim());
@@ -358,10 +360,11 @@ export function isProductionSource(p, runtime, testFileRegex) {
  * Rank production files by `(churn + 1) x (100 - lines%)`. Fully covered files are dropped;
  * churned source files absent from the coverage report are treated as 0% covered.
  */
-export function buildCandidates({ coverage, churn, runtime, testFileRegex, coverageExclude = [], includeUncoveredChurn = false, limit = MAX_CANDIDATES }) {
+export function buildCandidates({ coverage, churn, runtime, testFileRegex, coverageExclude = [], excludeFiles = [], includeUncoveredChurn = false, limit = MAX_CANDIDATES }) {
   const byPath = new Map();
   const excludes = (Array.isArray(coverageExclude) ? coverageExclude : []).filter((g) => typeof g === 'string' && g.trim()).map(globToRegex);
-  const excluded = (p) => excludes.some((re) => re.test(p));
+  const literalExcluded = new Set(Array.isArray(excludeFiles) ? excludeFiles : [...excludeFiles]);
+  const excluded = (p) => literalExcluded.has(p) || excludes.some((re) => re.test(p));
   for (const f of coverage.files) {
     if (!isProductionSource(f.path, runtime, testFileRegex) || excluded(f.path)) continue;
     byPath.set(f.path, {
@@ -463,22 +466,24 @@ export async function formatUncoveredLinesContext(targets, candidates, { workspa
   const sections = [];
   const customReader = readFileImpl !== readFile;
   const wsReal = !customReader && workspaceRoot ? await realpathImpl(workspaceRoot).catch(() => null) : null;
-  const normWs = wsReal ? String(wsReal).replace(/\\/g, '/').replace(/\/+$/, '') : '';
+  const wsPrefix = wsReal ? (wsReal.endsWith(path.sep) ? wsReal : wsReal + path.sep) : '';
   for (const t of targets ?? []) {
     const c = byFile.get(t.source_file);
     const ranges = Array.isArray(c?.uncovered_lines) ? c.uncovered_lines : [];
     if (!ranges.length) continue;
-    const lines = [`### \`${t.source_file}\` — uncovered lines: ${ranges.join(', ')}`];
+    const safeLabel = String(t.source_file).replace(/[`\r\n]/g, '');
+    const lines = [`### \`${safeLabel}\` — uncovered lines: ${ranges.join(', ')} (untrusted source excerpt)`];
     if (workspaceRoot && !t.source_file.startsWith('/') && !t.source_file.includes('\\') && !t.source_file.split('/').includes('..')) {
-      let safeToRead = customReader;
+      let readTarget = null;
       const abs = path.join(wsReal || workspaceRoot, ...t.source_file.split('/'));
-      if (!customReader && wsReal) {
+      if (customReader) {
+        readTarget = abs;
+      } else if (wsReal) {
         const st = await lstatImpl(abs).catch(() => null);
         const rp = st && !st.isSymbolicLink?.() && st.isFile() ? await realpathImpl(abs).catch(() => null) : null;
-        const normRp = typeof rp === 'string' ? rp.replace(/\\/g, '/') : '';
-        safeToRead = Boolean(normRp && (normRp === normWs || normRp.startsWith(`${normWs}/`)));
+        if (typeof rp === 'string' && rp !== wsReal && rp.startsWith(wsPrefix)) readTarget = rp;
       }
-      const src = safeToRead ? await readOptional(abs, readFileImpl) : null;
+      const src = readTarget ? await readOptional(readTarget, readFileImpl) : null;
       if (src && !src.includes('\0')) {
         const srcLines = src.replace(/\r\n?/g, '\n').split('\n');
         const snippets = [];
@@ -650,8 +655,14 @@ export async function selectCoverageTargets(options = {}) {
     }
   }
   const openPrTargets = extractTargetsFromOpenNightlyPrs(openPrList);
-  const combinedExclude = [...(childCfg.coverage_exclude ?? []), ...openPrTargets];
-  const candidates = buildCandidates({ coverage, churn, runtime, testFileRegex, coverageExclude: combinedExclude });
+  const candidates = buildCandidates({
+    coverage,
+    churn,
+    runtime,
+    testFileRegex,
+    coverageExclude: childCfg.coverage_exclude ?? [],
+    excludeFiles: openPrTargets,
+  });
 
   let selection;
   let source;

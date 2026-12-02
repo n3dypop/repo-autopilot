@@ -142,7 +142,7 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.match(yml, /git -C \/tmp\/repo-autopilot checkout -q --detach FETCH_HEAD/);
     assert.doesNotMatch(yml.replace(/^\s*#.*$/gm, ''), /clone [^\n]*--branch/);
     assert.match(yml, /mkdir -p \/tmp\/ai-work/);
-    assert.match(yml, /gh pr list [^\n]*--state open --label "\$NIGHTLY_LABEL" --limit 10 --json number,body,author/);
+    assert.match(yml, /gh pr list [^\n]*--state open --label "\$NIGHTLY_LABEL" --limit 10 --json number,body,author,isDraft,headRefName/);
     assert.match(yml, /NIGHTLY_LABEL: ai-nightly-tests/);
     assert.match(yml, /shouldSkipForOpenNightlyPrs/);
     assert.match(yml, /resolveTierConfig\(await loadTiers\(\), process\.env\.REPO_TIER, 'layer2'\)/);
