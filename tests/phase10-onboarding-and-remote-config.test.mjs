@@ -291,7 +291,45 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
       paths: ['go.mod', '.golangci.yml', 'cmd'],
     });
     assert.equal(goMod.runtime, 'go');
-    assert.equal(goMod.version_value, '1.23');
+  assert.equal(goMod.version_value, '1.23');
+  });
+
+  test('REQ-034: zero-dep Node (dsh-plugins / media-studio shape), install: none resolution, and Python 3.13 detection', async () => {
+    const { extractAutopilotConfigFromClaudeMd } = await import('../scripts/select-coverage-targets.mjs');
+    const dshShape = detectRepoStack({
+      files: {
+        'package.json': JSON.stringify({
+          name: '@acme/plugins',
+          engines: { node: '>=24' },
+          scripts: { check: 'node scripts/check-package.mjs', test: 'node --test --test-concurrency=1 tests/*.test.mjs' },
+        }),
+        'AGENTS.md': '# Maintaining Plugins\nKeep public documentation in English.\n',
+      },
+      paths: ['apps/dsh-plugins/studio-host/package.json', 'AGENTS.md'],
+    });
+    assert.equal(dshShape.version_value, '24');
+    assert.equal(dshShape.install, 'none');
+    assert.equal(dshShape.typecheck, 'npm run check');
+    assert.equal(dshShape.source_dirs, '`apps/`');
+    assert.ok(dshShape.security_critical_paths.includes('AGENTS.md'));
+    assert.equal(
+      dshShape.test_coverage,
+      'node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info --test-concurrency=1 tests/*.test.mjs',
+    );
+
+    // Verify `extractAutopilotConfigFromClaudeMd` resolves `install: none` and `typecheck: none` to `null` (not `npm ci`!)
+    const rendered = renderEngineeringContract(dshShape, { repo: 'acme/plugins' });
+    assert.match(rendered, /honor architectural\/documentation rules in root `AGENTS\.md`/);
+    const parsed = extractAutopilotConfigFromClaudeMd(rendered, { runtime: 'node' });
+    assert.equal(parsed.install, null);
+    assert.equal(parsed.sources.install, 'claude_md');
+    assert.equal(parsed.typecheck, 'npm run check');
+
+    const py313 = detectRepoStack({
+      files: { 'pyproject.toml': '[project]\nname = "pulse"\nrequires-python = ">=3.13,<3.15"\n' },
+      paths: ['uv.lock', 'src'],
+    });
+    assert.equal(py313.version_value, '3.13');
   });
 
   test('rendered contracts avoid CLAUDE.md/AGENTS.md titles, enforce 40-char SHA, and Tier B schedules Layer 3', () => {

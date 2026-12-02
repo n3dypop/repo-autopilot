@@ -108,6 +108,8 @@ export const RUNTIME_DEFAULTS = Object.freeze({
 });
 
 export const CONFIG_KEYS = Object.freeze(['install', 'typecheck', 'lint', 'test', 'test_single', 'test_coverage', 'coverage_output', 'test_file_regex']);
+const OPTIONAL_COMMAND_KEYS = new Set(['install', 'typecheck', 'lint']);
+const EXPLICIT_NONE_RE = /^(null|none|~)$/i;
 
 /** Strip a trailing ` # comment` that is outside quotes (a `#` must follow whitespace to start a comment). */
 function stripInlineComment(value) {
@@ -171,7 +173,16 @@ export function extractAutopilotConfigFromClaudeMd(markdown, options = {}) {
   const sources = {};
   for (const key of CONFIG_KEYS) {
     const v = raw[key];
-    if (typeof v === 'string' && !isUnset(v)) { config[key] = v; sources[key] = 'claude_md'; } else { config[key] = defaults[key]; sources[key] = 'default'; }
+    if (OPTIONAL_COMMAND_KEYS.has(key) && typeof v === 'string' && EXPLICIT_NONE_RE.test(v.trim())) {
+      config[key] = null;
+      sources[key] = 'claude_md';
+    } else if (typeof v === 'string' && !isUnset(v)) {
+      config[key] = v;
+      sources[key] = 'claude_md';
+    } else {
+      config[key] = defaults[key];
+      sources[key] = 'default';
+    }
   }
   config.security_critical_paths = Array.isArray(raw.security_critical_paths) ? raw.security_critical_paths : [];
   config.coverage_exclude = Array.isArray(raw.coverage_exclude) ? raw.coverage_exclude : [];

@@ -330,7 +330,21 @@ jobs:
           '
           cp -- "$COVERAGE_FILE" /tmp/ai-work/coverage-before.json
           if ! git ls-files --error-unmatch -- "$COVERAGE_FILE" >/dev/null 2>&1; then rm -f -- "$COVERAGE_FILE"; fi
-          "${ENGINE_NODE:-node}" -e 'for (const d of JSON.parse(require("node:fs").readFileSync("/tmp/ai-work/created-cov-dirs.json","utf8"))) { try { require("node:fs").rmdirSync(d); } catch {} }'
+          "${ENGINE_NODE:-node}" -e '
+            const fs = require("node:fs"), path = require("node:path"), cp = require("node:child_process");
+            const ws = fs.realpathSync(process.env.GITHUB_WORKSPACE || ".");
+            for (const d of JSON.parse(fs.readFileSync("/tmp/ai-work/created-cov-dirs.json", "utf8"))) {
+              try {
+                const st = fs.lstatSync(d, { throwIfNoEntry: false });
+                if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+                const real = fs.realpathSync(d);
+                if (real === ws || !real.startsWith(ws + path.sep)) continue;
+                const rel = path.relative(ws, real).split(path.sep).join("/");
+                const tracked = cp.execFileSync("git", ["ls-files", "--", rel], { cwd: ws, encoding: "utf8" }).trim();
+                if (!tracked) fs.rmSync(real, { recursive: true, force: true });
+              } catch {}
+            }
+          '
           git log --since="30 days ago" --name-only --pretty=format: > /tmp/ai-work/churn.txt
           if [ -n "$(git status --porcelain -uall)" ]; then
             git status --porcelain -uall
@@ -511,7 +525,21 @@ jobs:
           ' || discard "Gate 4 (coverage output not a regular file)"
           cp -- "$COVERAGE_FILE" /tmp/ai-work/coverage-after.json || discard "Gate 4 (copy coverage output)"
           if ! git ls-files --error-unmatch -- "$COVERAGE_FILE" >/dev/null 2>&1; then rm -f -- "$COVERAGE_FILE"; fi
-          "${ENGINE_NODE:-node}" -e 'for (const d of JSON.parse(require("node:fs").readFileSync("/tmp/ai-work/created-cov-dirs.json","utf8"))) { try { require("node:fs").rmdirSync(d); } catch {} }' || true
+          "${ENGINE_NODE:-node}" -e '
+            const fs = require("node:fs"), path = require("node:path"), cp = require("node:child_process");
+            const ws = fs.realpathSync(process.env.GITHUB_WORKSPACE || ".");
+            for (const d of JSON.parse(fs.readFileSync("/tmp/ai-work/created-cov-dirs.json", "utf8"))) {
+              try {
+                const st = fs.lstatSync(d, { throwIfNoEntry: false });
+                if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+                const real = fs.realpathSync(d);
+                if (real === ws || !real.startsWith(ws + path.sep)) continue;
+                const rel = path.relative(ws, real).split(path.sep).join("/");
+                const tracked = cp.execFileSync("git", ["ls-files", "--", rel], { cwd: ws, encoding: "utf8" }).trim();
+                if (!tracked) fs.rmSync(real, { recursive: true, force: true });
+              } catch {}
+            }
+          ' || true
           echo "::endgroup::"
           echo "passed=true" >> "$GITHUB_OUTPUT"
 

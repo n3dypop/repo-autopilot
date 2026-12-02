@@ -145,9 +145,12 @@ function parseMajorNodeVersion(raw) {
   return n >= 18 && n <= 26 ? String(n) : '22';
 }
 
-// ---------------------------------------------------------------------------
-// Stack auto-detection (`node` | `python` | `go`)
-// ---------------------------------------------------------------------------
+function parsePythonVersion(pyVerFile, pyproj) {
+  const fromFile = String(pyVerFile ?? '').match(/(\d+\.\d+)/)?.[1];
+  if (fromFile) return fromFile;
+  const fromReq = String(pyproj ?? '').match(/requires-python\s*=\s*["'][^"']*?(\d+\.\d+)/)?.[1];
+  return fromReq || '3.12';
+}
 
 /**
  * Inspect repository manifest files and file list to infer stack & canonical commands.
@@ -204,6 +207,7 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
 
   if (runtime === 'python') {
     const pyproj = files['pyproject.toml'] ?? '';
+    const pyVer = parsePythonVersion(files['.python-version'], pyproj);
     const pm = has('uv.lock') || /\[tool\.uv\]/.test(pyproj)
       ? 'uv'
       : has('poetry.lock') || /\[tool\.poetry\]/.test(pyproj)
@@ -228,7 +232,7 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
       framework,
       package_manager: pm,
       version_key: 'python_version',
-      version_value: '3.12',
+      version_value: pyVer,
       install,
       typecheck: hasMypy ? `${runPrefix}mypy .` : `${runPrefix}python -m compileall -q .`,
       lint: hasRuff ? `${runPrefix}ruff check .` : `${runPrefix}python -m compileall -q .`,
@@ -240,6 +244,7 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
       source_dirs: has('src') ? '`src/`' : '`app/` / package directories',
       test_dirs: '`tests/` (`test_*.py` / `*_test.py`)',
       security_critical_paths: ['**/migrations/**', '**/auth/**', '.github/**'],
+      has_agents_md: has('AGENTS.md'),
       oneLiner,
     };
   }
@@ -247,7 +252,8 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
   // Node.js / TypeScript
   const pkg = parseJsonSafe(files['package.json']) ?? {};
   const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
-  const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+  const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}), ...(pkg.optionalDependencies ?? {}) };
+  const hasAnyDeps = Object.keys(allDeps).length > 0 || Boolean(pkg.workspaces) || has('pnpm-workspace.yaml');
   const pm = String(pkg.packageManager ?? '').startsWith('pnpm') || has('pnpm-lock.yaml')
     ? 'pnpm'
     : String(pkg.packageManager ?? '').startsWith('yarn') || has('yarn.lock')
@@ -271,25 +277,29 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
       ? 'yarn install --immutable'
       : has('package-lock.json')
         ? 'npm ci'
-        : 'npm install';
+        : hasAnyDeps
+          ? 'npm install --no-package-lock'
+          : 'none';
 
   const typecheck = scripts.typecheck
     ? runScript('typecheck')
     : scripts['check:types']
       ? runScript('check:types')
-      : hasTs && has('tsconfig.json')
-        ? 'npx tsc --noEmit'
-        : 'node --version';
+      : scripts.check
+        ? runScript('check')
+        : hasTs && has('tsconfig.json')
+          ? 'npx tsc --noEmit'
+          : 'none';
 
   const lint = scripts.lint ? runScript('lint') : typecheck;
   const test = scripts.test ? (pm === 'npm' ? 'npm test' : `${pm} test`) : 'node --test';
 
-  const testScriptBody = String(scripts.test ?? '');
+  const testScriptBody = String(scripts.test ?? '').trim();
   const covScriptName = ['test:coverage', 'coverage', 'test:cov'].find((k) => Boolean(scripts[k]));
   const covScriptBody = covScriptName ? String(scripts[covScriptName]) : '';
   const usesVitest = Boolean(allDeps.vitest || /vitest/.test(testScriptBody) || /vitest/.test(covScriptBody));
   const usesJest = Boolean(allDeps.jest || /jest/.test(testScriptBody));
-  const usesNodeTest = /node\s+.*--test/.test(testScriptBody) || (!usesVitest && !usesJest && !scripts.test);
+  const usesNodeTest = /^node\s+.*--test\b/.test(testScriptBody) || (!usesVitest && !usesJest && !scripts.test);
 
   let testSingle = 'node --test <file>';
   if (usesVitest) testSingle = pm === 'pnpm' ? 'pnpm exec vitest run <file>' : 'npx vitest run <file>';
@@ -310,7 +320,10 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
     testCoverage = `${pm === 'pnpm' ? 'pnpm exec' : 'npx'} jest --coverage --coverageReporters=json-summary`;
     coverageOutput = 'coverage/coverage-summary.json';
   } else if (usesNodeTest) {
-    testCoverage = 'node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info';
+    // Preserve flags/globs from `scripts.test` (e.g. `node --test --test-concurrency=1 tests/*.test.mjs`).
+    const nodeTestMatch = testScriptBody.match(/^node\s+--test\b(.*)$/);
+    const tail = nodeTestMatch && SAFE_CMD_VALUE_RE.test(nodeTestMatch[1]) ? nodeTestMatch[1] : '';
+    testCoverage = `node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info${tail}`;
     coverageOutput = 'coverage/lcov.info';
   } else {
     testCoverage = test;
@@ -318,6 +331,16 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
   }
 
   const isMonorepo = Boolean(pkg.workspaces || has('pnpm-workspace.yaml') || [...pathSet].some((p) => /^packages\/[^/]+\/package\.json$/.test(p)));
+  const hasApps = has('apps') || [...pathSet].some((p) => p.startsWith('apps/'));
+  const sourceDirs = isMonorepo
+    ? '`packages/*/src/`'
+    : hasApps
+      ? '`apps/`'
+      : has('src')
+        ? '`src/`'
+        : 'repository root modules';
+  const secPaths = ['**/migrations/**', '**/auth*', '.github/**'];
+  if (has('AGENTS.md')) secPaths.push('AGENTS.md');
   return {
     runtime: 'node',
     language: hasTs ? 'TypeScript' : 'JavaScript',
@@ -333,9 +356,10 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
     test_coverage: testCoverage,
     coverage_output: coverageOutput,
     test_file_regex: '(^|/)(__tests__/.*|tests?/.+|.+\\.(test|spec))\\.[cm]?[jt]sx?$',
-    source_dirs: isMonorepo ? '`packages/*/src/`' : has('src') ? '`src/`' : 'repository root modules',
+    source_dirs: sourceDirs,
     test_dirs: isMonorepo ? '`packages/*/test/` or colocated `*.test.ts`' : '`tests/` and/or colocated `*.test.*`',
-    security_critical_paths: ['**/migrations/**', '**/auth*', '.github/**'],
+    security_critical_paths: secPaths,
+    has_agents_md: has('AGENTS.md'),
     oneLiner: cleanSingleLine(pkg.description, '') || oneLiner,
   };
 }
@@ -366,7 +390,7 @@ ${stack.version_key}: ${stack.version_value}
 \`\`\`
 
 - Source code lives in: ${stack.source_dirs}
-- Tests live in: ${stack.test_dirs}
+- Tests live in: ${stack.test_dirs}${stack.has_agents_md ? '\n- Repository agent rules: honor architectural/documentation rules in root `AGENTS.md` (never modify `AGENTS.md`).' : ''}
 
 ---
 
@@ -787,6 +811,7 @@ const MANIFEST_CANDIDATES = Object.freeze([
   'package-lock.json',
   '.nvmrc',
   '.node-version',
+  '.python-version',
   'tsconfig.json',
   'pyproject.toml',
   'requirements.txt',
@@ -799,6 +824,7 @@ const MANIFEST_CANDIDATES = Object.freeze([
   '.golangci.yml',
   '.golangci.yaml',
   'README.md',
+  'AGENTS.md',
   '.github/autopilot/engineering.md',
   '.github/autopilot/CLAUDE.md',
   'CLAUDE.md',
@@ -856,7 +882,7 @@ export async function inspectLocalRepo(localDir, {
     }
   }
 
-  for (const top of ['src', 'cmd', 'internal', 'packages']) {
+  for (const top of ['src', 'apps', 'cmd', 'internal', 'packages']) {
     const abs = path.join(rootReal, top);
     const lst = await lstatImpl(abs).catch(() => null);
     if (lst && !lst.isSymbolicLink?.() && lst.isDirectory()) paths.push(top);
@@ -1383,11 +1409,26 @@ export async function onboardRepo(options = {}) {
     assertDistinctOnboardingBranches({ defaultBranch, configBranch, prBranch, syncConfigOnly, forcePrBranch });
   }
 
-  const snapshot = localDir
-    ? await inspectLocalRepo(localDir, { migrateFromRepo, execImpl, readFileImpl, readdirImpl, statImpl, lstatImpl, realpathImpl })
-    : dryRun
-      ? { files: {}, paths: [], treePaths: new Set() }
-      : await inspectRemoteRepo(repo, baseTreeSha, { migrateFromRepo, execImpl });
+  let snapshot;
+  if (localDir) {
+    snapshot = await inspectLocalRepo(localDir, { migrateFromRepo, execImpl, readFileImpl, readdirImpl, statImpl, lstatImpl, realpathImpl });
+  } else if (dryRun) {
+    // Attempt read-only remote inspection so `--repo X --dry-run` previews real stack details when `gh` is available.
+    try {
+      const repoMeta = await ghApiJson(execImpl, `repos/${repo}`);
+      if (repoMeta?.default_branch) defaultBranch = repoMeta.default_branch;
+      assertDistinctOnboardingBranches({ defaultBranch, configBranch, prBranch, syncConfigOnly, forcePrBranch });
+      const baseRefObj = await ghApiJson(execImpl, `repos/${repo}/git/ref/heads/${assertSafeRefName(defaultBranch, 'base-branch')}`);
+      const dryTreeSha = (await ghApiJson(execImpl, `repos/${repo}/git/commits/${baseRefObj?.object?.sha}`))?.tree?.sha;
+      snapshot = dryTreeSha
+        ? await inspectRemoteRepo(repo, dryTreeSha, { migrateFromRepo: false, execImpl })
+        : { files: {}, paths: [], treePaths: new Set() };
+    } catch {
+      snapshot = { files: {}, paths: [], treePaths: new Set() };
+    }
+  } else {
+    snapshot = await inspectRemoteRepo(repo, baseTreeSha, { migrateFromRepo, execImpl });
+  }
 
   const stack = detectRepoStack(snapshot, { repoName: repo, runtimeOverride: runtime });
 
