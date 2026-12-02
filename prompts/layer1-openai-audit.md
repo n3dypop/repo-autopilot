@@ -17,7 +17,15 @@ or your verdict.
   especially where it claims something is safe.
 - Report only issues introduced or worsened by this PR, with a concrete failure scenario
   (inputs/state → wrong behavior). No style nits, no speculative "consider adding logging".
-- If the diff was truncated, say so in `summary` and do not invent findings about unseen code.
+- In `summary` and `findings`, never ask humans to manually verify repository secrets or inspect
+  external files outside the diff unless the diff itself introduces a broken reference or mismatch.
+- For CI/workflow/configuration PRs: an intentional change to enable triggers, schedules, or paid
+  automation is **not** a bug in itself; flag only concrete misconfigurations (missing event types,
+  broken `if:` guards, over-broad permissions, unpinned third-party actions, fork secret exposure, or
+  infinite workflow loops). Pure API-cost tradeoff observations without a concrete runaway loop must
+  be at most `low` severity (or omitted).
+- If the diff was truncated, say so in `summary` (citing any listed partially truncated or omitted
+  files) and do not invent findings about unseen hunks.
 
 ## Checklist
 
@@ -25,6 +33,10 @@ or your verdict.
   trust in client-supplied identity, session/token handling.
 - **Input validation & injection:** SQL/NoSQL/command/path injection, SSRF, XSS, unsafe
   deserialization, regex DoS, unchecked type coercion.
+- **Cryptography, updaters & desktop/systems safety:** signature/digest verification bypasses, key or
+  version confusion, executable/file replacement TOCTOU races, symlink/reparse-point/long-path
+  traversal, ACL/permission inheritance regressions, archive extraction (Zip Slip), and `unsafe`/FFI
+  memory or handle lifetime bugs.
 - **Race conditions & concurrency:** check-then-act, double-spend, non-atomic updates, missing locks
   or transactions, retry/idempotency gaps.
 - **Null / boundary cases:** empty collections, `null`/`undefined`, zero, negative, overflow,

@@ -348,6 +348,9 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
         ? '`src/`'
         : 'repository root modules';
   const secPaths = ['**/migrations/**', '**/auth*', '.github/**'];
+  if ([...pathSet].some((p) => /(?:^|\/)(?:Cargo\.toml|Package\.swift)$|\.pem$|(?:^|\/)(?:self)?update[^/]*\.(?:rs|swift|go|py|[cm]?[jt]s)$/i.test(p))) {
+    secPaths.push('**/selfupdate*', '**/update*', '**/*.pem');
+  }
   if (has('AGENTS.md')) secPaths.push('AGENTS.md');
   const flatMatch = !/\*\*/.test(testScriptBody)
     ? testScriptBody.match(/(?:^|\s)(tests?)\/\*\.(test|spec)\.([A-Za-z0-9]+)(?:\s|$)/)
@@ -652,8 +655,8 @@ export function renderCallerWorkflows({
   ].join('\n');
 
   const prTriggerBlock = activeTriggers
-    ? `  pull_request:\n    types: [opened, synchronize, reopened, labeled]`
-    : `  pull_request:\n    types: [labeled]\n    # After verifying ANTHROPIC_API_KEY and OPENAI_API_KEY secrets, switch to:\n    # types: [opened, synchronize, reopened, labeled]`;
+    ? `  pull_request:\n    types: [opened, synchronize, reopened, labeled, ready_for_review]`
+    : `  pull_request:\n    types: [labeled]\n    # After verifying ANTHROPIC_API_KEY and OPENAI_API_KEY secrets, switch to:\n    # types: [opened, synchronize, reopened, labeled, ready_for_review]`;
 
   const eventsYml = `# Event-driven AI QA caller workflow (Layer 1 PR review / Layer 4 ai-fix / Layer 5 ai-prototype).
 # Contracts (engineering.md & product.md) are loaded from the remote \`${DEFAULT_CONFIG_BRANCH}\` branch.
@@ -872,8 +875,13 @@ const MANIFEST_CANDIDATES = Object.freeze([
   'go.mod',
   '.golangci.yml',
   '.golangci.yaml',
+  'Cargo.toml',
+  'Package.swift',
+  'release-signing.pub.pem',
   'README.md',
   'AGENTS.md',
+  '.github/workflows/ai-qa-events.yml',
+  '.github/workflows/ai-qa-schedules.yml',
   '.github/autopilot/engineering.md',
   '.github/autopilot/CLAUDE.md',
   'CLAUDE.md',
@@ -1003,9 +1011,42 @@ async function inspectRemoteRepo(repo, baseTreeSha, { migrateFromRepo = false, e
   return { files, paths, treePaths: new Set(blobShas.keys()) };
 }
 
+function isNotFoundError(err) {
+  const msg = `${err?.message ?? ''}\n${err?.stderr ?? ''}`;
+  if (/\b403\b|PERMISSION_DENIED/i.test(msg)) return false;
+  return /\b404\b|Not Found/i.test(msg);
+}
+
+/**
+ * Inspect existing `.github/workflows/ai-qa-events.yml` & `ai-qa-schedules.yml` so version-bump
+ * re-runs preserve active triggers and staggered cron minutes unless overridden explicitly.
+ */
+export function detectExistingRolloutState(files = {}) {
+  const events = String(files?.['.github/workflows/ai-qa-events.yml'] ?? '');
+  const schedules = String(files?.['.github/workflows/ai-qa-schedules.yml'] ?? '');
+  const exists = Boolean(events.trim() || schedules.trim());
+  if (!exists) return { exists: false, isActive: false, staggerMinute: 0 };
+
+  const uncommentedEvents = events.replace(/^\s*#.*$/gm, '');
+  const uncommentedSchedules = schedules.replace(/^\s*#.*$/gm, '');
+  const eventsActive = /types:\s*\[[^\]]*\b(?:opened|synchronize)\b[^\]]*\]/.test(uncommentedEvents);
+  const schedulesActive = /^\s*schedule:\s*$/m.test(uncommentedSchedules);
+  const isActive = eventsActive || schedulesActive;
+
+  const cronMatch = schedules.match(/cron:\s*['"](\d{1,2})\s+(?:18|19|20|21)\s+/);
+  const parsedMin = cronMatch ? Number(cronMatch[1]) : 0;
+  const staggerMinute = Number.isInteger(parsedMin) && parsedMin >= 0 && parsedMin <= 59 ? parsedMin : 0;
+  return { exists, isActive, staggerMinute };
+}
+
 async function readExistingRemoteContracts(repo, configBranch, { execImpl }) {
   const branch = assertSafeRefName(configBranch, 'config-branch');
-  const ref = await ghApiJson(execImpl, `repos/${repo}/git/ref/heads/${branch}`).catch(() => null);
+  let ref = null;
+  try {
+    ref = await ghApiJson(execImpl, `repos/${repo}/git/ref/heads/${branch}`);
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err;
+  }
   if (!ref?.object?.sha) return { exists: false, engineeringMd: '', productMd: '' };
   const commit = await ghApiJson(execImpl, `repos/${repo}/git/commits/${ref.object.sha}`);
   const tree = await ghApiJson(execImpl, `repos/${repo}/git/trees/${commit?.tree?.sha}`);
@@ -1053,7 +1094,12 @@ export async function publishConfigBranch({
 
   let parentSha = null;
   let parentTreeSha = null;
-  const existingRef = await ghApiJson(execImpl, `repos/${cleanRepo}/git/ref/heads/${branch}`).catch(() => null);
+  let existingRef = null;
+  try {
+    existingRef = await ghApiJson(execImpl, `repos/${cleanRepo}/git/ref/heads/${branch}`);
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err;
+  }
   if (existingRef?.object?.sha) {
     parentSha = existingRef.object.sha;
     const parentCommit = await ghApiJson(execImpl, `repos/${cleanRepo}/git/commits/${parentSha}`);
@@ -1367,11 +1413,16 @@ export async function publishWorkflowsPr({
 
   const openPrsRaw = await execImpl('gh', [
     'pr', 'list', '--repo', cleanRepo, '--head', safePrBranch, '--base', safeBase, '--state', 'open', '--json', 'number,url',
-  ]).catch(() => '[]');
+  ]);
   const openPrs = parseJsonSafe(openPrsRaw) ?? [];
   const hasOpenOnboardingPr = Array.isArray(openPrs) && Boolean(openPrs[0]?.url);
 
-  const existingPrBranch = await ghApiJson(execImpl, `repos/${cleanRepo}/git/ref/heads/${safePrBranch}`).catch(() => null);
+  let existingPrBranch = null;
+  try {
+    existingPrBranch = await ghApiJson(execImpl, `repos/${cleanRepo}/git/ref/heads/${safePrBranch}`);
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err;
+  }
   if (existingPrBranch?.object?.sha) {
     if (!hasOpenOnboardingPr && !forcePrBranch) {
       const prevCommit = await ghApiJson(execImpl, `repos/${cleanRepo}/git/commits/${existingPrBranch.object.sha}`).catch(() => null);
@@ -1558,7 +1609,7 @@ export async function onboardRepo(options = {}) {
   const stack = detectRepoStack(snapshot, { repoName: repo, runtimeOverride: runtime });
 
   const existingRemote = !dryRun
-    ? await readExistingRemoteContracts(repo, configBranch, { execImpl }).catch(() => ({ exists: false, engineeringMd: '', productMd: '' }))
+    ? await readExistingRemoteContracts(repo, configBranch, { execImpl })
     : { exists: false, engineeringMd: '', productMd: '' };
 
   let engineeringMd = '';
@@ -1619,8 +1670,13 @@ export async function onboardRepo(options = {}) {
     });
   }
 
-  const useActive = activeTriggers === true;
-  const staggerMinute = stagger ? computeRepoCronMinute(repo) : 0;
+  const existingRollout = detectExistingRolloutState(snapshot.files);
+  const useActive = activeTriggers === null || activeTriggers === undefined
+    ? existingRollout.isActive
+    : Boolean(activeTriggers);
+  const staggerMinute = stagger
+    ? (existingRollout.exists && existingRollout.staggerMinute > 0 ? existingRollout.staggerMinute : computeRepoCronMinute(repo))
+    : existingRollout.staggerMinute;
   const { eventsYml, schedulesYml } = renderCallerWorkflows({
     engineRepo: engine.engineRepo,
     engineRef: engine.engineRef,
@@ -1702,6 +1758,8 @@ export async function onboardRepo(options = {}) {
     configCommitSha: configResult.commitSha,
     configChanged: configResult.changed,
     rulesetStatus: rulesetResult?.status ?? null,
+    previousRolloutMode: existingRollout.exists ? (existingRollout.isActive ? 'active' : 'safe-rollout') : 'uninstalled',
+    rolloutMode: useActive ? 'active' : 'safe-rollout',
     staggerMinute,
     prUrl: prResult?.prUrl ?? null,
     deletedLegacyPaths: prResult?.deletedPaths ?? [],
@@ -1792,6 +1850,10 @@ export async function main(argv = process.argv.slice(2), logger = console, deps 
     logger.log?.(HELP_TEXT);
     return { help: true };
   }
+  if (values.active && values['safe-rollout']) {
+    throw new Error('Cannot pass both --active and --safe-rollout');
+  }
+  const explicitActiveTriggers = values.active ? true : values['safe-rollout'] ? false : null;
   return onboardRepo({
     ...deps,
     repo: values.repo,
@@ -1811,7 +1873,7 @@ export async function main(argv = process.argv.slice(2), logger = console, deps 
     migrateFromRepo: values['migrate-from-repo'],
     exportDir: values['export-dir'],
     syncConfigOnly: values['sync-config-only'],
-    activeTriggers: values.active && !values['safe-rollout'],
+    activeTriggers: explicitActiveTriggers,
     stagger: values.stagger,
     protectConfig: values['protect-config'],
     flagless: values.flagless,

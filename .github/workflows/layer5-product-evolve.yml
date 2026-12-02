@@ -170,7 +170,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Bash" \
             --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)" \
-            --disallowedTools "Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
+            --disallowedTools "Bash(git diff *--no-index*),Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/proc/*),Read(//proc/**),Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: OpenAI synthesis + Strict Non-Goals filter + GitHub Discussion

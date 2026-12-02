@@ -107,7 +107,7 @@ export async function mergeOnboardingPr(repo, {
   if (dryRun) return { dryRun: true, merged: false, prNumber: null, prUrl: null };
 
   const raw = await execImpl('gh', [
-    'pr', 'list', '--repo', cleanRepo, '--head', safeHead, '--state', 'open', '--json', 'number,url,statusCheckRollup',
+    'pr', 'list', '--repo', cleanRepo, '--head', safeHead, '--state', 'open', '--json', 'number,url,headRefOid,statusCheckRollup',
   ]);
   const prs = parseJsonSafe(raw) ?? [];
   if (!Array.isArray(prs) || !prs[0]?.number) {
@@ -115,10 +115,13 @@ export async function mergeOnboardingPr(repo, {
   }
   const prNumber = String(prs[0].number);
   const prUrl = prs[0].url ?? null;
+  const headOid = typeof prs[0].headRefOid === 'string' && prs[0].headRefOid ? prs[0].headRefOid : null;
   if (waitChecks && Array.isArray(prs[0].statusCheckRollup) && prs[0].statusCheckRollup.length > 0) {
     await execImpl('gh', ['pr', 'checks', prNumber, '--repo', cleanRepo, '--watch']);
   }
-  await execImpl('gh', ['pr', 'merge', prNumber, '--repo', cleanRepo, '--squash', '--delete-branch']);
+  const mergeArgs = ['pr', 'merge', prNumber, '--repo', cleanRepo, '--squash', '--delete-branch'];
+  if (headOid) mergeArgs.push('--match-head-commit', headOid);
+  await execImpl('gh', mergeArgs);
   return { dryRun: false, merged: true, prNumber: Number(prNumber), prUrl };
 }
 
@@ -206,8 +209,8 @@ export async function runManualVerifyGate(repo, {
   await execImpl('gh', ['run', 'watch', runId, '--repo', cleanRepo, '--exit-status']);
   const finalRaw = await execImpl('gh', ['run', 'view', runId, '--repo', cleanRepo, '--json', 'conclusion,url']);
   const finalView = parseJsonSafe(finalRaw) ?? {};
-  if (finalView.conclusion && finalView.conclusion !== 'success') {
-    throw new Error(`Manual verification run ${runId} concluded "${finalView.conclusion}" on ${cleanRepo}; aborting schedule activation`);
+  if (finalView.conclusion !== 'success') {
+    throw new Error(`Manual verification run ${runId} concluded "${finalView.conclusion || 'unknown'}" on ${cleanRepo}; aborting schedule activation`);
   }
   return {
     dryRun: false,
@@ -269,7 +272,7 @@ export async function rolloutSingleRepo(options = {}) {
 
   let hasExistingTests = undefined;
 
-  // Stage 1: Safe-rollout setup + Admin-only Ruleset on `refs/heads/<configBranch>`
+  // Stage 1: Safe-rollout setup (or in-place upgrade if already active) + Admin-only Ruleset
   if (phase === 'setup' || phase === 'full') {
     const setupRes = await onboardImpl({
       repo,
@@ -280,7 +283,7 @@ export async function rolloutSingleRepo(options = {}) {
       flagless,
       migrateFromRepo,
       overwriteConfig,
-      activeTriggers: false,
+      activeTriggers: null,
       stagger,
       protectConfig,
       privateEngine,
@@ -338,32 +341,42 @@ export async function rolloutSingleRepo(options = {}) {
 
   // Stage 4: Enable `--active` triggers (PR review + staggered cron schedules) while preserving remote contracts
   if (phase === 'activate' || phase === 'full') {
-    const actRes = await onboardImpl({
-      repo,
-      tier,
-      runtime,
-      configBranch,
-      prBranch: `${prBranch}-activate`,
-      forcePrBranch: true,
-      flagless,
-      overwriteConfig: false,
-      configureSettings: false,
-      activeTriggers: true,
-      stagger,
-      protectConfig: false,
-      privateEngine,
-      dryRun,
-      execImpl,
-      logger,
-    });
-    report.activate = actRes.summary;
-    if (autoMergeActivate && actRes.summary.prUrl) {
-      report.mergedActivatePr = await mergeOnboardingPr(repo, {
+    if (phase === 'full' && report.setup?.rolloutMode === 'active') {
+      report.activate = { skippedAlreadyActive: true };
+    } else {
+      if (!dryRun && phase === 'activate') {
+        const secrets = await checkRequiredSecrets(repo, { privateEngine: Boolean(privateEngine), execImpl });
+        if (secrets.missing.length > 0) {
+          throw new Error(`Cannot activate schedules on ${repo}: missing secret(s) [${secrets.missing.join(', ')}]`);
+        }
+      }
+      const actRes = await onboardImpl({
+        repo,
+        tier,
+        runtime,
+        configBranch,
         prBranch: `${prBranch}-activate`,
-        waitChecks,
-        execImpl,
+        forcePrBranch: true,
+        flagless,
+        overwriteConfig: false,
+        configureSettings: false,
+        activeTriggers: true,
+        stagger,
+        protectConfig: false,
+        privateEngine,
         dryRun,
+        execImpl,
+        logger,
       });
+      report.activate = actRes.summary;
+      if (autoMergeActivate && actRes.summary.prUrl) {
+        report.mergedActivatePr = await mergeOnboardingPr(repo, {
+          prBranch: `${prBranch}-activate`,
+          waitChecks,
+          execImpl,
+          dryRun,
+        });
+      }
     }
   }
 

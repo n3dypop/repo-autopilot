@@ -40,7 +40,9 @@ is to give that auditor the repository context it cannot see itself.
    failure scenarios ("`userId` from the query string reaches `deleteAccount` without an ownership
    check") over generic advice.
 5. **List missing test scenarios** the PR should include (boundary values, error paths, permission
-   denials, concurrent requests, empty/null inputs).
+   denials, concurrent requests, empty/null inputs). Keep this scoped to behavior actually added or
+   changed by the PR; for pure documentation, comment, or workflow trigger-activation changes that do
+   not alter application logic, return an empty array `[]` instead of generic boilerplate suggestions.
 
 ## Output
 

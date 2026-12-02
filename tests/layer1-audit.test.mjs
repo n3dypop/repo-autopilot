@@ -11,6 +11,8 @@ import {
   runLayer1Audit,
   formatLayer1Comment,
   parseClaudeExploration,
+  extractClaudeErrorSubtype,
+  normalizeAudit,
   MARKER,
   SCHEMA_NAME,
 } from '../scripts/run-layer1-audit.mjs';
@@ -210,10 +212,14 @@ describe('REQ-017: layer1 Claude CLI pin, read-only git deny rules, early-failur
     assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     assert.doesNotMatch(yml, /npm install -g @anthropic-ai\/claude-code\s*$/m, 'unpinned Claude Code install');
     const deny = yml.match(/--disallowedTools "([^"]*)"/)?.[1] ?? '';
-    for (const rule of ['Bash(git diff *--output*)', 'Bash(git diff *-o *)', 'Bash(git diff *--ext-diff*)', 'Bash(git diff *--textconv*)', 'Bash(git log *--output*)',
-      'Read(/tmp/repo-autopilot/*)', 'Read(//tmp/repo-autopilot/**)', 'Edit(/tmp/*)', 'Edit(//tmp/**)', 'Write(/tmp/*)', 'Write(//tmp/**)']) {
+    for (const rule of ['Bash(git diff *--no-index*)', 'Bash(git diff *--output*)', 'Bash(git diff *-o *)', 'Bash(git diff *--ext-diff*)', 'Bash(git diff *--textconv*)', 'Bash(git log *--output*)',
+      'Read(/proc/*)', 'Read(//proc/**)', 'Read(/tmp/repo-autopilot/*)', 'Read(//tmp/repo-autopilot/**)', 'Edit(/tmp/*)', 'Edit(//tmp/**)', 'Write(/tmp/*)', 'Write(//tmp/**)']) {
       assert.ok(deny.split(',').includes(rule), `--disallowedTools missing ${rule}`);
     }
+    assert.ok(!deny.split(',').some((r) => /^Read\(\/?\/home\b/.test(r)), 'must not block $GITHUB_WORKSPACE under /home/runner/work');
+    assert.match(yml, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+    assert.match(yml, /git -c core\.quotepath=false diff --no-color/);
+    assert.match(yml, /timeout-minutes: 8/);
     // The PR diff handed to Claude via --add-dir stays readable.
     assert.ok(!deny.split(',').some((r) => /^Read\(\/?\/tmp\/(\*|\*\*|ai-work)/.test(r)), 'must not deny reading /tmp/ai-work/prompt/pr.diff');
     assert.match(yml, /--add-dir \/tmp\/ai-work\/prompt/);
@@ -380,11 +386,52 @@ describe('parseClaudeExploration', () => {
     assert.deepEqual(parseClaudeExploration([{ type: 'system' }, CLAUDE_RAW]).review, CLAUDE_REVIEW);
   });
 
-  test('handles missing, empty and plain-text output gracefully', () => {
+  test('handles missing, empty, plain-text, and Claude CLI error envelopes gracefully', () => {
     assert.deepEqual(parseClaudeExploration(''), { review: null, plainText: null });
     assert.deepEqual(parseClaudeExploration(null), { review: null, plainText: null });
     assert.deepEqual(parseClaudeExploration('not json at all'), { review: null, plainText: 'not json at all' });
     assert.deepEqual(parseClaudeExploration({ type: 'result', result: 'I explored the code.' }), { review: null, plainText: 'I explored the code.' });
+    // Error envelopes (REQ-039) must never be forwarded as exploration plainText
+    const maxTurnsErr = { type: 'result', subtype: 'error_max_turns', is_error: true, result: 'Error: Reached max turns (20)' };
+    assert.deepEqual(parseClaudeExploration(maxTurnsErr), { review: null, plainText: null });
+    assert.equal(extractClaudeErrorSubtype(maxTurnsErr), 'error_max_turns');
+  });
+});
+
+describe('REQ-039: mechanical risk/verdict enforcement & degradation banner', () => {
+  test('normalizeAudit upgrades overall_risk/verdict to match findings and downgrades approve on truncated diffs', () => {
+    const mismatched = normalizeAudit({
+      summary: 'Model claimed low/approve despite a high finding.',
+      overall_risk: 'low',
+      verdict: 'approve',
+      findings: [finding('high')],
+      verified_safe_areas: [],
+    });
+    assert.equal(mismatched.overall_risk, 'high');
+    assert.equal(mismatched.verdict, 'request_changes');
+
+    const truncatedApprove = normalizeAudit(
+      { summary: 'Clean', overall_risk: 'low', verdict: 'approve', findings: [], verified_safe_areas: [] },
+      { diffTruncated: true },
+    );
+    assert.equal(truncatedApprove.verdict, 'comment');
+  });
+
+  test('formatLayer1Comment surfaces Claude degradation subtype and truncated file lists', () => {
+    const body = formatLayer1Comment(
+      { summary: 'Partial review.', overall_risk: 'low', verdict: 'approve', findings: [], verified_safe_areas: [] },
+      {
+        tier: 'A',
+        openaiModel: 'gpt-6.2-sol',
+        reasoningEffort: 'high',
+        claudeReview: null,
+        claudeErrorSubtype: 'error_max_turns',
+        diff: { truncated: true, excludedFiles: [], truncatedFiles: ['src/big.rs', 'tests/parity.json'], omittedFiles: [] },
+      },
+    );
+    assert.match(body, /💬 comment/, 'approve downgraded to comment on truncated diff');
+    assert.match(body, /Claude context exploration degraded \(`error_max_turns`\)/);
+    assert.match(body, /Partially clipped: `src\/big\.rs`, `tests\/parity\.json`/);
   });
 });
 

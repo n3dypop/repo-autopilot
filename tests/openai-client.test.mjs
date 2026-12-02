@@ -2,6 +2,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   sanitizeAndTruncateDiff,
+  budgetAndPrioritizeDiff,
   truncateUtf8,
   extractOutputText,
   extractUsage,
@@ -493,4 +494,30 @@ test('parseRetryAfter handles seconds, HTTP dates and garbage', () => {
   assert.equal(parseRetryAfter('Thu, 01 Jan 2026 00:00:10 GMT', now), 10000);
   assert.equal(parseRetryAfter('soon'), null);
   assert.equal(parseRetryAfter(null), null);
+});
+
+describe('REQ-039: budgetAndPrioritizeDiff risk-ordered water-filling budgeter', () => {
+  test('prevents a 70 KB tests/parity.json fixture and 50 KB source file from starving tail source & packaging files', () => {
+    const diff = [
+      section('clients/windows/src/notifier.rs', `+${'let state = check();\n'.repeat(3200)}`),
+      section('clients/windows/tests/parity.json', `+${'  {"case": "fixture-row-padding-data"},\n'.repeat(2000)}`),
+      section('packages/scriptable/Headroom.js', '+export function selectAlerts(v) { return v; }\n'),
+      section('scripts/package-desktop-windows.ps1', '+Write-FileHash -Path "standalone.exe"\n'),
+      section('release-signing.pub.pem', '+-----BEGIN PUBLIC KEY-----\n'),
+    ].join('');
+    assert.ok(Buffer.byteLength(diff, 'utf8') > 120_000);
+
+    const r = budgetAndPrioritizeDiff(diff);
+    assert.equal(r.truncated, true);
+    assert.ok(r.finalBytes <= 61440, `finalBytes=${r.finalBytes}`);
+    assert.ok(r.includedFiles.includes('release-signing.pub.pem'));
+    assert.ok(r.includedFiles.includes('packages/scriptable/Headroom.js'));
+    assert.ok(r.includedFiles.includes('scripts/package-desktop-windows.ps1'));
+    assert.ok(r.truncatedFiles.includes('clients/windows/tests/parity.json'));
+    assert.ok(r.truncatedFiles.includes('clients/windows/src/notifier.rs'));
+    assert.deepEqual(r.omittedFiles, []);
+    assert.match(r.text, /selectAlerts/);
+    assert.match(r.text, /Write-FileHash/);
+    assert.ok(r.text.endsWith('\n...[TRUNCATED_TO_60KB]'));
+  });
 });

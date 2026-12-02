@@ -623,7 +623,7 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
       },
     });
     assert.equal(onboardCalls.length, 2);
-    assert.equal(onboardCalls[0].activeTriggers, false);
+    assert.equal(onboardCalls[0].activeTriggers, null);
     assert.equal(onboardCalls[0].protectConfig, true);
     assert.equal(onboardCalls[1].activeTriggers, true);
     assert.equal(okRollout.verify.layer, 'nightly-tests');
@@ -652,5 +652,80 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
       /Run 88888 failed/,
     );
     assert.equal(activatedOnFailure, false);
+  });
+
+  test('REQ-039: preserves active triggers & staggered crons on re-onboard, emits ready_for_review, pins merge SHA, and never masks 403', async () => {
+    const { detectExistingRolloutState, main: onboardMain } = await import('../scripts/onboard-repo.mjs');
+    const { mergeOnboardingPr, runManualVerifyGate } = await import('../scripts/rollout-repo.mjs');
+
+    // 1. Active caller workflow includes ready_for_review
+    const activeWfs = renderCallerWorkflows({
+      engineRepo: 'acme/repo-autopilot',
+      engineRef: SAMPLE_SHA,
+      tier: 'A',
+      runtime: 'node',
+      activeTriggers: true,
+      staggerMinute: 25,
+    });
+    assert.match(activeWfs.eventsYml, /types: \[opened, synchronize, reopened, labeled, ready_for_review\]/);
+
+    // 2. detectExistingRolloutState preserves active mode & staggerMinute=25
+    const detected = detectExistingRolloutState({
+      '.github/workflows/ai-qa-events.yml': activeWfs.eventsYml,
+      '.github/workflows/ai-qa-schedules.yml': activeWfs.schedulesYml,
+    });
+    assert.deepEqual(detected, { exists: true, isActive: true, staggerMinute: 25 });
+
+    // 3. Passing both --active and --safe-rollout fails closed
+    await assert.rejects(() => onboardMain(['--repo', 'acme/app', '--active', '--safe-rollout', '--dry-run']), /Cannot pass both --active and --safe-rollout/);
+
+    // 4. 403 PERMISSION_DENIED on remote contract read rethrows immediately instead of silently overwriting
+    await assert.rejects(
+      () => onboardRepo({
+        repo: 'acme/protected',
+        engineRepo: 'acme/repo-autopilot',
+        engineRef: SAMPLE_SHA,
+        logger: { log() {} },
+        execImpl: async (_cmd, args) => {
+          const ep = args[1];
+          if (ep === 'repos/acme/protected') return JSON.stringify({ default_branch: 'main' });
+          if (ep === 'repos/acme/repo-autopilot') return JSON.stringify({ private: false });
+          if (ep === 'repos/acme/protected/git/ref/heads/main') return JSON.stringify({ object: { sha: 'sha1' } });
+          if (ep === 'repos/acme/protected/git/commits/sha1') return JSON.stringify({ tree: { sha: 't1' } });
+          if (ep === 'repos/acme/protected/git/trees/t1?recursive=1') return JSON.stringify({ tree: [] });
+          if (ep === 'repos/acme/protected/git/ref/heads/autopilot-config') throw new Error('HTTP 403 PERMISSION_DENIED');
+          return '{}';
+        },
+      }),
+      /403|PERMISSION_DENIED/,
+    );
+
+    // 5. mergeOnboardingPr passes --match-head-commit and runManualVerifyGate rejects missing conclusion
+    let mergeCmdArgs = null;
+    await mergeOnboardingPr('acme/app', {
+      execImpl: async (_cmd, args) => {
+        if (args[0] === 'pr' && args[1] === 'list') {
+          return JSON.stringify([{ number: 7, url: 'https://github.com/acme/app/pull/7', headRefOid: SAMPLE_SHA, statusCheckRollup: [] }]);
+        }
+        if (args[0] === 'pr' && args[1] === 'merge') mergeCmdArgs = args;
+        return '';
+      },
+    });
+    assert.ok(mergeCmdArgs?.includes('--match-head-commit'));
+    assert.ok(mergeCmdArgs?.includes(SAMPLE_SHA));
+
+    await assert.rejects(
+      () => runManualVerifyGate('acme/app', {
+        sleepImpl: async () => {},
+        execImpl: async (_cmd, args) => {
+          if (args[0] === 'secret') return 'ANTHROPIC_API_KEY\tx\nOPENAI_API_KEY\tx\n';
+          if (args[0] === 'workflow') return 'https://github.com/acme/app/actions/runs/12345\n';
+          if (args[0] === 'run' && args[1] === 'watch') return '';
+          if (args[0] === 'run' && args[1] === 'view') return JSON.stringify({ conclusion: '', url: 'https://github.com/acme/app/actions/runs/12345' });
+          return '';
+        },
+      }),
+      /concluded "unknown"/,
+    );
   });
 });

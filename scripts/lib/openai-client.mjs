@@ -10,6 +10,9 @@ export const VALID_REASONING_EFFORTS = Object.freeze(['medium', 'high', 'xhigh']
 export const FORBIDDEN_SAMPLING_KEYS = Object.freeze(['temperature', 'top_p']);
 export const DEFAULT_MAX_DIFF_BYTES = 61440;
 export const TRUNCATION_NOTICE = '\n...[TRUNCATED_TO_60KB]';
+export const FILE_TRUNCATION_NOTICE = '\n...[FILE_DIFF_TRUNCATED]';
+export const DEFAULT_FIXTURE_CAP_BYTES = 4096;
+export const MIN_SECTION_BUDGET_BYTES = 256;
 /** Per-attempt HTTP timeout for standard calls (3 minutes). */
 export const DEFAULT_TIMEOUT_MS = 180_000;
 /** Total deadline across all attempts and backoff sleeps for standard calls (5 minutes). */
@@ -147,6 +150,214 @@ export function sanitizeAndTruncateDiff(diffText, options = {}) {
     if (Buffer.byteLength(text, 'utf8') > maxBytes) text = truncateUtf8(text, maxBytes);
   }
   return { text, truncated, excludedFiles, originalBytes, finalBytes: Buffer.byteLength(text, 'utf8') };
+}
+
+const HIGH_RISK_PATH_RE = /(^|\/)(\.github\/workflows\/|migrations\/|auth|session|token|secret|crypto|sign|selfupdate|updater|permission|acl)|(\.(pem|key|pub|cer|crt|entitlements))$/i;
+const TEST_OR_FIXTURE_DIR_RE = /(^|\/)(__tests__|__snapshots__|__fixtures__|tests?|testdata|fixtures?|spec)\//i;
+const TEST_FILE_RE = /(\.(test|spec)\.[A-Za-z0-9]+|_test\.(py|go)|Tests\.swift)$/i;
+const FIXTURE_OR_DOC_RE = /(\.snap$|\.(md|mdx|rst|txt)$|(^|\/)docs\/|(^|\/)(__snapshots__|__fixtures__|tests?|testdata|fixtures?)\/.*\.(json|jsonl|csv|tsv|xml|html|svg|txt|snap)$)/i;
+const SOURCE_CODE_EXT_RE = /\.(c|cc|cjs|cpp|cs|go|h|hpp|java|js|jsx|kt|m|mjs|mm|php|ps1|py|rb|rs|sh|bash|sql|swift|ts|tsx|vue|svelte)$/i;
+
+function simpleGlobToRegExp(glob) {
+  const g = String(glob ?? '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+  if (!g) return null;
+  let re = '^';
+  for (let i = 0; i < g.length; i++) {
+    if (g[i] === '*' && g[i + 1] === '*') {
+      if (g[i + 2] === '/') {
+        re += '(?:.*/)?';
+        i += 2;
+      } else {
+        re += '.*';
+        i += 1;
+      }
+    } else if (g[i] === '*') {
+      re += '[^/]*';
+    } else if (g[i] === '?') {
+      re += '[^/]';
+    } else {
+      re += g[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  re += '$';
+  try {
+    return new RegExp(re, 'i');
+  } catch {
+    return null;
+  }
+}
+
+function classifyDiffPriority(paths, criticalRegexes) {
+  if (!paths.length) return 2;
+  if (paths.some((p) => HIGH_RISK_PATH_RE.test(p) || criticalRegexes.some((re) => re.test(p)))) return 0;
+  if (paths.every((p) => FIXTURE_OR_DOC_RE.test(p))) return 4;
+  if (paths.every((p) => TEST_OR_FIXTURE_DIR_RE.test(p) || TEST_FILE_RE.test(p))) return 3;
+  if (paths.some((p) => SOURCE_CODE_EXT_RE.test(p))) return 1;
+  return 2;
+}
+
+/**
+ * Risk-ordered, water-filling per-file diff budgeter for multi-file PR audits.
+ * Prevents a single huge fixture or middle section (e.g. `tests/parity.json`) from starving
+ * downstream source files while keeping the total UTF-8 output strictly `<= maxBytes`.
+ */
+export function budgetAndPrioritizeDiff(diffText, options = {}) {
+  const {
+    maxBytes = DEFAULT_MAX_DIFF_BYTES,
+    excludePatterns = DEFAULT_EXCLUDE_PATTERNS,
+    truncationNotice = TRUNCATION_NOTICE,
+    fileTruncationNotice = FILE_TRUNCATION_NOTICE,
+    fixtureCapBytes = DEFAULT_FIXTURE_CAP_BYTES,
+    criticalGlobs = [],
+  } = options;
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) throw new TypeError('maxBytes must be a positive integer');
+  const input = Buffer.from(String(diffText ?? ''), 'utf8').toString('utf8');
+  const originalBytes = Buffer.byteLength(input, 'utf8');
+  if (originalBytes === 0) {
+    return {
+      text: '',
+      truncated: false,
+      excludedFiles: [],
+      includedFiles: [],
+      truncatedFiles: [],
+      omittedFiles: [],
+      originalBytes: 0,
+      finalBytes: 0,
+    };
+  }
+
+  const criticalRegexes = (Array.isArray(criticalGlobs) ? criticalGlobs : [])
+    .map(simpleGlobToRegExp)
+    .filter(Boolean);
+
+  const rawSections = input.split(/^(?=diff --git )/m);
+  let preamble = '';
+  const kept = [];
+  const excludedFiles = [];
+  let idx = 0;
+  for (const section of rawSections) {
+    if (!section.startsWith(FILE_HEADER)) {
+      preamble += section;
+      continue;
+    }
+    const paths = getDiffSectionPaths(section);
+    const excluded = paths.length > 0 && paths.every((p) => excludePatterns.some((re) => re.test(p)));
+    if (excluded) {
+      excludedFiles.push(...paths.filter((p) => !excludedFiles.includes(p)));
+      continue;
+    }
+    const primaryPath = paths[paths.length - 1] ?? paths[0] ?? `(section-${idx + 1})`;
+    kept.push({
+      index: idx++,
+      section,
+      paths,
+      primaryPath,
+      bytes: Buffer.byteLength(section, 'utf8'),
+      priority: classifyDiffPriority(paths, criticalRegexes),
+    });
+  }
+
+  // Fast path: non-file text or full diff fits within `maxBytes` — preserve original Git section order.
+  if (kept.length === 0) {
+    const fallback = sanitizeAndTruncateDiff(preamble, { maxBytes, excludePatterns, truncationNotice });
+    return {
+      ...fallback,
+      excludedFiles,
+      originalBytes,
+      includedFiles: [],
+      truncatedFiles: [],
+      omittedFiles: [],
+    };
+  }
+
+  const fullJoined = preamble + kept.map((k) => k.section).join('');
+  if (Buffer.byteLength(fullJoined, 'utf8') <= maxBytes) {
+    return {
+      text: fullJoined,
+      truncated: false,
+      excludedFiles,
+      includedFiles: kept.map((k) => k.primaryPath),
+      truncatedFiles: [],
+      omittedFiles: [],
+      originalBytes,
+      finalBytes: Buffer.byteLength(fullJoined, 'utf8'),
+    };
+  }
+
+  // Over budget: prioritize security/source before tests/fixtures, cap fixtures first, then water-fill fairly.
+  const ordered = [...kept].sort((a, b) => (a.priority - b.priority) || (a.index - b.index));
+  const noticeBytes = Buffer.byteLength(truncationNotice, 'utf8');
+  const fileNoticeBytes = Buffer.byteLength(fileTruncationNotice, 'utf8');
+  const totalAvail = Math.max(0, maxBytes - noticeBytes);
+  const preBytes = Math.min(Buffer.byteLength(preamble, 'utf8'), Math.floor(totalAvail * 0.1));
+  const keptPreamble = preBytes > 0 ? truncateUtf8(preamble, preBytes) : '';
+  let budgetLeft = Math.max(0, totalAvail - Buffer.byteLength(keptPreamble, 'utf8'));
+
+  // Soft-cap Priority 4 fixtures/docs first so a huge golden JSON doesn't compete equally with code.
+  const desired = ordered.map((item) => (
+    item.priority === 4 ? Math.min(item.bytes, Math.max(MIN_SECTION_BUDGET_BYTES, fixtureCapBytes)) : item.bytes
+  ));
+
+  // Select how many prioritized sections can receive at least MIN_SECTION_BUDGET_BYTES.
+  const minPerSection = Math.min(MIN_SECTION_BUDGET_BYTES, Math.max(1, budgetLeft));
+  const maxActiveCount = minPerSection > 0 ? Math.min(ordered.length, Math.max(1, Math.floor(budgetLeft / minPerSection))) : 1;
+  const active = ordered.slice(0, maxActiveCount);
+  const omitted = ordered.slice(maxActiveCount);
+
+  // Water-filling cap `cap` across `active` so smaller files are included 100% in full.
+  const sortedDesired = active.map((_, i) => desired[i]).sort((a, b) => a - b);
+  let remaining = budgetLeft;
+  let cap = remaining;
+  for (let i = 0; i < sortedDesired.length; i++) {
+    const leftCount = sortedDesired.length - i;
+    const share = Math.floor(remaining / leftCount);
+    if (sortedDesired[i] <= share) {
+      remaining -= sortedDesired[i];
+    } else {
+      cap = share;
+      break;
+    }
+  }
+
+  const outChunks = keptPreamble ? [keptPreamble] : [];
+  const includedFiles = [];
+  const truncatedFiles = [];
+  const omittedFiles = omitted.map((o) => o.primaryPath);
+
+  for (let i = 0; i < active.length; i++) {
+    const item = active[i];
+    const alloc = Math.min(desired[i], cap);
+    if (alloc >= item.bytes) {
+      outChunks.push(item.section);
+      includedFiles.push(item.primaryPath);
+    } else if (alloc > fileNoticeBytes + 32) {
+      const bodyLimit = Math.max(0, alloc - fileNoticeBytes - 1);
+      const clipped = truncateUtf8(item.section, bodyLimit);
+      outChunks.push(`${clipped}${fileTruncationNotice}\n`);
+      truncatedFiles.push(item.primaryPath);
+    } else {
+      omittedFiles.push(item.primaryPath);
+    }
+  }
+
+  let text = outChunks.join('');
+  if (Buffer.byteLength(text, 'utf8') > totalAvail) {
+    text = truncateUtf8(text, totalAvail);
+  }
+  text += truncationNotice;
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    text = truncateUtf8(text, maxBytes);
+  }
+  return {
+    text,
+    truncated: true,
+    excludedFiles,
+    includedFiles,
+    truncatedFiles,
+    omittedFiles,
+    originalBytes,
+    finalBytes: Buffer.byteLength(text, 'utf8'),
+  };
 }
 
 // ---------------------------------------------------------------------------

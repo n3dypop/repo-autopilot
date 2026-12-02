@@ -217,7 +217,7 @@ describe('templates/child-workflows', async () => {
     const yml = files['ai-qa-events.yml'];
     const code = nonCommentText(yml);
     assert.deepEqual(getTriggers(yml).sort(), ['issues', 'pull_request']);
-    assert.match(code, /pull_request:\s*\n\s+types: \[opened, synchronize, reopened, labeled\]/);
+    assert.match(code, /pull_request:\s*\n\s+types: \[opened, synchronize, reopened, labeled, ready_for_review\]/);
     assert.match(code, /issues:\s*\n\s+types: \[labeled\]/);
 
     const jobs = Object.fromEntries(jobsOf(yml).map((j) => [j.id, j.props]));
