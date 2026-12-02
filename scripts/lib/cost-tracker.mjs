@@ -506,9 +506,10 @@ if (isMain) {
     const res = await main();
     const s = res?.summary;
     if (s) {
+      const openaiSum = roundUsd((s.openai ?? []).reduce((acc, r) => acc + (r?.usd || 0), 0));
       console.log(
         `cost-tracker: layer=${s.layer ?? 'unknown'} tier=${s.tier ?? '?'} ` +
-        `claude=$${s.claude?.costUsd ?? 0} openai=$${s.openai?.costUsd ?? 0} total=$${s.totalCostUsd ?? 0}`,
+        `claude=$${s.claude?.usd ?? 0} openai=$${openaiSum} total=$${s.totalUsd ?? roundUsd((s.claude?.usd ?? 0) + openaiSum)}`,
       );
     }
   } catch (err) {
