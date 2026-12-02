@@ -780,6 +780,8 @@ export const REQUIRED_RELEASE_FILES = Object.freeze([
   'scripts/lib/github-comment.mjs',
   'scripts/fetch-autopilot-config.mjs',
   'scripts/onboard-repo.mjs',
+  'scripts/rollout-repo.mjs',
+  'scripts/Invoke-AutopilotRollout.ps1',
   'scripts/run-layer1-audit.mjs',
   'scripts/select-coverage-targets.mjs',
   'scripts/check-coverage-gain.mjs',

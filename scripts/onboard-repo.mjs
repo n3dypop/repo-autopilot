@@ -17,6 +17,7 @@
 //      `.github/workflows/ai-qa-events.yml` + `ai-qa-schedules.yml` Pull Request.
 import { readFile, writeFile, mkdir, readdir, stat, lstat, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -595,6 +596,32 @@ const DEFAULT_TIER_SCHEDULES = Object.freeze({
   B: { layer2: '0 18 * * 1', layer3: '0 19 * * 0', ux: '0 20 1 * *', pm: '0 21 1 * *', crons: ['0 19 * * 0'] },
 });
 
+/** Deterministic 5-minute cron slot (0..55) derived from `owner/repo` so multi-repo schedules do not burst at `:00`. */
+export function computeRepoCronMinute(repo) {
+  const clean = String(repo ?? '').trim().toLowerCase();
+  if (!clean) return 0;
+  const digest = createHash('sha256').update(clean).digest();
+  return (digest[0] % 12) * 5;
+}
+
+export function buildTierSchedules(tier, { staggerMinute = 0 } = {}) {
+  const base = DEFAULT_TIER_SCHEDULES[tier];
+  if (!base) throw new Error(`Invalid tier "${tier}" (expected S, A or B)`);
+  const min = Number(staggerMinute);
+  if (!Number.isInteger(min) || min < 0 || min > 59) {
+    throw new Error(`staggerMinute must be an integer 0..59 (got ${JSON.stringify(staggerMinute)})`);
+  }
+  if (min === 0) return base;
+  const withMin = (cron) => cron.replace(/^0\s+/, `${min} `);
+  return {
+    layer2: withMin(base.layer2),
+    layer3: withMin(base.layer3),
+    ux: withMin(base.ux),
+    pm: withMin(base.pm),
+    crons: base.crons.map(withMin),
+  };
+}
+
 export function renderCallerWorkflows({
   engineRepo,
   engineRef,
@@ -604,6 +631,7 @@ export function renderCallerWorkflows({
   privateEngine = false,
   activeTriggers = false,
   allowMutableRef = false,
+  staggerMinute = 0,
 }) {
   const cleanEngineRepo = parseGitHubRepoSlug(engineRepo);
   const cleanRef = assertSafeRefName(engineRef, 'engine-ref');
@@ -700,7 +728,7 @@ ${secretLines}
 ${secretLines}
 `;
 
-  const sched = DEFAULT_TIER_SCHEDULES[tier];
+  const sched = buildTierSchedules(tier, { staggerMinute });
   const cronLines = sched.crons.map((c) => `    - cron: '${c}'`).join('\n');
   const scheduleBlock = activeTriggers
     ? `  schedule:\n${cronLines}`
@@ -1091,6 +1119,73 @@ export async function publishConfigBranch({
   return { dryRun: false, branch, changed: true, commitSha: commit.sha };
 }
 
+export const CONFIG_RULESET_NAME = 'autopilot-config-admin-only';
+
+/**
+ * Protect `refs/heads/<configBranch>` with an Admin-only GitHub Repository Ruleset (`actor_id: 5` = Repository Admin).
+ * Blocks non-admin collaborators and workflow `GITHUB_TOKEN` writes while letting the repo owner update contracts cleanly.
+ */
+export async function ensureConfigBranchRuleset({
+  repo,
+  configBranch = DEFAULT_CONFIG_BRANCH,
+  execImpl = defaultExec,
+  dryRun = false,
+  logger = console,
+}) {
+  const cleanRepo = parseGitHubRepoSlug(repo);
+  const branch = assertSafeRefName(configBranch, 'config-branch');
+  if (dryRun) {
+    return { dryRun: true, status: 'planned', rulesetId: null, branch };
+  }
+  let existingList = [];
+  try {
+    const res = await ghApiJson(execImpl, `repos/${cleanRepo}/rulesets`);
+    if (Array.isArray(res)) existingList = res;
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    if (/Upgrade to GitHub Pro|not available|404/i.test(msg)) {
+      logger.warn?.(`::warning::onboard-repo: GitHub Rulesets unavailable on ${cleanRepo} (${msg.slice(0, 120)})`);
+      return { dryRun: false, status: 'unsupported_plan', rulesetId: null, branch };
+    }
+    throw err;
+  }
+  const existing = existingList.find((r) => r?.name === CONFIG_RULESET_NAME);
+  if (existing?.id) {
+    return { dryRun: false, status: 'exists', rulesetId: existing.id, branch };
+  }
+  const payload = {
+    name: CONFIG_RULESET_NAME,
+    target: 'branch',
+    enforcement: 'active',
+    bypass_actors: [
+      { actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' },
+    ],
+    conditions: {
+      ref_name: {
+        include: [`refs/heads/${branch}`],
+        exclude: [],
+      },
+    },
+    rules: [
+      { type: 'creation' },
+      { type: 'update' },
+      { type: 'deletion' },
+      { type: 'non_fast_forward' },
+    ],
+  };
+  try {
+    const created = await ghApiJson(execImpl, `repos/${cleanRepo}/rulesets`, { method: 'POST', payload });
+    return { dryRun: false, status: 'created', rulesetId: created?.id ?? null, branch };
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    if (/Upgrade to GitHub Pro|make this repository public/i.test(msg)) {
+      logger.warn?.(`::warning::onboard-repo: GitHub Rulesets require Pro/Public plan on ${cleanRepo}`);
+      return { dryRun: false, status: 'unsupported_plan', rulesetId: null, branch };
+    }
+    throw err;
+  }
+}
+
 /**
  * Provision labels, Discussions, Actions PR permissions, and check secret names.
  */
@@ -1382,6 +1477,8 @@ export async function onboardRepo(options = {}) {
     exportDir = '',
     syncConfigOnly = false,
     activeTriggers = null, // null = auto (safe-rollout unless explicitly --active)
+    stagger = false,
+    protectConfig = false,
     flagless = false,
     enableDiscussions = true,
     configureSettings = true,
@@ -1523,6 +1620,7 @@ export async function onboardRepo(options = {}) {
   }
 
   const useActive = activeTriggers === true;
+  const staggerMinute = stagger ? computeRepoCronMinute(repo) : 0;
   const { eventsYml, schedulesYml } = renderCallerWorkflows({
     engineRepo: engine.engineRepo,
     engineRef: engine.engineRef,
@@ -1532,6 +1630,7 @@ export async function onboardRepo(options = {}) {
     privateEngine: isPrivateEngine,
     activeTriggers: useActive,
     allowMutableRef,
+    staggerMinute,
   });
 
   if (exportDir) {
@@ -1551,6 +1650,17 @@ export async function onboardRepo(options = {}) {
     execImpl,
     dryRun,
   });
+
+  let rulesetResult = null;
+  if (protectConfig) {
+    rulesetResult = await ensureConfigBranchRuleset({
+      repo,
+      configBranch,
+      execImpl,
+      dryRun,
+      logger,
+    });
+  }
 
   const safeRemovePaths = [];
   if (migrateFromRepo) {
@@ -1591,6 +1701,8 @@ export async function onboardRepo(options = {}) {
     configBranch: configResult.branch,
     configCommitSha: configResult.commitSha,
     configChanged: configResult.changed,
+    rulesetStatus: rulesetResult?.status ?? null,
+    staggerMinute,
     prUrl: prResult?.prUrl ?? null,
     deletedLegacyPaths: prResult?.deletedPaths ?? [],
     missingSecrets: settingsResult?.missingSecrets ?? [],
@@ -1598,7 +1710,19 @@ export async function onboardRepo(options = {}) {
     dryRun,
   };
   logger.log?.(`onboard-repo: ${JSON.stringify(summary)}`);
-  return { summary, stack, engineeringMd, productMd, eventsYml, schedulesYml, settingsResult, configResult, prResult };
+  return {
+    summary,
+    stack,
+    stackPaths: snapshot.paths ?? [],
+    engineeringMd,
+    productMd,
+    eventsYml,
+    schedulesYml,
+    settingsResult,
+    configResult,
+    rulesetResult,
+    prResult,
+  };
 }
 
 const HELP_TEXT = `Usage: node scripts/onboard-repo.mjs --repo <owner/name> [options]
@@ -1620,6 +1744,8 @@ Options:
   --sync-config-only          Only publish engineering.md & product.md to remote config branch (skip PR)
   --active                    Enable full PR & cron schedule triggers immediately (default: safe-rollout)
   --safe-rollout              Keep automatic PR/cron triggers gated until secrets are verified (default)
+  --stagger                   Deterministically stagger cron minute (0..55) per repository slug
+  --protect-config            Create/verify Admin-only Branch Ruleset on refs/heads/<config-branch>
   --flagless                  Default product.md to feature_flag_mechanism: none
   --no-discussions            Skip enabling GitHub Discussions
   --no-settings               Skip GitHub label / Discussions / workflow-permission provisioning
@@ -1651,6 +1777,8 @@ export async function main(argv = process.argv.slice(2), logger = console, deps 
       'sync-config-only': { type: 'boolean', default: false },
       active: { type: 'boolean', default: false },
       'safe-rollout': { type: 'boolean', default: false },
+      stagger: { type: 'boolean', default: false },
+      'protect-config': { type: 'boolean', default: false },
       flagless: { type: 'boolean', default: false },
       'no-discussions': { type: 'boolean', default: false },
       'no-settings': { type: 'boolean', default: false },
@@ -1684,6 +1812,8 @@ export async function main(argv = process.argv.slice(2), logger = console, deps 
     exportDir: values['export-dir'],
     syncConfigOnly: values['sync-config-only'],
     activeTriggers: values.active && !values['safe-rollout'],
+    stagger: values.stagger,
+    protectConfig: values['protect-config'],
     flagless: values.flagless,
     enableDiscussions: !values['no-discussions'],
     configureSettings: !values['no-settings'],

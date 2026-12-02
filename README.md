@@ -127,14 +127,39 @@ also do the following:
 
 ## 2. 5-Minute Child Repository Onboarding
 
-### Recommended: 1-Command Zero-Local-Footprint Onboarding (`onboard-repo.mjs`)
+### Recommended: Automated Multi-Repo Rollout Script (`rollout-repo.mjs` / `Invoke-AutopilotRollout.ps1`)
 
-Run [`scripts/onboard-repo.mjs`](scripts/onboard-repo.mjs) from a clone of `repo-autopilot` (requires Node.js 22 and an authenticated `gh` CLI):
+For end-to-end rollout across one or multiple repositories — **safe-rollout setup → Admin-only Branch Ruleset on `refs/heads/autopilot-config` → masked secret setup → PR merge → 1 manual gate verification run → staggered cron schedule activation** — run [`scripts/Invoke-AutopilotRollout.ps1`](scripts/Invoke-AutopilotRollout.ps1) (PowerShell 7) or [`scripts/rollout-repo.mjs`](scripts/rollout-repo.mjs) (cross-platform Node.js 22):
+
+```bash
+# Cross-platform Node.js CLI (runs setup -> merge -> 1 manual verify run -> staggered --active PR):
+node scripts/rollout-repo.mjs --repo OWNER/CHILD_REPO --tier A --flagless
+
+# Batch rollout across multiple repositories (staggers cron minutes automatically per repo):
+node scripts/rollout-repo.mjs --repos OWNER/REPO_A,OWNER/REPO_B --tier A --flagless
+
+# Or run individual rollout stages step-by-step:
+node scripts/rollout-repo.mjs --repo OWNER/CHILD_REPO --phase setup --flagless
+node scripts/rollout-repo.mjs --repo OWNER/CHILD_REPO --phase protect-only
+node scripts/rollout-repo.mjs --repo OWNER/CHILD_REPO --phase verify --verify-layer nightly-tests
+node scripts/rollout-repo.mjs --repo OWNER/CHILD_REPO --phase activate
+```
+
+```powershell
+# PowerShell 7 wrapper (prompts once with masked SecureString input for any missing API keys,
+# registers them via gh secret set, and runs the full 4-stage rollout):
+pwsh ./scripts/Invoke-AutopilotRollout.ps1 -Repo OWNER/CHILD_REPO -Tier A -Flagless
+pwsh ./scripts/Invoke-AutopilotRollout.ps1 -Repo OWNER/REPO_A,OWNER/REPO_B -Tier A -Flagless
+```
+
+### Low-Level 1-Command Onboarding (`onboard-repo.mjs`)
+
+Run [`scripts/onboard-repo.mjs`](scripts/onboard-repo.mjs) directly when you only want to generate/update contracts or open an onboarding PR without merging or running smoke workflows:
 
 ```bash
 # Onboard a new child repository (auto-detects stack, publishes remote `autopilot-config`,
 # creates all 7 labels + Discussions + Actions PR permissions, and opens a SHA-pinned workflow PR):
-node scripts/onboard-repo.mjs --repo OWNER/CHILD_REPO --tier A
+node scripts/onboard-repo.mjs --repo OWNER/CHILD_REPO --tier A --stagger --protect-config
 
 # Export generated `engineering.md`, `product.md`, and workflows locally first (or dry-run):
 node scripts/onboard-repo.mjs --repo OWNER/CHILD_REPO --tier A --export-dir /tmp/autopilot-preview --dry-run

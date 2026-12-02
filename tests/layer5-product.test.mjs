@@ -1045,7 +1045,7 @@ describe('Phase 8: feature_flag_mechanism none (flagless prototypes)', () => {
 
     // Astral / multi-byte stress test: buildPrototypeIssueUrl always returns a non-null URL <= MAX_ISSUE_URL_LENGTH.
     const astralUrl = buildPrototypeIssueUrl({
-      repo: 'n3dypop/headroom',
+      repo: 'acme/widget',
       proposal: proposal({
         title: '🚀'.repeat(150),
         hypothesis: '🧭'.repeat(400),
@@ -1073,7 +1073,7 @@ describe('Phase 8: feature_flag_mechanism none (flagless prototypes)', () => {
 
     // Word-boundary clipping in buildPrototypeIssueUrl preserves implementation_sketch without mid-word cutoffs.
     const richUrl = buildPrototypeIssueUrl({
-      repo: 'n3dypop/headroom',
+      repo: 'acme/widget',
       mode: 'pm-ideation',
       runDate: '2026-11-28',
       proposal: proposal({

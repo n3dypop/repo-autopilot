@@ -548,4 +548,109 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
     assert.deepEqual(result.summary.deletedLegacyPaths, ['.github/autopilot/CLAUDE.md', '.github/autopilot/PRODUCT.md']);
     assert.equal(sanitizeMigratedContract(oldClaude, 'engineering'), result.engineeringMd);
   });
+
+  test('REQ-038: deterministic cron staggering, Admin-only Branch Ruleset, and 4-stage rolloutRepo gating', async () => {
+    const { computeRepoCronMinute, buildTierSchedules, ensureConfigBranchRuleset } = await import('../scripts/onboard-repo.mjs');
+    const { rolloutSingleRepo, parseRepoTargets } = await import('../scripts/rollout-repo.mjs');
+
+    assert.deepEqual(parseRepoTargets('acme/one', 'acme/two, acme/one'), ['acme/one', 'acme/two']);
+    const min = computeRepoCronMinute('acme/service-a');
+    assert.ok(Number.isInteger(min) && min >= 0 && min <= 55 && min % 5 === 0);
+    const stag = buildTierSchedules('A', { staggerMinute: 25 });
+    assert.equal(stag.layer2, '25 18 * * 1,3,5');
+    assert.deepEqual(stag.crons, ['25 18 * * 1,3,5', '25 20 1 * *', '25 21 1 * *']);
+    const { schedulesYml } = renderCallerWorkflows({
+      engineRepo: 'acme/repo-autopilot',
+      engineRef: SAMPLE_SHA,
+      tier: 'A',
+      runtime: 'node',
+      activeTriggers: true,
+      staggerMinute: 25,
+    });
+    assert.deepEqual(validateWorkflowYaml(schedulesYml, 'schedules-staggered.yml'), []);
+    assert.match(schedulesYml, /github\.event\.schedule == '25 18 \* \* 1,3,5'/);
+
+    // Ruleset creation & idempotency
+    let rulesetPosts = 0;
+    const rsCreated = await ensureConfigBranchRuleset({
+      repo: 'acme/app',
+      execImpl: async (_cmd, args, opts = {}) => {
+        if (args[1] === 'repos/acme/app/rulesets' && !args.includes('POST')) return '[]';
+        if (args[1] === 'repos/acme/app/rulesets' && args.includes('POST')) {
+          rulesetPosts++;
+          const body = JSON.parse(opts.input);
+          assert.deepEqual(body.conditions.ref_name.include, ['refs/heads/autopilot-config']);
+          assert.equal(body.bypass_actors[0].actor_id, 5);
+          return JSON.stringify({ id: 777 });
+        }
+        return '{}';
+      },
+    });
+    assert.equal(rsCreated.status, 'created');
+    assert.equal(rsCreated.rulesetId, 777);
+    assert.equal(rulesetPosts, 1);
+
+    // 4-stage rolloutSingleRepo: setup -> merge -> verify -> activate (and aborts before activate if verify fails)
+    const onboardCalls = [];
+    const okRollout = await rolloutSingleRepo({
+      repo: 'acme/app',
+      phase: 'full',
+      tier: 'A',
+      flagless: true,
+      logger: { log() {} },
+      sleepImpl: async () => {},
+      onboardImpl: async (opts) => {
+        onboardCalls.push(opts);
+        return {
+          summary: {
+            repo: opts.repo,
+            prUrl: opts.activeTriggers ? 'https://github.com/acme/app/pull/2' : 'https://github.com/acme/app/pull/1',
+            missingSecrets: [],
+          },
+          rulesetResult: opts.protectConfig ? { status: 'created', rulesetId: 777 } : null,
+          stack: { test_file_regex: '^tests/.*\\.test\\.mjs$' },
+          stackPaths: ['tests/app.test.mjs'],
+        };
+      },
+      execImpl: async (_cmd, args) => {
+        if (args[0] === 'pr' && args[1] === 'list') return JSON.stringify([{ number: args.includes('autopilot/onboard-activate') ? 2 : 1, url: 'https://github.com/acme/app/pull/1', statusCheckRollup: [] }]);
+        if (args[0] === 'pr' && args[1] === 'merge') return '';
+        if (args[0] === 'secret' && args[1] === 'list') return 'ANTHROPIC_API_KEY\tnow\nOPENAI_API_KEY\tnow\n';
+        if (args[0] === 'workflow' && args[1] === 'run') return 'https://github.com/acme/app/actions/runs/99999\n';
+        if (args[0] === 'run' && args[1] === 'watch') return '';
+        if (args[0] === 'run' && args[1] === 'view') return JSON.stringify({ conclusion: 'success', url: 'https://github.com/acme/app/actions/runs/99999' });
+        return '';
+      },
+    });
+    assert.equal(onboardCalls.length, 2);
+    assert.equal(onboardCalls[0].activeTriggers, false);
+    assert.equal(onboardCalls[0].protectConfig, true);
+    assert.equal(onboardCalls[1].activeTriggers, true);
+    assert.equal(okRollout.verify.layer, 'nightly-tests');
+    assert.equal(okRollout.mergedActivatePr.merged, true);
+
+    // Fail-closed: failed manual smoke run prevents schedule activation
+    let activatedOnFailure = false;
+    await assert.rejects(
+      () => rolloutSingleRepo({
+        repo: 'acme/broken',
+        phase: 'full',
+        logger: { log() {} },
+        sleepImpl: async () => {},
+        onboardImpl: async (opts) => {
+          if (opts.activeTriggers) activatedOnFailure = true;
+          return { summary: { repo: opts.repo, prUrl: 'https://github.com/acme/broken/pull/1', missingSecrets: [] }, stack: {} };
+        },
+        execImpl: async (_cmd, args) => {
+          if (args[0] === 'pr' && args[1] === 'list') return '[]';
+          if (args[0] === 'secret' && args[1] === 'list') return 'ANTHROPIC_API_KEY\tnow\nOPENAI_API_KEY\tnow\n';
+          if (args[0] === 'workflow' && args[1] === 'run') return 'https://github.com/acme/broken/actions/runs/88888\n';
+          if (args[0] === 'run' && args[1] === 'watch') throw new Error('Run 88888 failed');
+          return '';
+        },
+      }),
+      /Run 88888 failed/,
+    );
+    assert.equal(activatedOnFailure, false);
+  });
 });
