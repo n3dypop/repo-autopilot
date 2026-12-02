@@ -330,6 +330,31 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
       paths: ['uv.lock', 'src'],
     });
     assert.equal(py313.version_value, '3.13');
+
+    // REQ-035: flat `tests/*.test.mjs` scripts produce a flat `^tests?/[^/]+...` regex and disambiguated flat test paths
+    const { proposeTestFile, extractTargetsFromOpenNightlyPrs } = await import('../scripts/select-coverage-targets.mjs');
+    assert.equal(dshShape.test_file_regex, '^tests?/[^/]+\\.(test|spec)\\.[cm]?[jt]sx?$');
+    assert.equal(
+      proposeTestFile('apps/dsh-plugins/studio-sessions/index.mjs', 'node', dshShape.test_file_regex),
+      'tests/studio-sessions-index.test.mjs',
+    );
+    assert.equal(
+      proposeTestFile('apps/dsh-plugins/studio-sessions/workspace-visuals.mjs', 'node', dshShape.test_file_regex),
+      'tests/workspace-visuals.test.mjs',
+    );
+
+    // REQ-035: open nightly PR target dedup trusts only github-actions[bot] Layer 2 PRs
+    const dedupTargets = extractTargetsFromOpenNightlyPrs([
+      {
+        author: { login: 'github-actions[bot]' },
+        body: '<!-- ai-nightly-tests -->\n| `packages/worker/src/auth.ts` ✅ | 96.00% | 100.00% |\n<sub>repo-autopilot Layer 2</sub>',
+      },
+      {
+        author: { login: 'evil-user' },
+        body: '<!-- ai-nightly-tests -->\n| `packages/core/src/view.ts` ✅ | 50.00% | 100.00% |\n<sub>repo-autopilot Layer 2</sub>',
+      },
+    ]);
+    assert.deepEqual(dedupTargets, ['packages/worker/src/auth.ts']);
   });
 
   test('rendered contracts avoid CLAUDE.md/AGENTS.md titles, enforce 40-char SHA, and Tier B schedules Layer 3', () => {

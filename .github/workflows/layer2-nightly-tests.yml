@@ -194,7 +194,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          OPEN_PRS="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --label "$NIGHTLY_LABEL" --limit 5 --json number --jq 'length')"
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --label "$NIGHTLY_LABEL" --limit 10 --json number,body,author > /tmp/ai-work/open-nightly-prs.json
+          OPEN_PRS="$(node -e "console.log(JSON.parse(require('fs').readFileSync('/tmp/ai-work/open-nightly-prs.json','utf8')).length)")"
           export OPEN_PRS
           node --input-type=module -e "
             import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
@@ -367,6 +368,7 @@ jobs:
             --runtime "$RUNTIME" \
             --coverage-file /tmp/ai-work/coverage-before.json \
             --churn-file /tmp/ai-work/churn.txt \
+            --open-prs-json /tmp/ai-work/open-nightly-prs.json \
             --claude-md "$CLAUDE_MD_PATH" \
             --test-file-regex "$TEST_FILE_REGEX" \
             --max-targets "$MAX_TARGETS" \

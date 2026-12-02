@@ -277,6 +277,32 @@ export function shouldSkipForOpenNightlyPrs(openPrCount, limit = OPEN_PR_LIMIT) 
   return n >= limit;
 }
 
+const TRUSTED_NIGHTLY_BOT_LOGINS = new Set(['github-actions[bot]', 'app/github-actions']);
+
+/**
+ * Extract production `source_file` paths already targeted by open `ai-nightly-tests` Draft PRs
+ * authored by `github-actions[bot]`, preventing duplicate PRs for the same file on consecutive runs.
+ */
+export function extractTargetsFromOpenNightlyPrs(prs) {
+  if (!Array.isArray(prs)) return [];
+  const targets = new Set();
+  for (const pr of prs) {
+    const login = String(pr?.author?.login ?? pr?.user?.login ?? '').trim();
+    const body = String(pr?.body ?? '');
+    if (!TRUSTED_NIGHTLY_BOT_LOGINS.has(login)) continue;
+    if (!body.includes('<!-- ai-nightly-tests -->') || !body.includes('repo-autopilot Layer 2')) continue;
+    for (const m of body.matchAll(/^\|\s*`([^`\r\n]+)`\s*✅\s*\|/gm)) {
+      const p = normalizeRepoPath(m[1].trim());
+      if (p && !p.startsWith('/') && !p.split('/').includes('..')) targets.add(p);
+    }
+    for (const m of body.matchAll(/^\*\*`([^`\r\n]+)`\*\*\s*→/gm)) {
+      const p = normalizeRepoPath(m[1].trim());
+      if (p && !p.startsWith('/') && !p.split('/').includes('..')) targets.add(p);
+    }
+  }
+  return [...targets];
+}
+
 /** UTC weekdays (Mon/Wed/Fri) on which a `3x_weekly` (Tier A) Layer 2 schedule runs. */
 export const LAYER2_3X_WEEKLY_UTC_DAYS = Object.freeze([1, 3, 5]);
 
@@ -361,7 +387,17 @@ export function proposeTestFile(sourceFile, runtime, testFileRegex) {
   const stem = base.slice(0, base.length - ext.length);
   const join = (...p) => path.posix.join(...p);
   const nodeOptions = () => {
-    const opts = [join(dir, `${stem}.test${ext}`), join('tests', dir === '.' ? '' : dir.replace(/^src(\/|$)/, ''), `${stem}.test${ext}`), join(dir, `${stem}.spec${ext}`)];
+    const parentBase = dir !== '.' ? path.posix.basename(dir) : '';
+    const flatStem = /^(index|main|mod)$/i.test(stem) && parentBase ? `${parentBase}-${stem}` : stem;
+    const opts = [
+      join(dir, `${stem}.test${ext}`),
+      join('tests', dir === '.' ? '' : dir.replace(/^src(\/|$)/, ''), `${stem}.test${ext}`),
+      join('tests', `${flatStem}.test${ext}`),
+      join('tests', `${stem}.test${ext}`),
+      join('test', `${flatStem}.test${ext}`),
+      join('test', `${stem}.test${ext}`),
+      join(dir, `${stem}.spec${ext}`),
+    ];
     const mono = sourceFile.match(/^((?:packages|apps|libs|modules|services)\/[^/]+)\/src\/(.+)$/);
     if (mono) {
       const [, pkg, rest] = mono;
@@ -505,6 +541,8 @@ export async function selectCoverageTargets(options = {}) {
     out = null,
     openaiUsageOut = null,
     dryRun = false,
+    openPrsJsonPath = null,
+    openPrs: openPrsInput,
     mockOpenaiJsonPath = null,
     mockOpenaiJson,
     env = process.env,
@@ -546,7 +584,16 @@ export async function selectCoverageTargets(options = {}) {
   if (coverageRaw === null || coverageRaw === undefined) throw new Error(`coverage report not found${coverageFile ? `: ${coverageFile}` : ''}`);
   const coverage = parseCoverageReport(coverageRaw, runtime, { workspaceRoot, goModulePath });
   const churn = parseChurnLog(churnInput !== undefined ? churnInput : (await readOptional(churnFile, readFileImpl)) ?? '');
-  const candidates = buildCandidates({ coverage, churn, runtime, testFileRegex, coverageExclude: childCfg.coverage_exclude });
+  let openPrList = Array.isArray(openPrsInput) ? openPrsInput : [];
+  if (!Array.isArray(openPrsInput) && openPrsJsonPath) {
+    const rawPrs = await readOptional(openPrsJsonPath, readFileImpl);
+    if (rawPrs) {
+      try { openPrList = JSON.parse(rawPrs); } catch { openPrList = []; }
+    }
+  }
+  const openPrTargets = extractTargetsFromOpenNightlyPrs(openPrList);
+  const combinedExclude = [...(childCfg.coverage_exclude ?? []), ...openPrTargets];
+  const candidates = buildCandidates({ coverage, churn, runtime, testFileRegex, coverageExclude: combinedExclude });
 
   let selection;
   let source;
@@ -627,6 +674,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'go-module': { type: 'string' },
       out: { type: 'string', default: '/tmp/ai-work/targets.json' },
       'openai-usage-out': { type: 'string', default: '/tmp/ai-work/openai-usage.json' },
+      'open-prs-json': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       'mock-openai-json': { type: 'string' },
     },
@@ -648,6 +696,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     goModulePath: values['go-module'] ?? '',
     out: values.out,
     openaiUsageOut: values['openai-usage-out'],
+    openPrsJsonPath: values['open-prs-json'] ?? null,
     dryRun: values['dry-run'],
     mockOpenaiJsonPath: values['mock-openai-json'] ?? null,
     env,

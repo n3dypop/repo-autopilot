@@ -341,6 +341,18 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
         : 'repository root modules';
   const secPaths = ['**/migrations/**', '**/auth*', '.github/**'];
   if (has('AGENTS.md')) secPaths.push('AGENTS.md');
+  const flatTestsGlob = /\b(tests?)\/\*\.(?:test|spec)\./.test(testScriptBody) && !/\*\*/.test(testScriptBody);
+  const recursiveTestsGlob = /\b(tests?)\/\*\*/.test(testScriptBody);
+  const testFileRegex = flatTestsGlob
+    ? '^tests?/[^/]+\\.(test|spec)\\.[cm]?[jt]sx?$'
+    : recursiveTestsGlob
+      ? '^tests?/.+\\.(test|spec)\\.[cm]?[jt]sx?$'
+      : '(^|/)(__tests__/.*|tests?/.+|.+\\.(test|spec))\\.[cm]?[jt]sx?$';
+  const testDirs = flatTestsGlob
+    ? '`tests/*.test.*` (flat `tests/` directory)'
+    : isMonorepo
+      ? '`packages/*/test/` or colocated `*.test.ts`'
+      : '`tests/` and/or colocated `*.test.*`';
   return {
     runtime: 'node',
     language: hasTs ? 'TypeScript' : 'JavaScript',
@@ -355,9 +367,9 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
     test_single: testSingle,
     test_coverage: testCoverage,
     coverage_output: coverageOutput,
-    test_file_regex: '(^|/)(__tests__/.*|tests?/.+|.+\\.(test|spec))\\.[cm]?[jt]sx?$',
+    test_file_regex: testFileRegex,
     source_dirs: sourceDirs,
-    test_dirs: isMonorepo ? '`packages/*/test/` or colocated `*.test.ts`' : '`tests/` and/or colocated `*.test.*`',
+    test_dirs: testDirs,
     security_critical_paths: secPaths,
     has_agents_md: has('AGENTS.md'),
     oneLiner: cleanSingleLine(pkg.description, '') || oneLiner,
