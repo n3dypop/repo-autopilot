@@ -42,6 +42,7 @@ import {
   buildChangeManifest,
   compareChangeManifests,
 } from './run-layer4-verify.mjs';
+import { runPublishGate } from './run-publish-gate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_TIERS_PATH = path.join(ROOT, 'config', 'tiers.json');
@@ -1110,8 +1111,8 @@ export async function runPrepare(options = {}) {
   } = options;
   assertMode(mode);
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
-  const tierCfg = resolveTierConfig(tiersData, tier, 'layer5', { mode });
-  const claudeMd =(claudeMdSource ? await readOptional(claudeMdSource, readFileImpl) : await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
+  const claudeMd = (claudeMdSource ? await readOptional(claudeMdSource, readFileImpl) : await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
+  const baseTierCfg = resolveTierConfig(tiersData, tier, 'layer5', { mode, contractOverrides: claudeMd });
   const productMd = (productMdSource ? await readOptional(productMdSource, readFileImpl) : await readWorkspaceContract(workspace, 'PRODUCT.md', readFileImpl)) ?? '';
   const contract = parseProductMdContract(productMd);
   if (mode === 'prototype' && !isDefaultOffContract(contract)) {
@@ -1138,7 +1139,7 @@ export async function runPrepare(options = {}) {
     allowedTools = 'Read,Grep,Glob,Bash(git diff *),Bash(git log *)';
   }
   if (mode === 'prototype' && /Bash\((?:\S+\/)?git(\s|\))/.test(allowedTools)) throw new Error('git must never be granted to Claude in ai-prototype');
-  const cadenceDue = shouldRunLayer5ForSchedule(tierCfg.schedule, mode, eventName, typeof now === 'function' ? now() : now);
+  const cadenceDue = shouldRunLayer5ForSchedule(baseTierCfg.schedule, mode, eventName, typeof now === 'function' ? now() : now);
   const trustedAuthor = mode !== 'prototype' || isTrustedIssueAuthor(event);
   if (!trustedAuthor) {
     logger.warn?.(`::warning::layer5: issue author_association "${String(event?.issue?.author_association ?? '').slice(0, 40)}" is not OWNER/MEMBER/COLLABORATOR; skipping ai-prototype.`);
@@ -1154,7 +1155,7 @@ export async function runPrepare(options = {}) {
       logger.warn?.(`::warning::layer5: ${focusCheck.reason}; skipping ideation run before any AI call.`);
     }
   }
-  const run = tierCfg.enabled && cadenceDue && !!productMd.trim() && trustedAuthor && !focusSkipReason;
+  const run = baseTierCfg.enabled && cadenceDue && !!productMd.trim() && trustedAuthor && !focusSkipReason;
 
   await writeOut(claudeMdOut, claudeMd, writeFileImpl, mkdirImpl);
   await writeOut(productMdOut, productMd, writeFileImpl, mkdirImpl);
@@ -1177,7 +1178,15 @@ export async function runPrepare(options = {}) {
           fetchImpl, apiBaseUrl, dryRun, logger,
         });
   }
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer5', {
+    mode,
+    importance: mode === 'prototype' && priorFeedback ? 'high' : 'standard',
+    contractOverrides: claudeMd,
+  });
   if (run) {
+    if (mode === 'prototype' && priorFeedback && tierCfg.claude.model !== baseTierCfg.claude.model) {
+      logger.log?.(`layer5: prior prototype rejection detected on #${problem.number ?? '?'}; escalating builder to ${tierCfg.claude.model}.`);
+    }
     const instructions = await readFileImpl(promptPath ?? PROMPT_PATHS[mode], 'utf8');
     await writeOut(promptOut, buildClaudePrompt({
       instructions, mode, repo, tier, runtime: cfg.runtime, contract, productMd, claudeMd, problem: problem.text, kind: problem.kind, number: problem.number,
@@ -1225,7 +1234,8 @@ export async function runLayer5Product(options = {}) {
     testsPassed = false, testFailureText: testFailureInput, testFailurePath = null, porcelainText: porcelainInput, diffText: diffInput,
     manifest: manifestInput, manifestPath = null, readImpl, lstatImpl,
     maxChangedLines = DEFAULT_MAX_CHANGED_LINES,
-    out = null, openaiUsageOut = null, commentOut = null, filesOut = null, prBodyOut = null, discussionOut = null,
+    out = null, openaiUsageOut = null, openaiGateUsageOut = null, commentOut = null, filesOut = null, prBodyOut = null, discussionOut = null,
+    publishGate = false, publishGateImpl = runPublishGate, mockGateOpenaiJson = undefined,
     runUrl = null, dryRun = false, mockOpenaiJsonPath = null, mockOpenaiJson,
     env = process.env, tiersData: tiersInput, tiersPath = DEFAULT_TIERS_PATH, schemaPath = DEFAULT_SCHEMA_PATH, promptPath = null,
     callResponsesApiImpl = callResponsesApi, upsertIssueCommentImpl = upsertIssueComment, publishDiscussionImpl = publishGitHubDiscussion,
@@ -1234,8 +1244,13 @@ export async function runLayer5Product(options = {}) {
     focus: focusInput = '', eventName = null, now = () => new Date(), memory: memoryInput = null, memoryPath = null,
   } = options;
   assertMode(mode);
+  const claudeMd = claudeMdInput ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null) ?? (await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
-  const tierCfg = resolveTierConfig(tiersData, tier, 'layer5', { mode });
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer5', {
+    mode,
+    phase: mode === 'prototype' ? 'publish_gate' : 'default',
+    contractOverrides: claudeMd,
+  });
   const model = tierCfg.openai.model;
   let usageRecord = { model, input_tokens: 0, cached_tokens: 0, output_tokens: 0 };
   await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
@@ -1308,14 +1323,76 @@ export async function runLayer5Product(options = {}) {
     await recordUsage(response);
     const output = normalizeLayer5Output(response.parsed, mode);
     const filtered = filterCompliantProposals(output.proposals, contract.nonGoals, { forbiddenTerms: contract.forbiddenTerms, allowNewServices: contract.allowNewServices, memory, logger });
-    const kept = rankProposals(filtered.kept);
-    const { dropped } = filtered;
-    const title = formatDiscussionTitle({ mode, focus, output, contract });
-    const body = formatDiscussionBody({ mode, output, kept, dropped, contract, tier, model: usageRecord.model, repo, focus, runUrl, dryRun });
+    const seenPropIds = new Set();
+    let kept = rankProposals(filtered.kept).map((p, i) => {
+      let uid = safeProposalId(p.id, `P${i + 1}`);
+      if (seenPropIds.has(uid)) {
+        let suffix = i + 1;
+        while (seenPropIds.has(`P${suffix}`)) suffix += 1;
+        uid = `P${suffix}`;
+      }
+      seenPropIds.add(uid);
+      return { ...p, id: uid };
+    });
+    const dropped = [...filtered.dropped];
+    if (publishGate && kept.length > 0) {
+      const gateRes = await publishGateImpl({
+        kind: 'proposals',
+        tier,
+        mode,
+        repo,
+        proposals: kept,
+        contract,
+        productMd,
+        claudeMd,
+        claudeReport: report,
+        openaiUsageOut: openaiGateUsageOut || null,
+        dryRun,
+        mockOpenaiJson: mockGateOpenaiJson,
+        env,
+        tiersData,
+        tiersPath,
+        callResponsesApiImpl,
+        fetchImpl,
+        readFileImpl,
+        writeFileImpl,
+        mkdirImpl,
+        logger,
+      });
+      if (gateRes?.source === 'error') {
+        throw new Error(gateRes.reasons?.[0] || 'Upper-tier proposals publication gate failed');
+      }
+      const keptSet = new Set(gateRes.keptIds ?? []);
+      const rejMap = new Map((gateRes.rejectedItems ?? []).map((r) => [r.id, r]));
+      const nextKept = [];
+      for (const p of kept) {
+        if (keptSet.has(p.id)) nextKept.push(p);
+        else {
+          const r = rejMap.get(p.id);
+          dropped.push({ proposal: p, reason: `publish-gate rejected (${r?.reason_code ?? 'unverified'}): ${r?.evidence ?? 'rejected by upper-tier gate'}` });
+        }
+      }
+      kept = nextKept;
+    }
+    const publishedOutput = dropped.length > 0
+      ? {
+          ...output,
+          target_bottleneck: contract.bottleneck || '',
+          product_context_summary: kept.length
+            ? `${kept.length} verified proposal(s) passed compliance and upper-tier publication checks.`
+            : '',
+        }
+      : output;
+    const title = formatDiscussionTitle({ mode, focus, output: publishedOutput, contract });
+    const body = formatDiscussionBody({ mode, output: publishedOutput, kept, dropped, contract, tier, model: usageRecord.model, repo, focus, runUrl, dryRun });
     await writeOut(discussionOut, body, writeFileImpl, mkdirImpl);
     let publish;
-    if (dryRun) publish = { action: 'dry-run', discussion: null, category: null };
-    else {
+    if (dryRun) {
+      publish = { action: 'dry-run', discussion: null, category: null };
+    } else if (kept.length === 0) {
+      logger.log?.('::notice::layer5: 0 proposals survived compliance/publish gates; skipping GitHub Discussion creation.');
+      publish = { action: 'skipped-empty', discussion: null, category: null };
+    } else {
       const { owner, name } = splitRepo(repo);
       publish = await publishDiscussionImpl({ owner, repo: name, categoryName: discussionCategory, title, body, token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '', fetchImpl, graphqlUrl, dryRun });
     }
@@ -1325,7 +1402,6 @@ export async function runLayer5Product(options = {}) {
   }
 
   // ----- prototype --------------------------------------------------------------------------------
-  const claudeMd = claudeMdInput ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null) ?? (await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
   const securityPaths = extractSecurityCriticalPaths(claudeMd);
   const childCfg = parseAutopilotBlocks(claudeMd);
   const testFileRegex = typeof childCfg.test_file_regex === 'string' && childCfg.test_file_regex.trim() ? childCfg.test_file_regex.trim() : DEFAULT_TEST_FILE_REGEX;
@@ -1521,6 +1597,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'diff-file': { type: 'string' },
       out: { type: 'string', default: '/tmp/ai-work/layer5-result.json' },
       'openai-usage-out': { type: 'string', default: '/tmp/ai-work/openai-usage.json' },
+      'openai-gate-usage-out': { type: 'string', default: '' },
+      'publish-gate': { type: 'boolean', default: false },
       'comment-out': { type: 'string', default: '/tmp/ai-work/layer5-comment.md' },
       'files-out': { type: 'string', default: '/tmp/ai-work/prototype-files.txt' },
       'pr-body-out': { type: 'string', default: '/tmp/ai-work/layer5-pr-body.md' },
@@ -1619,6 +1697,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     maxChangedLines,
     out: values.out,
     openaiUsageOut: values['openai-usage-out'],
+    openaiGateUsageOut: values['openai-gate-usage-out'] || null,
+    publishGate: values['publish-gate'] || !values['dry-run'],
     commentOut: values['comment-out'],
     filesOut: values['files-out'],
     prBodyOut: values['pr-body-out'],

@@ -351,7 +351,7 @@ jobs:
       issues: write
       pull-requests: write
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}
@@ -384,7 +384,7 @@ jobs:
         env:
           AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
           ENGINE_REPO: ${{ job.workflow_repository || format('{0}/repo-autopilot', github.repository_owner) }}
-          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || 'main' }}
+          ENGINE_REF: ${{ job.workflow_sha || 'main' }}
         run: |
           set -euo pipefail
           rm -rf /tmp/repo-autopilot

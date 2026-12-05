@@ -200,9 +200,9 @@ describe('Layer 5 schema & workflow', () => {
     assert.deepEqual(perms(build), { contents: 'read', issues: 'read', 'pull-requests': 'read' });
     assert.deepEqual(perms(proto), { contents: 'write', issues: 'write', 'pull-requests': 'write' });
     assert.equal(dig(proto, 'needs').value, 'build-prototype');
-    assert.equal(dig(ideation, 'timeout-minutes').value, '25');
+    assert.equal(dig(ideation, 'timeout-minutes').value, '40');
     assert.equal(dig(build, 'timeout-minutes').value, '25');
-    assert.equal(dig(proto, 'timeout-minutes').value, '15');
+    assert.equal(dig(proto, 'timeout-minutes').value, '20');
     const [buildPart, publishPart] = protoPart.replace(/\r\n?/g, '\n').split(/\n {2}verify-and-publish:\n/);
     assert.ok(publishPart, 'verify-and-publish job block not found');
     for (const part of [buildPart, publishPart]) assert.match(part, /\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)/);

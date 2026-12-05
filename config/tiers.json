@@ -12,11 +12,13 @@
       "model": "sonnet",
       "max_budget_usd": 1.5,
       "max_turns": 25,
+      "high_importance": { "model": "opus", "max_budget_usd": 2.5, "max_turns": 35 },
       "deep_audit": { "model": "opus", "max_budget_usd": 2.5, "max_turns": 35 }
     },
     "openai": {
       "model": "gpt-6.2-sol",
       "reasoning_effort": "high",
+      "publish_gate": { "model": "gpt-6.2-astra", "reasoning_effort": "high" },
       "deep_audit": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" },
       "layer3_audit": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" },
       "layer5_pm": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" }
@@ -35,11 +37,14 @@
       "model": "sonnet",
       "max_budget_usd": 1.0,
       "max_turns": 20,
-      "deep_audit": { "model": "sonnet", "max_budget_usd": 1.5, "max_turns": 25 }
+      "high_importance": { "model": "opus", "max_budget_usd": 2.0, "max_turns": 30 },
+      "deep_audit": { "model": "opus", "max_budget_usd": 2.0, "max_turns": 30 }
     },
     "openai": {
       "model": "gpt-6.2-sol",
       "reasoning_effort": "high",
+      "publish_gate": { "model": "gpt-6.2-astra", "reasoning_effort": "high" },
+      "deep_audit": { "model": "gpt-6.2-astra", "reasoning_effort": "high" },
       "layer5_pm": { "model": "gpt-6.2-astra", "reasoning_effort": "xhigh" }
     }
   },
@@ -56,11 +61,14 @@
       "model": "sonnet",
       "max_budget_usd": 0.6,
       "max_turns": 15,
+      "high_importance": { "model": "sonnet", "max_budget_usd": 1.0, "max_turns": 20 },
       "deep_audit": { "model": "sonnet", "max_budget_usd": 1.0, "max_turns": 20 }
     },
     "openai": {
       "model": "gpt-6.2-sol",
-      "reasoning_effort": "medium"
+      "reasoning_effort": "medium",
+      "publish_gate": { "model": "gpt-6.2-astra", "reasoning_effort": "high" },
+      "deep_audit": { "model": "gpt-6.2-astra", "reasoning_effort": "high" }
     }
   }
 }

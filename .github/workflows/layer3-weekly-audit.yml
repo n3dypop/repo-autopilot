@@ -60,7 +60,7 @@ jobs:
     # Trusted triggers only: this job holds contents/issues/pull-requests write.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}
@@ -145,14 +145,25 @@ jobs:
           node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs \
             --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
             --product-out /tmp/ai-work/baseline-PRODUCT.md
+          node --input-type=module -e "
+            import { readFile } from 'node:fs/promises';
+            import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
+            const md = await readFile('/tmp/ai-work/baseline-CLAUDE.md', 'utf8').catch(() => '');
+            const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer3', { contractOverrides: md });
+            console.log('claude_model=' + cfg.claude.model);
+            console.log('claude_max_turns=' + cfg.claude.maxTurns);
+            console.log('claude_max_budget_usd=' + cfg.claude.maxBudgetUsd);
+          " >> "$GITHUB_OUTPUT"
           gh label create ai-weekly-audit --repo "$GITHUB_REPOSITORY" --color B60205 --description "repo-autopilot Layer 3 weekly audit" 2>/dev/null || true
           node /tmp/repo-autopilot/scripts/run-layer3-audit.mjs \
             --phase audit \
+            --publish-gate \
             --tier "$REPO_TIER" \
             --workspace "$GITHUB_WORKSPACE" \
             --claude-md /tmp/ai-work/baseline-CLAUDE.md \
             --out /tmp/ai-work/audit.json \
             --openai-usage-out /tmp/ai-work/openai-usage.json \
+            --openai-gate-usage-out /tmp/ai-work/openai-issue-gate-usage.json \
             --claude-prompt-out /tmp/ai-work/claude-doc-prompt.md \
             --issue-body-out /tmp/ai-work/audit-issue.md
           if [ -n "$(git status --porcelain -uall)" ]; then
@@ -175,9 +186,9 @@ jobs:
         continue-on-error: true
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
-          CLAUDE_MAX_TURNS: ${{ steps.guard.outputs.claude_max_turns }}
-          CLAUDE_MAX_BUDGET_USD: ${{ steps.guard.outputs.claude_max_budget_usd }}
+          CLAUDE_MODEL: ${{ steps.audit.outputs.claude_model || steps.guard.outputs.claude_model }}
+          CLAUDE_MAX_TURNS: ${{ steps.audit.outputs.claude_max_turns || steps.guard.outputs.claude_max_turns }}
+          CLAUDE_MAX_BUDGET_USD: ${{ steps.audit.outputs.claude_max_budget_usd || steps.guard.outputs.claude_max_budget_usd }}
         run: |
           set -euo pipefail
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
@@ -199,6 +210,8 @@ jobs:
       - name: Doc-only gate
         id: verify
         if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -uo pipefail
           discard() {
@@ -234,6 +247,19 @@ jobs:
               const bad = readFileSync('/tmp/ai-work/ignored-new.txt', 'utf8').split('\n').filter(Boolean).filter((p) => !isDocPath(p));
               if (bad.length) { console.error('New ignored non-documentation path(s): ' + bad.join(', ')); process.exit(1); }
             " || discard "newly written ignored non-documentation file(s)"
+          fi
+          if [ -s /tmp/ai-work/doc-files.txt ]; then
+            node /tmp/repo-autopilot/scripts/run-publish-gate.mjs \
+              --kind docs \
+              --tier "$REPO_TIER" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --audit /tmp/ai-work/audit.json \
+              --files /tmp/ai-work/doc-files.txt \
+              --claude-md /tmp/ai-work/baseline-CLAUDE.md \
+              --pr-body /tmp/ai-work/doc-sync-pr-body.md \
+              --openai-usage-out /tmp/ai-work/openai-doc-gate-usage.json \
+              --out /tmp/ai-work/doc-publish-gate.json \
+              || discard "upper-tier documentation quality gate rejected changes"
           fi
           cat "$OUT" >> "$GITHUB_OUTPUT"
 
@@ -279,7 +305,7 @@ jobs:
         env:
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
           COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
-          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
+          CLAUDE_MODEL: ${{ steps.audit.outputs.claude_model || steps.guard.outputs.claude_model }}
           GUARD_RUN: ${{ steps.guard.outputs.run }}
         run: |
           if [ "$GUARD_RUN" != "true" ]; then
@@ -297,6 +323,8 @@ jobs:
               --claude-model "${CLAUDE_MODEL:-sonnet}" \
               --claude-json /tmp/ai-work/claude-raw.json \
               --openai-usage-json /tmp/ai-work/openai-usage.json \
+              --openai-usage-json /tmp/ai-work/openai-issue-gate-usage.json \
+              --openai-usage-json /tmp/ai-work/openai-doc-gate-usage.json \
               || echo "::warning::cost tracker failed; see the summary above."
           elif [ "$GUARD_RUN" = "true" ]; then
             printf '### repo-autopilot Layer 3 — AI cost\n\nCost tracker unavailable (engine not fetched); cost not recorded.\n' >> "$GITHUB_STEP_SUMMARY"

@@ -143,13 +143,13 @@ describe('resolveTierConfig', () => {
     assert.deepEqual(resolveTierConfig(tiers, 'S', 'layer5').schedule, { ux: 'biweekly', pm: 'monthly' });
   });
 
-  test('tier A: layer3 disabled, deepAudit stays sonnet with higher budget', () => {
+  test('tier A: layer3 disabled, deepAudit escalates to opus + gpt-6.2-astra (high)', () => {
     const l3 = resolveTierConfig(tiers, 'A', 'layer3');
     assert.equal(l3.enabled, false);
     assert.equal(l3.schedule, null);
     const deep = resolveTierConfig(tiers, 'A', 'layer1', { deepAudit: true });
-    assert.deepEqual(deep.claude, { model: 'sonnet', maxBudgetUsd: 1.5, maxTurns: 25 });
-    assert.deepEqual(deep.openai, { model: 'gpt-6.2-sol', reasoningEffort: 'high' });
+    assert.deepEqual(deep.claude, { model: 'opus', maxBudgetUsd: 2, maxTurns: 30 });
+    assert.deepEqual(deep.openai, { model: 'gpt-6.2-astra', reasoningEffort: 'high' });
     assert.equal(resolveTierConfig(tiers, 'A', 'layer2').schedule, '3x_weekly');
   });
 

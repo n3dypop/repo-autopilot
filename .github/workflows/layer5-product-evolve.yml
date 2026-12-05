@@ -73,7 +73,7 @@ jobs:
       issues: read
       pull-requests: read
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}
@@ -184,6 +184,7 @@ jobs:
         run: |
           set -euo pipefail
           node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase run \
+            --publish-gate \
             --mode "$MODE" \
             --focus="$LAYER5_FOCUS" \
             --memory /tmp/ai-work/product-memory.json \
@@ -195,6 +196,7 @@ jobs:
             --claude-json /tmp/ai-work/claude-raw.json \
             --out /tmp/ai-work/layer5-result.json \
             --openai-usage-out /tmp/ai-work/openai-usage.json \
+            --openai-gate-usage-out /tmp/ai-work/openai-gate-usage.json \
             --discussion-out /tmp/ai-work/layer5-discussion.md
 
       - name: Record AI cost
@@ -215,6 +217,7 @@ jobs:
               --claude-model "${CLAUDE_MODEL:-sonnet}" \
               --claude-json /tmp/ai-work/claude-raw.json \
               --openai-usage-json /tmp/ai-work/openai-usage.json \
+              --openai-usage-json /tmp/ai-work/openai-gate-usage.json \
               || echo "::warning::cost tracker failed; see the summary above."
           elif [ "$CFG_RUN" = "true" ]; then
             printf '### repo-autopilot Layer 5 — AI cost\n\nCost tracker unavailable (engine not fetched); cost not recorded.\n' >> "$GITHUB_STEP_SUMMARY"

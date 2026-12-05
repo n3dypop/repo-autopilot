@@ -32,6 +32,7 @@ import {
 } from './lib/github-comment.mjs';
 import { sanitizeText } from './run-layer1-audit.mjs';
 import { extractSecurityCriticalPaths, matchesGlob } from './run-layer4-verify.mjs';
+import { runPublishGate } from './run-publish-gate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_TIERS_PATH = path.join(ROOT, 'config', 'tiers.json');
@@ -526,6 +527,24 @@ export async function listOpenAuditIssues({ owner, repo, token, label = AUDIT_LA
  * Deduplicate findings against open audit Issues and create / update the current week's Issue.
  * Never creates an Issue when either scan is incomplete (`INCOMPLETE_SCAN`).
  */
+const HEALTH_RANK = Object.freeze({ healthy: 0, attention_needed: 1, at_risk: 2 });
+
+function recomputeHealthFromFindings(findings = [], originalHealth = 'at_risk') {
+  const sevs = new Set((Array.isArray(findings) ? findings : []).map((f) => f?.severity));
+  let computed = 'healthy';
+  if (sevs.has('critical')) computed = 'at_risk';
+  else if (sevs.has('high') || sevs.has('medium')) computed = 'attention_needed';
+  const origRank = HEALTH_RANK[originalHealth] ?? 2;
+  return (HEALTH_RANK[computed] ?? 0) <= origRank ? computed : originalHealth;
+}
+
+function summarizeVerifiedFindings(findings = [], gateModel = null) {
+  const counts = SEVERITIES.map((s) => [s, findings.filter((f) => f.severity === s).length]).filter(([, n]) => n > 0);
+  const breakdown = counts.length ? ` (${counts.map(([s, n]) => `${n} ${s}`).join(', ')})` : '';
+  const suffix = gateModel ? ` verified by upper-tier publication gate (${gateModel}).` : '.';
+  return `${findings.length} net-new finding(s)${breakdown}${suffix}`;
+}
+
 export async function publishWeeklyAuditIssue(options = {}) {
   const {
     audit,
@@ -537,6 +556,9 @@ export async function publishWeeklyAuditIssue(options = {}) {
     mockOpenIssues = null,
     meta = {},
     now = new Date(),
+    publishGate = false,
+    publishGateImpl = runPublishGate,
+    publishGateArgs = null,
     fetchImpl = globalThis.fetch,
     apiBaseUrl = DEFAULT_API_BASE_URL,
     maxPages = DEFAULT_MAX_PAGES,
@@ -559,47 +581,82 @@ export async function publishWeeklyAuditIssue(options = {}) {
     } catch (err) {
       if (err?.code === 'INCOMPLETE_SCAN') {
         logger.warn?.(`::warning::layer3: open-Issue scan incomplete (${err.message}); skipping Audit Issue creation to avoid duplicates.`);
-        return { action: 'skipped-incomplete-scan', issueNumber: null, fresh: [], suppressed: [], body: null };
+        return { action: 'skipped-incomplete-scan', issueNumber: null, fresh: [], suppressed: [], gateRejected: [], body: null };
       }
       throw err;
     }
   }
 
-  const { fresh, suppressed } = deduplicateFindingsAgainstOpenIssues(audit.findings, openIssues);
+  const { fresh: dedupedFresh, suppressed } = deduplicateFindingsAgainstOpenIssues(audit.findings, openIssues);
   if (suppressed.length) logger.log?.(`layer3: suppressed ${suppressed.length} already-open finding(s): ${suppressed.map((s) => s.fingerprint).join(', ')}`);
-  if (fresh.length === 0) return { action: 'none', issueNumber: existing?.number ?? null, fresh, suppressed, body: null };
+  if (dedupedFresh.length === 0) return { action: 'none', issueNumber: existing?.number ?? null, fresh: [], suppressed, gateRejected: [], body: null };
 
-  const title = `AI weekly audit ${weekKey}: ${fresh.length} finding(s) (${audit.overall_health})`;
+  let fresh = dedupedFresh;
+  let gateRejected = [];
+  let gateModel = null;
+  if (publishGate) {
+    const gateRes = await publishGateImpl({
+      kind: 'findings',
+      findings: dedupedFresh,
+      dryRun,
+      logger,
+      ...(publishGateArgs ?? {}),
+    });
+    if (gateRes?.source === 'error') {
+      throw new Error(gateRes.reasons?.[0] || 'Upper-tier findings publication gate failed');
+    }
+    gateModel = gateRes?.model ?? 'gpt-6.2-astra';
+    const keptSet = new Set(gateRes.keptIds ?? []);
+    fresh = dedupedFresh.filter((f) => keptSet.has(f.fingerprint));
+    gateRejected = dedupedFresh.filter((f) => !keptSet.has(f.fingerprint));
+    if (gateRejected.length) {
+      logger.log?.(`layer3: publish-gate filtered ${gateRejected.length} finding(s): ${gateRejected.map((f) => f.fingerprint).join(', ')}`);
+    }
+    if (fresh.length === 0) {
+      return { action: 'skipped-publish-gate', issueNumber: existing?.number ?? null, fresh: [], suppressed, gateRejected, body: null };
+    }
+  }
+
+  let effectiveAudit = audit;
+  if (suppressed.length > 0 || gateRejected.length > 0) {
+    effectiveAudit = {
+      ...audit,
+      overall_health: recomputeHealthFromFindings(fresh, audit.overall_health),
+      executive_summary: summarizeVerifiedFindings(fresh, gateModel),
+    };
+  }
+
+  const title = `AI weekly audit ${weekKey}: ${fresh.length} finding(s) (${effectiveAudit.overall_health})`;
   const base = `${String(apiBaseUrl).replace(/\/+$/, '')}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 
   // Update the existing weekly Issue only when the appended section fits without truncating away
   // any `<!-- finding:<fp> -->` marker; otherwise fall through to overflow Issue(s).
   if (existing && appendFitsIssueBody(existing.body, fresh, { weekKey, now })) {
     const body = appendFindingsToIssueBody(existing.body, fresh, { weekKey, now });
-    if (dryRun) return { action: 'dry-run', wouldAction: 'update', issueNumber: existing.number ?? null, fresh, suppressed, body, title };
+    if (dryRun) return { action: 'dry-run', wouldAction: 'update', issueNumber: existing.number ?? null, fresh, suppressed, gateRejected, body, title };
     const { data } = await ghRequest(fetchImpl, `${base}/issues/${Number(existing.number)}`, { method: 'PATCH', token, body: { body } });
-    return { action: 'updated', issueNumber: data?.number ?? existing.number, url: data?.html_url ?? null, fresh, suppressed, body, title };
+    return { action: 'updated', issueNumber: data?.number ?? existing.number, url: data?.html_url ?? null, fresh, suppressed, gateRejected, body, title };
   }
 
   const overflow = Boolean(existing);
   const bodyMeta = { ...meta, weekKey, suppressed, dryRun };
-  const chunks = chunkFindingsForIssueBodies(audit, fresh, bodyMeta);
+  const chunks = chunkFindingsForIssueBodies(effectiveAudit, fresh, bodyMeta);
   const posts = chunks.map((chunk, i) => {
-    const body = formatWeeklyAuditIssueBody(audit, { ...bodyMeta, findings: chunk });
+    const body = formatWeeklyAuditIssueBody(effectiveAudit, { ...bodyMeta, findings: chunk });
     if (!bodyRetainsFindingMarkers(body, chunk)) {
       logger.warn?.(`::warning::layer3: a single finding exceeds the Issue body limit; its fingerprint marker may be truncated.`);
     }
     const cont = overflow || i > 0;
     const chunkTitle = cont
-      ? `[Weekly AI Audit ${weekKey} — Cont.] ${chunk.length} finding(s) (${audit.overall_health})`
+      ? `[Weekly AI Audit ${weekKey} — Cont.] ${chunk.length} finding(s) (${effectiveAudit.overall_health})`
       : chunks.length > 1
-        ? `AI weekly audit ${weekKey}: ${chunk.length} of ${fresh.length} finding(s) (${audit.overall_health})`
+        ? `AI weekly audit ${weekKey}: ${chunk.length} of ${fresh.length} finding(s) (${effectiveAudit.overall_health})`
         : title;
     return { body, title: chunkTitle };
   });
 
   if (dryRun) {
-    return { action: 'dry-run', wouldAction: overflow ? 'create-overflow' : 'create', issueNumber: existing?.number ?? null, fresh, suppressed, body: posts[0].body, title: posts[0].title, posts };
+    return { action: 'dry-run', wouldAction: overflow ? 'create-overflow' : 'create', issueNumber: existing?.number ?? null, fresh, suppressed, gateRejected, body: posts[0].body, title: posts[0].title, posts };
   }
 
   const created = [];
@@ -616,6 +673,7 @@ export async function publishWeeklyAuditIssue(options = {}) {
     url: created[0]?.url ?? null,
     fresh,
     suppressed,
+    gateRejected,
     body: posts.map((p) => p.body).join('\n\n'),
     title: posts[0].title,
   };
@@ -739,6 +797,10 @@ export async function runLayer3Audit(options = {}) {
     eventName = 'schedule',
     out = null,
     openaiUsageOut = null,
+    openaiGateUsageOut = null,
+    publishGate = false,
+    publishGateImpl = runPublishGate,
+    mockGateOpenaiJson = undefined,
     claudePromptOut = null,
     issueBodyOut = null,
     runUrl = null,
@@ -768,7 +830,8 @@ export async function runLayer3Audit(options = {}) {
   } = options;
 
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
-  const tierCfg = resolveTierConfig(tiersData, tier, 'layer3');
+  const initialContractText = claudeMdText ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null);
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer3', { contractOverrides: initialContractText });
   const weekKey = isoWeekKey(now);
   const usageZero = { model: tierCfg.openai.model, input_tokens: 0, cached_tokens: 0, output_tokens: 0 };
 
@@ -844,6 +907,26 @@ export async function runLayer3Audit(options = {}) {
     token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '',
     dryRun,
     mockOpenIssues,
+    publishGate,
+    publishGateImpl,
+    publishGateArgs: {
+      tier,
+      repo,
+      workspace,
+      claudeMd: initialContractText ?? '',
+      openaiUsageOut: openaiGateUsageOut || null,
+      mockOpenaiJson: mockGateOpenaiJson,
+      env,
+      tiersData,
+      tiersPath,
+      callResponsesApiImpl,
+      fetchImpl,
+      readFileImpl,
+      lstatImpl,
+      realpathImpl,
+      writeFileImpl,
+      mkdirImpl,
+    },
     meta: {
       tier,
       model: usageRecord.model,
@@ -930,6 +1013,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       out: { type: 'string', default: '/tmp/ai-work/audit.json' },
       audit: { type: 'string', default: '/tmp/ai-work/audit.json' },
       'openai-usage-out': { type: 'string', default: '/tmp/ai-work/openai-usage.json' },
+      'openai-gate-usage-out': { type: 'string', default: '' },
+      'publish-gate': { type: 'boolean', default: false },
       'claude-prompt-out': { type: 'string', default: '/tmp/ai-work/claude-doc-prompt.md' },
       'issue-body-out': { type: 'string', default: '/tmp/ai-work/audit-issue.md' },
       'files-out': { type: 'string', default: '/tmp/ai-work/doc-files.txt' },
@@ -975,6 +1060,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     eventName: values['event-name'] ?? env.GITHUB_EVENT_NAME ?? 'workflow_dispatch',
     out: values.out,
     openaiUsageOut: values['openai-usage-out'],
+    openaiGateUsageOut: values['openai-gate-usage-out'] || null,
+    publishGate: values['publish-gate'] || !values['dry-run'],
     claudePromptOut: values['claude-prompt-out'],
     issueBodyOut: values['issue-body-out'],
     runUrl,

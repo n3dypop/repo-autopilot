@@ -109,7 +109,7 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.equal(job.get('if').value, "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'");
     const pub = keyed(dig(tree, 'jobs', 'verify-and-publish'));
     assert.equal(pub.get('runs-on').value, 'ubuntu-latest');
-    assert.equal(pub.get('timeout-minutes').value, '10');
+    assert.equal(pub.get('timeout-minutes').value, '20');
     assert.equal(pub.get('needs').value, 'generate-tests');
     assert.equal(pub.get('if').value, "always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')");
     const [genPart, publishPart] = yml.split(/\n {2}verify-and-publish:\n/);

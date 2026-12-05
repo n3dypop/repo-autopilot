@@ -11,6 +11,7 @@ import { readFile, appendFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { ALLOWED_MODELS, VALID_REASONING_EFFORTS, getDiffSectionPaths } from './openai-client.mjs';
 
 const CONFIG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'config');
 export const DEFAULT_PRICING_PATH = path.join(CONFIG_DIR, 'pricing.json');
@@ -44,6 +45,103 @@ export async function loadTiers(tiersPath = DEFAULT_TIERS_PATH) {
  */
 /** Caller-facing Layer 5 mode names (workflow `mode:` input) -> canonical tiers.json keys. */
 export const LAYER5_MODE_ALIASES = Object.freeze({ 'pm-ideation': 'pm', 'ux-friction': 'ux' });
+export const VALID_CLAUDE_MODELS = Object.freeze(['sonnet', 'opus']);
+export const VALID_IMPORTANCE_LEVELS = Object.freeze(['auto', 'standard', 'high', 'critical']);
+export const PUBLISH_GATE_FLOOR = Object.freeze({ model: 'gpt-6.2-astra', reasoningEffort: 'high' });
+
+const EFFORT_RANK = Object.freeze({ medium: 0, high: 1, xhigh: 2 });
+const OPEN_MODEL_RANK = Object.freeze({ 'gpt-6.2-sol': 0, 'gpt-6.2-astra': 1 });
+const CLAUDE_MODEL_RANK = Object.freeze({ sonnet: 0, opus: 1 });
+const IMPORTANCE_RANK = Object.freeze({ auto: 0, standard: 0, high: 1, critical: 2 });
+
+// Spend-safe importance boundary regex (matches `src/auth.ts`, `src/auth/jwt.ts`, `authentication.ts`; excludes `tokens.css` and `authors/`).
+const IMPORTANCE_BOUNDARY_RE = /(?:^|\/)(?:\.github\/(?:workflows|actions)\/|migrations\/|(?:auth(?:entication|orization|n|z)?|crypto|signing|signature|release-signing|selfupdate|updater|permissions|acl)(?:[._/-]|$))|\.(?:pem|key|pub|cer|crt|entitlements)$/i;
+
+function matchSimpleGlobWithParents(filePath, rawGlob) {
+  let g = String(rawGlob ?? '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+  if (!g) return false;
+  if (g.endsWith('/')) g = `${g}**`;
+  let reStr = '';
+  for (let i = 0; i < g.length; i++) {
+    if (g[i] === '*' && g[i + 1] === '*') {
+      const atSegStart = i === 0 || g[i - 1] === '/';
+      if (atSegStart && g[i + 2] === '/') { reStr += '(?:[^/]*/)*'; i += 2; }
+      else { reStr += '.*'; i += 1; }
+    } else if (g[i] === '*') reStr += '[^/]*';
+    else if (g[i] === '?') reStr += '[^/]';
+    else reStr += g[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  let re;
+  try { re = new RegExp(`^${reStr}$`, 'i'); } catch { return false; }
+  const p = String(filePath ?? '').replace(/^(?:\.\/|\/)+/, '');
+  if (re.test(p)) return true;
+  const segs = p.split('/');
+  for (let i = 1; i < segs.length; i++) if (re.test(segs.slice(0, i).join('/'))) return true;
+  return false;
+}
+
+function normalizeClaudeModelOverride(val) {
+  const s = String(val ?? '').trim().toLowerCase();
+  if (VALID_CLAUDE_MODELS.includes(s)) return s;
+  if (/^claude-opus(?:-|$)/.test(s)) return 'opus';
+  if (/^claude-sonnet(?:-|$)/.test(s)) return 'sonnet';
+  return null;
+}
+
+/**
+ * Parse flat model/importance overrides from trusted child `engineering.md` (```autopilot blocks).
+ * Child contracts may escalate drafting/importance, NEVER weaken `publish_gate`.
+ */
+export function parseModelOverridesFromContract(claudeMdText) {
+  const out = {
+    importance: null,
+    layerImportance: {},
+    claudeModel: null,
+    layerClaudeModel: {},
+    openaiModel: null,
+    openaiReasoningEffort: null,
+  };
+  if (typeof claudeMdText !== 'string' || !claudeMdText.trim()) return out;
+  const blocks = [...claudeMdText.replace(/\r\n?/g, '\n').matchAll(/```autopilot\s*\n([\s\S]*?)```/g)];
+  for (const m of blocks) {
+    for (const rawLine of m[1].split('\n')) {
+      const kv = rawLine.replace(/\s+#.*$/, '').match(/^\s*([A-Za-z_][\w]*)\s*:\s*([^\s#]+)\s*$/);
+      if (!kv) continue;
+      const key = kv[1].trim();
+      const val = kv[2].trim().replace(/^['"]|['"]$/g, '');
+      if (key === 'importance' && VALID_IMPORTANCE_LEVELS.includes(val)) out.importance = val;
+      else if (key.startsWith('importance_') && VALID_LAYERS.includes(key.slice('importance_'.length)) && VALID_IMPORTANCE_LEVELS.includes(val)) {
+        out.layerImportance[key.slice('importance_'.length)] = val;
+      } else if (key === 'claude_model') {
+        const norm = normalizeClaudeModelOverride(val);
+        if (norm) out.claudeModel = norm;
+      } else if (key.startsWith('claude_model_') && VALID_LAYERS.includes(key.slice('claude_model_'.length))) {
+        const norm = normalizeClaudeModelOverride(val);
+        if (norm) out.layerClaudeModel[key.slice('claude_model_'.length)] = norm;
+      } else if (key === 'openai_model' && ALLOWED_MODELS.includes(val)) out.openaiModel = val;
+      else if (key === 'openai_reasoning_effort' && VALID_REASONING_EFFORTS.includes(val)) out.openaiReasoningEffort = val;
+    }
+  }
+  return out;
+}
+
+/**
+ * Inspect all changed paths in a unified diff (before filtering/truncation) to classify importance.
+ * Returns `'high'` when trusted `security_critical_paths` or workflow/crypto/auth/updater boundaries are touched.
+ */
+export function detectDiffImportance(diffText, { criticalGlobs = [] } = {}) {
+  if (typeof diffText !== 'string' || !diffText) return 'standard';
+  const globs = Array.isArray(criticalGlobs) ? criticalGlobs.filter(Boolean) : [];
+  for (const sec of diffText.split(/^(?=diff --git )/m)) {
+    if (!sec.startsWith('diff --git ')) continue;
+    const paths = getDiffSectionPaths(sec);
+    for (const p of paths) {
+      if (IMPORTANCE_BOUNDARY_RE.test(p)) return 'high';
+      if (globs.some((g) => matchSimpleGlobWithParents(p, g))) return 'high';
+    }
+  }
+  return 'standard';
+}
 
 export function normalizeMode(mode) {
   if (typeof mode !== 'string' || !mode.trim()) return null;
@@ -54,6 +152,11 @@ export function normalizeMode(mode) {
 export function resolveTierConfig(tiersData, tierName, layerName, options = {}) {
   const deepAudit = options.deepAudit ?? false;
   const mode = normalizeMode(options.mode ?? null);
+  const phase = options.phase ?? 'default';
+  const rawOverrides = options.contractOverrides
+    ? (typeof options.contractOverrides === 'string' ? parseModelOverridesFromContract(options.contractOverrides) : options.contractOverrides)
+    : null;
+
   if (!isPlainObject(tiersData)) throw new TypeError('tiersData must be the parsed config/tiers.json object');
   const tier = Object.prototype.hasOwnProperty.call(tiersData, tierName) ? tiersData[tierName] : undefined;
   if (!isPlainObject(tier)) throw new Error(`Unknown repo tier "${tierName}" (expected one of ${Object.keys(tiersData).join(', ')})`);
@@ -61,18 +164,90 @@ export function resolveTierConfig(tiersData, tierName, layerName, options = {}) 
   const layer = tier.layers?.[layerName];
   if (!isPlainObject(layer)) throw new Error(`Tier "${tierName}" does not define layers.${layerName}`);
 
+  // Effective importance: strictly monotonic maximum across explicit/auto option and child contract.
+  // Child contracts may escalate importance (`standard -> high -> critical`), NEVER lower detected importance.
+  const contractImp = rawOverrides?.layerImportance?.[layerName] ?? rawOverrides?.importance ?? null;
+  let effectiveImportance = options.importance ?? 'standard';
+  if (contractImp && (IMPORTANCE_RANK[contractImp] ?? 0) > (IMPORTANCE_RANK[effectiveImportance] ?? 0)) {
+    effectiveImportance = contractImp;
+  }
+  const isCritical = deepAudit || effectiveImportance === 'critical';
+  const isHighImportance = isCritical || effectiveImportance === 'high';
+
   let schedule = layer.schedule ?? null;
   if (isPlainObject(schedule) && mode) schedule = schedule[mode] ?? null;
 
+  // Claude routing:
+  // - `deepAudit` / `critical` -> `claude.deep_audit`
+  // - `high` importance on bounded authoring layers (`layer2`, `layer4`, `layer5` prototype) -> `claude.high_importance` (falls back to `deep_audit`)
+  // - Contract `claude_model` may escalate (`sonnet -> opus`), NEVER downgrade an escalated (`opus`) profile.
   const claudeBase = tier.claude ?? {};
-  const claudeSrc = deepAudit && isPlainObject(claudeBase.deep_audit) ? { ...claudeBase, ...claudeBase.deep_audit } : claudeBase;
+  let claudeSrc = claudeBase;
+  if (isCritical && isPlainObject(claudeBase.deep_audit)) {
+    claudeSrc = { ...claudeBase, ...claudeBase.deep_audit };
+  } else if (isHighImportance && layerName !== 'layer1' && layerName !== 'layer3') {
+    const hiProfile = isPlainObject(claudeBase.high_importance) ? claudeBase.high_importance : claudeBase.deep_audit;
+    if (isPlainObject(hiProfile)) claudeSrc = { ...claudeBase, ...hiProfile };
+  }
+  const contractClaudeModel = rawOverrides?.layerClaudeModel?.[layerName] ?? rawOverrides?.claudeModel ?? null;
+  if (contractClaudeModel && VALID_CLAUDE_MODELS.includes(contractClaudeModel)) {
+    if ((CLAUDE_MODEL_RANK[contractClaudeModel] ?? -1) >= (CLAUDE_MODEL_RANK[claudeSrc.model] ?? 0)) {
+      const hiProfile = isPlainObject(claudeBase.high_importance) ? claudeBase.high_importance : claudeBase.deep_audit;
+      if (contractClaudeModel === 'opus' && isPlainObject(hiProfile) && claudeSrc.model !== 'opus') {
+        claudeSrc = { ...claudeBase, ...hiProfile, model: 'opus' };
+      } else {
+        claudeSrc = { ...claudeSrc, model: contractClaudeModel };
+      }
+    }
+  }
 
+  // OpenAI routing:
+  // 1. `publish_gate` phase -> enforces non-downgradable `gpt-6.2-astra` + `high` floor (`xhigh` if `deepAudit` uses `xhigh`)
+  // 2. `deepAudit` / `critical` -> `openai.deep_audit`
+  // 3. Layer-specific (`layer3_audit`, `layer5_pm`)
+  // 4. `high` importance -> `openai.publish_gate` (`gpt-6.2-astra` `high`)
+  // 5. Tier default + monotonic contract upgrade (never downgrades an escalated/specialized profile)
   const openaiBase = tier.openai ?? {};
   let openaiOverride = null;
-  if (deepAudit && isPlainObject(openaiBase.deep_audit)) openaiOverride = openaiBase.deep_audit;
-  else if (layerName === 'layer3' && isPlainObject(openaiBase.layer3_audit)) openaiOverride = openaiBase.layer3_audit;
-  else if (layerName === 'layer5' && mode === 'pm' && isPlainObject(openaiBase.layer5_pm)) openaiOverride = openaiBase.layer5_pm;
-  const openaiSrc = openaiOverride ? { ...openaiBase, ...openaiOverride } : openaiBase;
+  if (phase === 'publish_gate') {
+    const gateCfg = isPlainObject(openaiBase.publish_gate) ? openaiBase.publish_gate : { model: PUBLISH_GATE_FLOOR.model, reasoning_effort: PUBLISH_GATE_FLOOR.reasoningEffort };
+    if (isCritical && isPlainObject(openaiBase.deep_audit) && EFFORT_RANK[openaiBase.deep_audit.reasoning_effort] > EFFORT_RANK[gateCfg.reasoning_effort]) {
+      openaiOverride = { ...gateCfg, reasoning_effort: openaiBase.deep_audit.reasoning_effort };
+    } else {
+      openaiOverride = gateCfg;
+    }
+  } else if (isCritical && isPlainObject(openaiBase.deep_audit)) {
+    openaiOverride = openaiBase.deep_audit;
+  } else if (layerName === 'layer3' && isPlainObject(openaiBase.layer3_audit)) {
+    openaiOverride = openaiBase.layer3_audit;
+  } else if (layerName === 'layer5' && mode === 'pm' && isPlainObject(openaiBase.layer5_pm)) {
+    openaiOverride = openaiBase.layer5_pm;
+  } else if (isHighImportance) {
+    openaiOverride = isPlainObject(openaiBase.publish_gate)
+      ? openaiBase.publish_gate
+      : { model: PUBLISH_GATE_FLOOR.model, reasoning_effort: PUBLISH_GATE_FLOOR.reasoningEffort };
+  }
+  let openaiSrc = openaiOverride ? { ...openaiBase, ...openaiOverride } : { ...openaiBase };
+
+  if (rawOverrides?.openaiModel && ALLOWED_MODELS.includes(rawOverrides.openaiModel)) {
+    if ((OPEN_MODEL_RANK[rawOverrides.openaiModel] ?? -1) >= (OPEN_MODEL_RANK[openaiSrc.model] ?? 0)) {
+      openaiSrc.model = rawOverrides.openaiModel;
+    }
+  }
+  if (rawOverrides?.openaiReasoningEffort && VALID_REASONING_EFFORTS.includes(rawOverrides.openaiReasoningEffort)) {
+    if ((EFFORT_RANK[rawOverrides.openaiReasoningEffort] ?? -1) >= (EFFORT_RANK[openaiSrc.reasoning_effort] ?? 0)) {
+      openaiSrc.reasoning_effort = rawOverrides.openaiReasoningEffort;
+    }
+  }
+  if (phase === 'publish_gate') {
+    // Hard engine floor: never allow any tier or child contract to weaken `publish_gate` below `gpt-6.2-astra` (`high`).
+    if ((OPEN_MODEL_RANK[openaiSrc.model] ?? -1) < OPEN_MODEL_RANK[PUBLISH_GATE_FLOOR.model]) {
+      openaiSrc.model = PUBLISH_GATE_FLOOR.model;
+    }
+    if ((EFFORT_RANK[openaiSrc.reasoning_effort] ?? -1) < EFFORT_RANK[PUBLISH_GATE_FLOOR.reasoningEffort]) {
+      openaiSrc.reasoning_effort = PUBLISH_GATE_FLOOR.reasoningEffort;
+    }
+  }
 
   return {
     enabled: layer.enabled === true,

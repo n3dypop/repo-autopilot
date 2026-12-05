@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { callResponsesApi, budgetAndPrioritizeDiff, extractOutputText, extractUsage, truncateUtf8, usageRecordFromError } from './lib/openai-client.mjs';
-import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
+import { resolveTierConfig, loadTiers, detectDiffImportance } from './lib/cost-tracker.mjs';
 import { upsertIssueComment } from './lib/github-comment.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -405,6 +405,7 @@ export async function runLayer1Audit(options = {}) {
   const {
     tier,
     deepAudit = false,
+    autoEscalate = false,
     diffFile = null,
     diffText,
     claudeJsonPath = null,
@@ -439,10 +440,10 @@ export async function runLayer1Audit(options = {}) {
   } = options;
 
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
-  const tierCfg = resolveTierConfig(tiersData, tier, 'layer1', { deepAudit: !!deepAudit });
-  if (!tierCfg.enabled) {
+  const baseTierCfg = resolveTierConfig(tiersData, tier, 'layer1', { deepAudit: !!deepAudit });
+  if (!baseTierCfg.enabled) {
     logger.log?.(`layer1: disabled for tier ${tier}; skipping.`);
-    return { skipped: true, reason: `layer1 disabled for tier ${tier}`, tierConfig: tierCfg, criticalCount: 0, shouldFail: false };
+    return { skipped: true, reason: `layer1 disabled for tier ${tier}`, tierConfig: baseTierCfg, criticalCount: 0, shouldFail: false };
   }
 
   // 1. Child CLAUDE.md / engineering.md contract (optional) and Claude exploration report (optional).
@@ -471,6 +472,21 @@ export async function runLayer1Audit(options = {}) {
     }
   }
 
+  // 2. Risk-prioritized, fair per-file budgeted diff (60 KB max) + dynamic importance routing.
+  const rawDiff = diffText ?? (await readOptional(diffFile, readFileImpl));
+  if (rawDiff === null || rawDiff === undefined) throw new Error(`PR diff not found${diffFile ? `: ${diffFile}` : ''}`);
+  const criticalGlobs = extractSecurityCriticalGlobs(claudeMd);
+  const autoImp = autoEscalate ? detectDiffImportance(rawDiff, { criticalGlobs }) : 'standard';
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer1', {
+    deepAudit: !!deepAudit,
+    importance: autoImp,
+    autoImportance: !!autoEscalate,
+    contractOverrides: claudeMd,
+  });
+  if (autoEscalate && autoImp === 'high' && !deepAudit && tierCfg.openai.model !== baseTierCfg.openai.model) {
+    logger.log?.(`layer1: critical boundary touched in PR diff; escalated OpenAI audit to ${tierCfg.openai.model} (${tierCfg.openai.reasoningEffort}).`);
+  }
+
   const claudeSource = claudeRaw !== undefined ? claudeRaw : await readOptional(claudeJsonPath, readFileImpl);
   const claudeErrorSubtype = extractClaudeErrorSubtype(claudeSource ?? '', claudeOutcome);
   const claudeTelemetry = extractClaudeTelemetry(claudeSource ?? '');
@@ -484,11 +500,8 @@ export async function runLayer1Audit(options = {}) {
     );
   }
 
-  // 2. Risk-prioritized, fair per-file budgeted diff (60 KB max).
-  const rawDiff = diffText ?? (await readOptional(diffFile, readFileImpl));
-  if (rawDiff === null || rawDiff === undefined) throw new Error(`PR diff not found${diffFile ? `: ${diffFile}` : ''}`);
   const diff = budgetAndPrioritizeDiff(rawDiff, {
-    criticalGlobs: extractSecurityCriticalGlobs(claudeMd),
+    criticalGlobs,
   });
 
   // 3. OpenAI audit (mock > synthetic dry-run > live).
@@ -629,6 +642,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
     options: {
       tier: { type: 'string' },
       'deep-audit': { type: 'boolean', default: false },
+      'auto-escalate': { type: 'boolean', default: false },
       'diff-file': { type: 'string' },
       'claude-json': { type: 'string' },
       'claude-md': { type: 'string' },
@@ -651,6 +665,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
   const result = await runLayer1Audit({
     tier: values.tier,
     deepAudit: values['deep-audit'],
+    autoEscalate: values['auto-escalate'],
     diffFile: values['diff-file'],
     claudeJsonPath: values['claude-json'] ?? null,
     claudeMdPath: values['claude-md'] ?? null,

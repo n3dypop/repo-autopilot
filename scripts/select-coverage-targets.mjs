@@ -625,21 +625,23 @@ export async function selectCoverageTargets(options = {}) {
   if (!Number.isInteger(max) || max < 1 || max > 10) throw new Error(`max targets must be an integer between 1 and 10 (got ${JSON.stringify(maxTargets)})`);
 
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
-  const tierCfg = resolveTierConfig(tiersData, tier, 'layer2');
+  const baseTierCfg = resolveTierConfig(tiersData, tier, 'layer2');
   const emptySelection = (summary) => ({ selection_summary: summary, targets: [] });
-  const usageZero = { model: tierCfg.openai.model, input_tokens: 0, cached_tokens: 0, output_tokens: 0 };
+  let usageZero = { model: baseTierCfg.openai.model, input_tokens: 0, cached_tokens: 0, output_tokens: 0 };
 
-  if (!tierCfg.enabled) {
+  if (!baseTierCfg.enabled) {
     logger.log?.(`layer2: disabled for tier ${tier}; skipping.`);
     const selection = emptySelection(`Layer 2 disabled for tier ${tier}.`);
     await writeOut(out, `${JSON.stringify(selection, null, 2)}\n`, writeFileImpl, mkdirImpl);
-    return { skipped: true, reason: `layer2 disabled for tier ${tier}`, tierConfig: tierCfg, selection, candidates: [], usageRecord: usageZero };
+    return { skipped: true, reason: `layer2 disabled for tier ${tier}`, tierConfig: baseTierCfg, selection, candidates: [], usageRecord: usageZero };
   }
 
   let claudeMd;
   if (claudeMdInput !== undefined) claudeMd = claudeMdInput;
   else if (!claudeMdPath && workspaceRoot) claudeMd = (await readContractFile(workspaceRoot, 'claude', { readFileImpl })).content;
   else claudeMd = await readOptional(claudeMdPath, readFileImpl);
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer2', { contractOverrides: claudeMd ?? '' });
+  usageZero = { model: tierCfg.openai.model, input_tokens: 0, cached_tokens: 0, output_tokens: 0 };
   const childCfg = extractAutopilotConfigFromClaudeMd(claudeMd ?? '', { runtime });
   const testFileRegex = regexOverride || childCfg.test_file_regex;
 

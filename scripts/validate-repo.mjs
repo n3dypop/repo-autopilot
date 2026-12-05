@@ -713,7 +713,9 @@ export function validateTiers(tiers, pricing = {}) {
       if (typeof t.layers?.[layer]?.enabled !== 'boolean') errors.push(`${F}: ${id}.layers.${layer}.enabled must be boolean`);
     }
     checkClaude(t.claude, `${id}.claude`);
-    if (t.claude?.deep_audit !== undefined) checkClaude(t.claude.deep_audit, `${id}.claude.deep_audit`);
+    if (isPlainObject(t.claude)) {
+      for (const [k, v] of Object.entries(t.claude)) if (isPlainObject(v)) checkClaude(v, `${id}.claude.${k}`);
+    }
     checkOpenai(t.openai, `${id}.openai`);
     if (isPlainObject(t.openai)) {
       for (const [k, v] of Object.entries(t.openai)) if (isPlainObject(v)) checkOpenai(v, `${id}.openai.${k}`);
@@ -768,12 +770,14 @@ export const REQUIRED_RELEASE_FILES = Object.freeze([
   'prompts/layer5-ux-friction.md',
   'prompts/layer5-pm-ideation.md',
   'prompts/layer5-prototype.md',
+  'prompts/publish-gate.md',
   'schemas/layer1-claude-review.schema.json',
   'schemas/layer1-openai-audit.schema.json',
   'schemas/layer2-coverage-targets.schema.json',
   'schemas/layer3-weekly-audit.schema.json',
   'schemas/layer4-verify.schema.json',
   'schemas/layer5-product-proposals.schema.json',
+  'schemas/publish-gate.schema.json',
   'scripts/lib/openai-client.mjs',
   'scripts/lib/cost-tracker.mjs',
   'scripts/lib/coverage-parser.mjs',
@@ -782,6 +786,7 @@ export const REQUIRED_RELEASE_FILES = Object.freeze([
   'scripts/onboard-repo.mjs',
   'scripts/rollout-repo.mjs',
   'scripts/Invoke-AutopilotRollout.ps1',
+  'scripts/run-publish-gate.mjs',
   'scripts/run-layer1-audit.mjs',
   'scripts/select-coverage-targets.mjs',
   'scripts/check-coverage-gain.mjs',

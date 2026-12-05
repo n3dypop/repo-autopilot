@@ -116,7 +116,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       run: ${{ steps.guard.outputs.run }}
-      claude_model: ${{ steps.guard.outputs.claude_model }}
+      claude_model: ${{ steps.select.outputs.claude_model || steps.guard.outputs.claude_model }}
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}
@@ -410,6 +410,28 @@ jobs:
             --openai-usage-out /tmp/ai-work/openai-usage.json
           COUNT="$("${ENGINE_NODE:-node}" -e "console.log(JSON.parse(require('fs').readFileSync('/tmp/ai-work/targets.json','utf8')).targets.length)")"
           echo "target_count=${COUNT}" >> "$GITHUB_OUTPUT"
+          "${ENGINE_NODE:-node}" --input-type=module -e "
+            import { readFile } from 'node:fs/promises';
+            import { loadTiers, resolveTierConfig, detectDiffImportance } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
+            import { extractSecurityCriticalPaths, matchesGlob } from '/tmp/repo-autopilot/scripts/run-layer4-verify.mjs';
+            const md = await readFile('/tmp/ai-work/baseline-CLAUDE.md', 'utf8').catch(() => '');
+            const targets = JSON.parse(await readFile('/tmp/ai-work/targets.json', 'utf8')).targets ?? [];
+            const secGlobs = extractSecurityCriticalPaths(md);
+            const hasCriticalTarget = targets.some((t) => {
+              const p = String(t?.source_file ?? '');
+              if (!p) return false;
+              if (secGlobs.some((g) => matchesGlob(p, g))) return true;
+              return detectDiffImportance('diff --git a/' + p + ' b/' + p + '\n--- a/' + p + '\n+++ b/' + p + '\n@@ -1 +1 @@\n-x\n+y\n') === 'high';
+            });
+            const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer2', {
+              importance: hasCriticalTarget ? 'high' : 'standard',
+              autoImportance: hasCriticalTarget,
+              contractOverrides: md,
+            });
+            console.log('claude_model=' + cfg.claude.model);
+            console.log('claude_max_turns=' + cfg.claude.maxTurns);
+            console.log('claude_max_budget_usd=' + cfg.claude.maxBudgetUsd);
+          " >> "$GITHUB_OUTPUT"
           if [ "$COUNT" = "0" ]; then echo "::notice::No coverage targets selected; nothing to do tonight."; fi
 
       - name: Build Claude prompt
@@ -450,9 +472,9 @@ jobs:
         continue-on-error: true
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
-          CLAUDE_MAX_TURNS: ${{ steps.guard.outputs.claude_max_turns }}
-          CLAUDE_MAX_BUDGET_USD: ${{ steps.guard.outputs.claude_max_budget_usd }}
+          CLAUDE_MODEL: ${{ steps.select.outputs.claude_model || steps.guard.outputs.claude_model }}
+          CLAUDE_MAX_TURNS: ${{ steps.select.outputs.claude_max_turns || steps.guard.outputs.claude_max_turns }}
+          CLAUDE_MAX_BUDGET_USD: ${{ steps.select.outputs.claude_max_budget_usd || steps.guard.outputs.claude_max_budget_usd }}
           CLAUDE_ALLOWED_TOOLS: ${{ steps.cfg.outputs.claude_allowed_tools }}
           # Claude's Bash runs child test commands: workflow-command files are disabled for this step.
           GITHUB_ENV: /dev/null
@@ -627,7 +649,7 @@ jobs:
           GATES_PASSED: ${{ steps.gates.outputs.passed }}
           GUARD_RUN: ${{ steps.guard.outputs.run }}
           TARGET_COUNT: ${{ steps.select.outputs.target_count }}
-          CLAUDE_MODEL: ${{ steps.guard.outputs.claude_model }}
+          CLAUDE_MODEL: ${{ steps.select.outputs.claude_model || steps.guard.outputs.claude_model }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/ai-work/bundle
@@ -671,7 +693,7 @@ jobs:
       contents: write
       pull-requests: write
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       REPO_TIER: ${{ inputs.repo_tier }}
       RUNTIME: ${{ inputs.runtime }}
@@ -692,7 +714,7 @@ jobs:
         env:
           AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
           ENGINE_REPO: ${{ job.workflow_repository || format('{0}/repo-autopilot', github.repository_owner) }}
-          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || 'main' }}
+          ENGINE_REF: ${{ job.workflow_sha || 'main' }}
         run: |
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
@@ -751,6 +773,7 @@ jobs:
         id: verify
         env:
           TEST_FILE_REGEX: ${{ steps.cfg.outputs.test_file_regex }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -uo pipefail
           B=/tmp/ai-work/bundle
@@ -765,14 +788,28 @@ jobs:
             exit 0
           fi
           # Gate 1 (test files only) + Gate 4 (strict net coverage gain) + Gate 1 SHA-256 binding +
-          # lstat regular / non-executable / non-symlink check, all on this clean runner.
+          # lstat regular / non-executable / non-symlink check + Gate 5 (upper-tier semantic test audit).
           if node /tmp/repo-autopilot/scripts/check-coverage-gain.mjs --mode coverage-gain --runtime "$RUNTIME" --test-file-regex "$TEST_FILE_REGEX" \
             --workspace-root "$GITHUB_WORKSPACE" \
             --before "$B/coverage-before.json" --after "$B/coverage-after.json" \
             --targets "$B/targets.json" --pr-body-out /tmp/ai-work/layer2-pr-body.md \
             --manifest-in "$B/gate1-manifest.json" \
             --files-out /tmp/ai-work/touched-tests.txt; then
-            echo "passed=true" >> "$GITHUB_OUTPUT"
+            if node /tmp/repo-autopilot/scripts/run-publish-gate.mjs \
+              --kind tests \
+              --tier "$REPO_TIER" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --targets "$B/targets.json" \
+              --files /tmp/ai-work/touched-tests.txt \
+              --claude-md /tmp/ai-work/baseline-CLAUDE.md \
+              --pr-body /tmp/ai-work/layer2-pr-body.md \
+              --openai-usage-out /tmp/ai-work/openai-gate-usage.json \
+              --out /tmp/ai-work/publish-gate.json; then
+              echo "passed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::Layer 2 Gate 5 (upper-tier semantic test audit) rejected the candidate tests; no PR will be created."
+              echo "passed=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "::warning::Layer 2 Gate 4 (strict net coverage gain / Gate 1 hash binding / file type) failed; no PR will be created."
             echo "passed=false" >> "$GITHUB_OUTPUT"
@@ -843,6 +880,7 @@ jobs:
               --claude-model "${CLAUDE_MODEL:-sonnet}" \
               --claude-json /tmp/ai-work/bundle/claude-raw.json \
               --openai-usage-json /tmp/ai-work/bundle/openai-usage.json \
+              --openai-usage-json /tmp/ai-work/openai-gate-usage.json \
               || echo "::warning::cost tracker failed; see the summary above."
           elif [ "$GUARD_RUN" = "true" ]; then
             printf '### repo-autopilot Layer 2 — AI cost\n\nCost tracker unavailable (engine not fetched); cost not recorded.\n' >> "$GITHUB_STEP_SUMMARY"

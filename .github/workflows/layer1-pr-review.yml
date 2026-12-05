@@ -156,8 +156,18 @@ jobs:
           export DEEP_AUDIT
           echo "deep_audit=${DEEP_AUDIT}" >> "$GITHUB_OUTPUT"
           node --input-type=module -e "
-            import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
-            const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer1', { deepAudit: process.env.DEEP_AUDIT === 'true' });
+            import { readFile } from 'node:fs/promises';
+            import { loadTiers, resolveTierConfig, detectDiffImportance } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
+            import { extractSecurityCriticalGlobs } from '/tmp/repo-autopilot/scripts/run-layer1-audit.mjs';
+            const md = await readFile('/tmp/ai-work/baseline-CLAUDE.md', 'utf8').catch(() => '');
+            const diff = await readFile('/tmp/ai-work/pr.diff', 'utf8').catch(() => '');
+            const imp = detectDiffImportance(diff, { criticalGlobs: extractSecurityCriticalGlobs(md) });
+            const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer1', {
+              deepAudit: process.env.DEEP_AUDIT === 'true',
+              importance: imp,
+              autoImportance: true,
+              contractOverrides: md,
+            });
             console.log('enabled=' + cfg.enabled);
             console.log('claude_model=' + cfg.claude.model);
             console.log('claude_max_turns=' + cfg.claude.maxTurns);
@@ -224,6 +234,7 @@ jobs:
           CLAUDE_MD_PATH="/tmp/ai-work/baseline-CLAUDE.md"
           ARGS=(
             --tier "$REPO_TIER"
+            --auto-escalate
             --diff-file /tmp/ai-work/pr.diff
             --claude-json /tmp/ai-work/claude-raw.json
             --claude-md "$CLAUDE_MD_PATH"

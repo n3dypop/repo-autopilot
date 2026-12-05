@@ -78,7 +78,7 @@ describe('schema & workflow', () => {
     const perms = dig(tree, 'permissions');
     assert.deepEqual([...keyed(perms).keys()].sort(), ['contents', 'issues', 'pull-requests']);
     assert.match(yml, /group: layer3-weekly-\$\{\{ github\.repository \}\}\n\s+cancel-in-progress: false/);
-    assert.match(yml, /timeout-minutes: 30/);
+    assert.match(yml, /timeout-minutes: 45/);
     assert.match(yml, /if: github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_dispatch'/);
     assert.match(yml, /job\.workflow_repository \|\| format\('\{0\}\/repo-autopilot', github\.repository_owner\)/);
     assert.match(yml, /inputs\.autopilot_ref \|\| job\.workflow_sha \|\| 'main'/);

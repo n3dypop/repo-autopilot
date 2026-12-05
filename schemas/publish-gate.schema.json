@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "repo-autopilot Upper-Tier Publication Gate Verdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "approved",
+    "summary",
+    "items"
+  ],
+  "properties": {
+    "approved": {
+      "type": "boolean",
+      "description": "True when the candidate publication passes the upper-tier quality gate (all expected items verified for all-or-nothing PR gates; at least one item verified for item-filtered Issue/Discussion gates)."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise explanation of the publication quality decision."
+    },
+    "items": {
+      "type": "array",
+      "description": "One entry per evaluated file, finding fingerprint, or proposal ID.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "verdict",
+          "reason_code",
+          "evidence"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Exact identifier from the expected IDs list (repo-relative file path, finding fingerprint, or proposal ID)."
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "keep",
+              "reject"
+            ]
+          },
+          "reason_code": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "tautology",
+              "mock_only",
+              "weak_assertion",
+              "hallucinated_claim",
+              "speculative_or_unactionable",
+              "nondeterministic",
+              "scope_violation",
+              "insufficient_evidence"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Concrete citation from the provided diff/code/contract explaining why this item is kept (e.g., realistic production regression caught, or verified code reference) or rejected."
+          }
+        }
+      }
+    }
+  }
+}

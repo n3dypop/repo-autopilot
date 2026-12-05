@@ -112,7 +112,7 @@ describe('schema, prompts & workflow', () => {
     assert.deepEqual(perms(jobs.get('prepare-and-test')), { contents: 'read', issues: 'read', 'pull-requests': 'read' });
     assert.deepEqual(perms(jobs.get('verify-and-publish')), { contents: 'write', issues: 'write', 'pull-requests': 'write' });
     assert.equal(dig(jobs.get('prepare-and-test'), 'timeout-minutes').value, '25');
-    assert.equal(dig(jobs.get('verify-and-publish'), 'timeout-minutes').value, '15');
+    assert.equal(dig(jobs.get('verify-and-publish'), 'timeout-minutes').value, '20');
     assert.equal(dig(jobs.get('verify-and-publish'), 'needs').value, 'prepare-and-test');
     const [testPart, publishPart] = yml.split(/\n {2}verify-and-publish:\n/);
     assert.ok(publishPart, 'verify-and-publish job block not found');
@@ -267,7 +267,7 @@ describe('verdict & runLayer4Verify', () => {
     assert.equal(r.approved, true);
     assert.equal(call.schemaName, 'layer4_verify');
     assert.equal(call.schema.properties.approved.type, 'boolean');
-    assert.equal(call.model, 'gpt-6.2-sol');
+    assert.equal(call.model, 'gpt-6.2-astra');
     assert.ok(!('temperature' in call) && !('top_p' in call));
     assert.match(call.input, /untrusted/);
     assert.match(call.input, /return a \+ b/);

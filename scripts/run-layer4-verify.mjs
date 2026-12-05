@@ -778,13 +778,13 @@ export async function runPrepare(options = {}) {
     dryRun = false, priorFeedback: priorFeedbackInput,
   } = options;
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
-  const tierCfg = resolveTierConfig(tiersData, tier, 'layer4');
+  const baseTierCfg = resolveTierConfig(tiersData, tier, 'layer4');
   // PR runs pass the trusted base-branch CLAUDE.md (`claudeMdSource`) so an untrusted PR head
   // cannot weaken security_critical_paths or swap the test / install commands.
   const claudeMd = (claudeMdSource
     ? await readOptional(claudeMdSource, readFileImpl)
     : await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
-  const cfg =extractAutopilotConfigFromClaudeMd(claudeMd, { runtime });
+  const cfg = extractAutopilotConfigFromClaudeMd(claudeMd, { runtime });
   for (const [input, key] of [['typecheck_cmd', 'typecheck'], ['test_cmd', 'test']]) {
     const v = overrides[input];
     if (typeof v === 'string' && v.trim()) cfg[key] = v.trim();
@@ -801,7 +801,7 @@ export async function runPrepare(options = {}) {
   if (!trustedAuthor) {
     logger.warn?.(`::warning::layer4: issue author_association "${String(event?.issue?.author_association ?? '').slice(0, 40)}" is not OWNER/MEMBER/COLLABORATOR; skipping the AI fix.`);
   }
-  const run = tierCfg.enabled && trustedAuthor;
+  const run = baseTierCfg.enabled && trustedAuthor;
 
   await writeOut(claudeMdOut, claudeMd, writeFileImpl, mkdirImpl);
   await writeOut(problemOut, problem.text, writeFileImpl, mkdirImpl);
@@ -814,6 +814,15 @@ export async function runPrepare(options = {}) {
           token: env?.GH_TOKEN || env?.GITHUB_TOKEN || '',
           fetchImpl, apiBaseUrl, dryRun, logger,
         });
+  }
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer4', {
+    importance: priorFeedback ? 'high' : 'standard',
+    contractOverrides: claudeMd,
+  });
+  if (run) {
+    if (priorFeedback && tierCfg.claude.model !== baseTierCfg.claude.model) {
+      logger.log?.(`layer4: prior rejection detected on #${problem.number ?? '?'}; escalating fixer to ${tierCfg.claude.model}.`);
+    }
     const instructions = await readFileImpl(fixPromptPath, 'utf8');
     await writeOut(promptOut, buildClaudeFixPrompt({
       instructions, repo, tier, runtime: cfg.runtime, kind: problem.kind, number: problem.number, problem: problem.text,
@@ -897,15 +906,18 @@ export async function runLayer4Verify(options = {}) {
     logger = console,
   } = options;
 
+  // 1. Mechanical gate (baseline CLAUDE.md snapshot from before Claude ran) + upper-tier publish gate config.
+  const claudeMd = claudeMdInput ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null) ?? (await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
-  const tierCfg = resolveTierConfig(tiersData, tier, 'layer4');
+  const tierCfg = resolveTierConfig(tiersData, tier, 'layer4', {
+    phase: 'publish_gate',
+    contractOverrides: claudeMd,
+  });
   const model = tierCfg.openai.model;
   let usageRecord = { model, input_tokens: 0, cached_tokens: 0, output_tokens: 0 };
   // Always leave a usage file so the cost step has something to read.
   await writeOut(openaiUsageOut, `${JSON.stringify(usageRecord, null, 2)}\n`, writeFileImpl, mkdirImpl);
 
-  // 1. Mechanical gate (baseline CLAUDE.md snapshot from before Claude ran).
-  const claudeMd = claudeMdInput ?? (claudeMdPath ? await readOptional(claudeMdPath, readFileImpl) : null) ?? (await readWorkspaceContract(workspace, 'CLAUDE.md', readFileImpl)) ?? '';
   const securityPaths = extractSecurityCriticalPaths(claudeMd);
   // Fail closed when the change set cannot be enumerated: nothing is approved, but the
   // rejection is still reported on the Issue / PR.
