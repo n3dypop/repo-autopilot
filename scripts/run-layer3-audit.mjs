@@ -80,9 +80,13 @@ export const weeklyIssueMarker = (weekKey) => `<!-- ai-weekly-audit:${weekKey} -
  * The caller template fires Layer 3 weekly. Tiers whose layer3 schedule is `monthly` only run on the
  * first scheduled firing of each month (UTC day 1-7); manual `workflow_dispatch` always runs.
  */
-export function shouldRunForSchedule(schedule, { eventName = 'schedule', now = new Date() } = {}) {
+export function shouldRunForSchedule(schedule, { eventName = 'schedule', now = new Date(), eventSchedule = '' } = {}) {
   if (eventName !== 'schedule') return true;
-  if (schedule === 'monthly') return now.getUTCDate() <= 7;
+  if (schedule === 'monthly') {
+    const cronFields = String(eventSchedule ?? '').trim().split(/\s+/);
+    if (cronFields.length === 5 && cronFields[2] !== '*') return true;
+    return now.getUTCDate() <= 7;
+  }
   return true;
 }
 
@@ -843,7 +847,7 @@ export async function runLayer3Audit(options = {}) {
     return { skipped: true, reason, tierConfig: tierCfg, weekKey, audit, issue: { action: 'none', issueNumber: null, fresh: [], suppressed: [] }, usageRecord: usageZero };
   };
   if (!tierCfg.enabled) return skip(`layer3 disabled for tier ${tier}`);
-  if (!shouldRunForSchedule(tierCfg.schedule, { eventName, now })) return skip(`tier ${tier} layer3 schedule is ${tierCfg.schedule}; not due this week`);
+  if (!shouldRunForSchedule(tierCfg.schedule, { eventName, now, eventSchedule: env?.EVENT_SCHEDULE ?? '' })) return skip(`tier ${tier} layer3 schedule is ${tierCfg.schedule}; not due this week`);
 
   let ctx = null;
   if (contextInput === undefined) ctx = await buildAuditContext({ cwd: workspace, repo, tier, claudeMdPath, claudeMdText, execImpl, readFileImpl, lstatImpl, realpathImpl });

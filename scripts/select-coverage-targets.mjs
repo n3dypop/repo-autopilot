@@ -318,10 +318,16 @@ export const LAYER2_3X_WEEKLY_UTC_DAYS = Object.freeze([1, 3, 5]);
  * - `3x_weekly` runs only on UTC Mon/Wed/Fri for `schedule` events.
  * - Any other schedule string (unknown cadence) fails safe and does not run on `schedule`.
  */
-export function shouldRunLayer2ForSchedule(schedule, eventName, now = new Date()) {
+export function shouldRunLayer2ForSchedule(schedule, eventName, now = new Date(), eventSchedule = '') {
   if (eventName !== 'schedule') return true;
   if (schedule === 'daily' || schedule == null) return true;
-  if (schedule === '3x_weekly') return LAYER2_3X_WEEKLY_UTC_DAYS.includes(now.getUTCDay());
+  if (schedule === '3x_weekly') {
+    const cronFields = String(eventSchedule ?? '').trim().split(/\s+/);
+    if (cronFields.length === 5 && cronFields[4] !== '*' && /^[0-7,\-\/]+$/.test(cronFields[4])) {
+      return true;
+    }
+    return LAYER2_3X_WEEKLY_UTC_DAYS.includes(now.getUTCDay());
+  }
   return false;
 }
 

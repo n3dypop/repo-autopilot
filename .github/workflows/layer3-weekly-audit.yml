@@ -115,6 +115,8 @@ jobs:
 
       - name: Check tier enablement
         id: guard
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           node --input-type=module -e "
@@ -123,7 +125,7 @@ jobs:
             const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer3');
             let run = cfg.enabled;
             if (!cfg.enabled) console.error('::notice::Layer 3 is disabled for tier ' + process.env.REPO_TIER + '; skipping.');
-            else if (!shouldRunForSchedule(cfg.schedule, { eventName: process.env.GITHUB_EVENT_NAME })) {
+            else if (!shouldRunForSchedule(cfg.schedule, { eventName: process.env.GITHUB_EVENT_NAME, eventSchedule: process.env.EVENT_SCHEDULE })) {
               console.error('::notice::Layer 3 runs ' + cfg.schedule + ' for tier ' + process.env.REPO_TIER + '; not due this week.');
               run = false;
             }

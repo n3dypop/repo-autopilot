@@ -22,7 +22,8 @@ import {
   runPublishGate,
 } from '../scripts/run-publish-gate.mjs';
 import { runLayer1Audit } from '../scripts/run-layer1-audit.mjs';
-import { publishWeeklyAuditIssue } from '../scripts/run-layer3-audit.mjs';
+import { publishWeeklyAuditIssue, shouldRunForSchedule } from '../scripts/run-layer3-audit.mjs';
+import { shouldRunLayer2ForSchedule } from '../scripts/select-coverage-targets.mjs';
 import { runPrepare as runLayer4Prepare, runLayer4Verify } from '../scripts/run-layer4-verify.mjs';
 import { runPrepare as runLayer5Prepare, runLayer5Product } from '../scripts/run-layer5-product.mjs';
 
@@ -572,5 +573,13 @@ describe('REQ-041: Cross-layer integration (L1 auto-escalate, L3 Issue gate, L4/
       }),
       /OpenAI HTTP 503/,
     );
+
+    // 6. REQ-042: Friday 18:40 UTC cron delayed past midnight into Saturday 01:19 UTC still runs when cron specifies 1,3,5.
+    const satUtc = new Date('2026-12-05T01:19:11Z'); // Saturday (getUTCDay() === 6)
+    assert.equal(shouldRunLayer2ForSchedule('3x_weekly', 'schedule', satUtc, '40 18 * * 1,3,5'), true);
+    assert.equal(shouldRunLayer2ForSchedule('3x_weekly', 'schedule', satUtc, '0 18 * * *'), false);
+    const day8Utc = new Date('2026-12-08T00:30:00Z');
+    assert.equal(shouldRunForSchedule('monthly', { eventName: 'schedule', now: day8Utc, eventSchedule: '0 19 1-7 * 0' }), true);
+    assert.equal(shouldRunForSchedule('monthly', { eventName: 'schedule', now: day8Utc, eventSchedule: '0 19 * * 0' }), false);
   });
 });

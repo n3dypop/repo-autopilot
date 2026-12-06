@@ -196,6 +196,7 @@ jobs:
         id: guard
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           gh pr list --repo "$GITHUB_REPOSITORY" --state open --label "$NIGHTLY_LABEL" --limit 10 --json number,body,author,isDraft,headRefName > /tmp/ai-work/open-nightly-prs.json
@@ -207,7 +208,7 @@ jobs:
             const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer2');
             let run = cfg.enabled;
             if (!cfg.enabled) console.error('::notice::Layer 2 is disabled for tier ' + process.env.REPO_TIER + '; skipping.');
-            else if (!shouldRunLayer2ForSchedule(cfg.schedule, process.env.GITHUB_EVENT_NAME, new Date())) {
+            else if (!shouldRunLayer2ForSchedule(cfg.schedule, process.env.GITHUB_EVENT_NAME, new Date(), process.env.EVENT_SCHEDULE)) {
               console.error('::notice::Tier ' + process.env.REPO_TIER + ' Layer 2 cadence is ' + cfg.schedule + '; not due today (UTC); skipping.');
               run = false;
             }
