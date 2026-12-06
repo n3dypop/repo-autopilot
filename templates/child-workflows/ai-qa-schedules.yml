@@ -65,6 +65,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      issues: read
       pull-requests: write
     uses: YOUR_ORG_OR_USER/repo-autopilot/.github/workflows/layer2-nightly-tests.yml@main
     with:

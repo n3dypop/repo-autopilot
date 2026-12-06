@@ -250,6 +250,58 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
     };
   }
 
+  if (!forcedRuntime && !has('package.json') && !has('pyproject.toml') && !has('requirements.txt') && !has('setup.py') && !has('go.mod')) {
+    if (has('Cargo.toml')) {
+      const cargoToml = files['Cargo.toml'] ?? '';
+      const isWorkspace = /\[workspace\]/.test(cargoToml);
+      const hasCmake = has('CMakeLists.txt');
+      return {
+        runtime: 'node',
+        language: hasCmake ? 'C++ / Rust' : 'Rust',
+        framework: isWorkspace ? 'Cargo workspace' : 'Cargo crate',
+        package_manager: 'cargo',
+        version_key: 'node_version',
+        version_value: '22',
+        install: 'cargo fetch',
+        typecheck: 'cargo check --all-targets',
+        lint: 'cargo clippy --all-targets',
+        test: 'cargo test',
+        test_single: 'cargo test --test <file>',
+        test_coverage: 'node -e "require(\'fs\').writeFileSync(\'/tmp/ai-work/cov-out/lcov.info\',\'\')"',
+        coverage_output: '/tmp/ai-work/cov-out/lcov.info',
+        test_file_regex: '(^|/)(tests/.+\\.rs|.+_tests?\\.rs)$',
+        source_dirs: isWorkspace ? '`crates/*/src/` or workspace crates' : '`src/`',
+        test_dirs: '`tests/` and inline `#[cfg(test)]`',
+        security_critical_paths: ['**/migrations/**', '**/auth*', '**/selfupdate*', '**/update*', '**/*.pem', '.github/**', ...(has('AGENTS.md') ? ['AGENTS.md'] : [])],
+        has_agents_md: has('AGENTS.md'),
+        oneLiner,
+      };
+    }
+    if (has('CMakeLists.txt')) {
+      return {
+        runtime: 'node',
+        language: 'C++',
+        framework: 'CMake',
+        package_manager: 'none',
+        version_key: 'node_version',
+        version_value: '22',
+        install: 'none',
+        typecheck: 'cmake -B /tmp/ai-work/cmake-build',
+        lint: 'none',
+        test: 'ctest --test-dir /tmp/ai-work/cmake-build --output-on-failure',
+        test_single: 'ctest --test-dir /tmp/ai-work/cmake-build -R <file>',
+        test_coverage: 'node -e "require(\'fs\').writeFileSync(\'/tmp/ai-work/cov-out/lcov.info\',\'\')"',
+        coverage_output: '/tmp/ai-work/cov-out/lcov.info',
+        test_file_regex: '(^|/)(tests?/.+\\.(cpp|cc|cxx|h|hpp)|.+_test\\.(cpp|cc|cxx))$',
+        source_dirs: '`src/`, `include/`',
+        test_dirs: '`tests/`',
+        security_critical_paths: ['**/auth*', '**/*.pem', '.github/**', ...(has('AGENTS.md') ? ['AGENTS.md'] : [])],
+        has_agents_md: has('AGENTS.md'),
+        oneLiner,
+      };
+    }
+  }
+
   // Node.js / TypeScript
   const pkg = parseJsonSafe(files['package.json']) ?? {};
   const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
@@ -784,6 +836,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      issues: read
       pull-requests: write
     uses: ${usesOf('layer2-nightly-tests.yml')}
     with:
@@ -882,6 +935,7 @@ const MANIFEST_CANDIDATES = Object.freeze([
   '.golangci.yml',
   '.golangci.yaml',
   'Cargo.toml',
+  'CMakeLists.txt',
   'Package.swift',
   'release-signing.pub.pem',
   'README.md',

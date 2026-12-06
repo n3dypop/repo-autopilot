@@ -116,18 +116,32 @@ jobs:
       - name: Check tier enablement
         id: guard
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           node --input-type=module -e "
             import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
             import { shouldRunForSchedule } from '/tmp/repo-autopilot/scripts/run-layer3-audit.mjs';
+            import { checkScheduledBacklog } from '/tmp/repo-autopilot/scripts/lib/backlog-guard.mjs';
             const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer3');
             let run = cfg.enabled;
             if (!cfg.enabled) console.error('::notice::Layer 3 is disabled for tier ' + process.env.REPO_TIER + '; skipping.');
             else if (!shouldRunForSchedule(cfg.schedule, { eventName: process.env.GITHUB_EVENT_NAME, eventSchedule: process.env.EVENT_SCHEDULE })) {
               console.error('::notice::Layer 3 runs ' + cfg.schedule + ' for tier ' + process.env.REPO_TIER + '; not due this week.');
               run = false;
+            }
+            else {
+              const bg = await checkScheduledBacklog({
+                repo: process.env.GITHUB_REPOSITORY,
+                layer: 'layer3',
+                eventName: process.env.GITHUB_EVENT_NAME,
+                token: process.env.GH_TOKEN,
+              });
+              if (bg.skip) {
+                console.error('::notice::Skipping scheduled Layer 3 run — ' + bg.reason);
+                run = false;
+              }
             }
             console.log('run=' + run);
             console.log('claude_model=' + cfg.claude.model);

@@ -32,7 +32,7 @@ param(
   [ValidateSet('S', 'A', 'B')]
   [string]$Tier = 'A',
 
-  [ValidateSet('setup', 'merge', 'verify', 'activate', 'protect-only', 'full')]
+  [ValidateSet('setup', 'merge', 'verify', 'activate', 'protect-only', 'secrets-only', 'full')]
   [string]$Phase = 'full',
 
   [ValidateSet('', 'node', 'python', 'go')]
@@ -129,6 +129,11 @@ if (-not $DryRun -and -not $SkipSecretPrompt -and $Phase -notin @('protect-only'
       $plain = $null
     }
   }
+}
+
+if ($Phase -eq 'secrets-only') {
+  Write-Host "[secrets] Completed secret registration across $($RepoList.Count) repository(ies)." -ForegroundColor Green
+  exit 0
 }
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path

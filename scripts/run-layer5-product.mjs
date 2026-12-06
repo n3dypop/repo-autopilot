@@ -18,6 +18,7 @@ import { parseArgs, promisify } from 'node:util';
 import { callResponsesApi, extractOutputText, extractUsage, sanitizeAndTruncateDiff, truncateUtf8, usageRecordFromError } from './lib/openai-client.mjs';
 import { resolveTierConfig, loadTiers } from './lib/cost-tracker.mjs';
 import { upsertIssueComment, buildMarkedComment, DEFAULT_API_BASE_URL } from './lib/github-comment.mjs';
+import { checkScheduledBacklog } from './lib/backlog-guard.mjs';
 import { sanitizeText } from './run-layer1-audit.mjs';
 import { parseAutopilotBlocks, extractAutopilotConfigFromClaudeMd, buildClaudeAllowedTools, CHILD_CMD_WRAPPER_NOTE } from './select-coverage-targets.mjs';
 import {
@@ -1107,7 +1108,7 @@ export async function runPrepare(options = {}) {
     readFileImpl = readFile, writeFileImpl = writeFile, mkdirImpl = mkdir, logger = console,
     focus: focusInput = '', memoryOut = null, collectMemory = false, env = process.env,
     fetchImpl = globalThis.fetch, apiBaseUrl = DEFAULT_API_BASE_URL, graphqlUrl = DEFAULT_GRAPHQL_URL, execImpl = defaultExec, dryRun = false,
-    priorFeedback: priorFeedbackInput,
+    priorFeedback: priorFeedbackInput, checkBacklogImpl = null,
   } = options;
   assertMode(mode);
   const tiersData = tiersInput ?? (await loadTiers(tiersPath));
@@ -1155,7 +1156,26 @@ export async function runPrepare(options = {}) {
       logger.warn?.(`::warning::layer5: ${focusCheck.reason}; skipping ideation run before any AI call.`);
     }
   }
-  const run = baseTierCfg.enabled && cadenceDue && !!productMd.trim() && trustedAuthor && !focusSkipReason;
+  let backlogSkipReason = null;
+  let run = baseTierCfg.enabled && cadenceDue && !!productMd.trim() && trustedAuthor && !focusSkipReason;
+  const effectiveToken = env?.GH_TOKEN || env?.GITHUB_TOKEN || '';
+  if (run && mode !== 'prototype' && eventName === 'schedule' && !dryRun && (checkBacklogImpl || effectiveToken)) {
+    const bgFn = checkBacklogImpl ?? checkScheduledBacklog;
+    const bg = await bgFn({
+      repo,
+      layer: 'layer5',
+      eventName,
+      token: effectiveToken,
+      fetchImpl,
+      graphqlUrl,
+      logger,
+    });
+    if (bg?.skip) {
+      backlogSkipReason = bg.reason;
+      run = false;
+      logger.log?.(`::notice::Skipping scheduled Layer 5 (${mode}) run — ${bg.reason}`);
+    }
+  }
 
   await writeOut(claudeMdOut, claudeMd, writeFileImpl, mkdirImpl);
   await writeOut(productMdOut, productMd, writeFileImpl, mkdirImpl);
@@ -1199,6 +1219,7 @@ export async function runPrepare(options = {}) {
     focus: effectiveFocus.focus || null,
     focusSource: effectiveFocus.source,
     focusSkipReason,
+    backlogSkipReason,
     memory,
     priorFeedback,
     tierConfig: tierCfg,

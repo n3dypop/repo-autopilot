@@ -101,7 +101,7 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.equal(conc.get('cancel-in-progress').value, 'false');
     assert.deepEqual([...keyed(dig(tree, 'jobs')).keys()], ['generate-tests', 'verify-and-publish']);
     const perms = (id) => Object.fromEntries([...keyed(dig(tree, 'jobs', id, 'permissions')).entries()].map(([k, v]) => [k, v.value]));
-    assert.deepEqual(perms('generate-tests'), { contents: 'read', 'pull-requests': 'read' });
+    assert.deepEqual(perms('generate-tests'), { contents: 'read', issues: 'read', 'pull-requests': 'read' });
     assert.deepEqual(perms('verify-and-publish'), { contents: 'write', 'pull-requests': 'write' });
     const job = keyed(dig(tree, 'jobs', 'generate-tests'));
     assert.equal(job.get('runs-on').value, 'ubuntu-latest');

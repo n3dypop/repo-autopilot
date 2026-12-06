@@ -111,6 +111,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
+      issues: read
       pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -205,6 +206,7 @@ jobs:
           node --input-type=module -e "
             import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
             import { shouldSkipForOpenNightlyPrs, shouldRunLayer2ForSchedule, OPEN_PR_LIMIT } from '/tmp/repo-autopilot/scripts/select-coverage-targets.mjs';
+            import { checkScheduledBacklog } from '/tmp/repo-autopilot/scripts/lib/backlog-guard.mjs';
             const cfg = resolveTierConfig(await loadTiers(), process.env.REPO_TIER, 'layer2');
             let run = cfg.enabled;
             if (!cfg.enabled) console.error('::notice::Layer 2 is disabled for tier ' + process.env.REPO_TIER + '; skipping.');
@@ -215,6 +217,18 @@ jobs:
             else if (shouldSkipForOpenNightlyPrs(process.env.OPEN_PRS, OPEN_PR_LIMIT)) {
               console.error('::notice::' + process.env.OPEN_PRS + ' open ai-nightly-tests PR(s) (limit ' + OPEN_PR_LIMIT + '); skipping.');
               run = false;
+            }
+            else {
+              const bg = await checkScheduledBacklog({
+                repo: process.env.GITHUB_REPOSITORY,
+                layer: 'layer2',
+                eventName: process.env.GITHUB_EVENT_NAME,
+                token: process.env.GH_TOKEN,
+              });
+              if (bg.skip) {
+                console.error('::notice::Skipping scheduled Layer 2 run — ' + bg.reason);
+                run = false;
+              }
             }
             console.log('run=' + run);
             console.log('claude_model=' + cfg.claude.model);

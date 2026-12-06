@@ -25,7 +25,7 @@ import {
 export const VALID_PHASES = Object.freeze(['setup', 'merge', 'verify', 'activate', 'protect-only', 'full']);
 export const VALID_VERIFY_LAYERS = Object.freeze(['auto', 'nightly-tests', 'ux-friction', 'pm-ideation', 'weekly-audit']);
 
-function defaultExec(cmd, args, { cwd, input, maxBuffer = 16 * 1024 * 1024 } = {}) {
+function spawnOnce(cmd, args, { cwd, input, maxBuffer = 16 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const outChunks = [];
@@ -54,6 +54,20 @@ function defaultExec(cmd, args, { cwd, input, maxBuffer = 16 * 1024 * 1024 } = {
     if (input !== undefined && input !== null) child.stdin.end(input);
     else child.stdin.end();
   });
+}
+
+async function defaultExec(cmd, args, opts = {}) {
+  const maxAttempts = cmd === 'gh' ? 3 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await spawnOnce(cmd, args, opts);
+    } catch (err) {
+      const msg = String(err?.stderr || err?.message || '');
+      const transient = /Something went wrong while executing your query|HTTP 50[234]|Bad Gateway|Service Unavailable/i.test(msg);
+      if (!transient || attempt >= maxAttempts) throw err;
+      await defaultSleep(1500 * attempt);
+    }
+  }
 }
 
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
