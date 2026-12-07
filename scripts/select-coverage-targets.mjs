@@ -261,7 +261,7 @@ export function buildClaudeAllowedTools(cfg, { useWrapper = true } = {}) {
     if (!tools.includes(rule)) tools.push(rule);
   };
   if (cfg.test_single) {
-    const prefix = cfg.test_single.split(/\{file\}|<file>|\{dir\}|\{files\}/)[0].trim();
+    const prefix = cfg.test_single.split(/\{file\}|<file>|\{dir\}|\{files\}|\{stem\}/)[0].trim();
     if (prefix) add(`${prefix} *`);
   }
   if (cfg.test) { add(cfg.test); add(`${cfg.test} *`); }
@@ -347,7 +347,7 @@ export function parseChurnLog(text) {
 }
 
 const SOURCE_EXT = Object.freeze({
-  node: /\.(?:[cm]?[jt]sx?|vue|svelte)$/,
+  node: /\.(?:[cm]?[jt]sx?|vue|svelte|rs)$/,
   python: /\.py$/,
   go: /\.go$/,
 });
@@ -407,13 +407,23 @@ export function proposeTestFile(sourceFile, runtime, testFileRegex) {
   const join = (...p) => path.posix.join(...p);
   const nodeOptions = () => {
     const parentBase = dir !== '.' ? path.posix.basename(dir) : '';
-    const flatStem = /^(index|main|mod)$/i.test(stem) && parentBase ? `${parentBase}-${stem}` : stem;
+    const flatStem = /^(index|main|mod|lib)$/i.test(stem) && parentBase ? `${parentBase}_${stem}` : stem;
+    if (ext === '.rs') {
+      const rustFlat = flatStem.replace(/[^A-Za-z0-9_]/g, '_');
+      const rustStem = stem.replace(/[^A-Za-z0-9_]/g, '_');
+      return [
+        join('tests', `${rustFlat}_test.rs`),
+        join('tests', `${rustStem}_test.rs`),
+        join('tests', `${rustFlat}.rs`),
+      ];
+    }
+    const jsFlatStem = /^(index|main|mod)$/i.test(stem) && parentBase ? `${parentBase}-${stem}` : stem;
     const opts = [
       join(dir, `${stem}.test${ext}`),
       join('tests', dir === '.' ? '' : dir.replace(/^src(\/|$)/, ''), `${stem}.test${ext}`),
-      join('tests', `${flatStem}.test${ext}`),
+      join('tests', `${jsFlatStem}.test${ext}`),
       join('tests', `${stem}.test${ext}`),
-      join('test', `${flatStem}.test${ext}`),
+      join('test', `${jsFlatStem}.test${ext}`),
       join('test', `${stem}.test${ext}`),
       join(dir, `${stem}.spec${ext}`),
     ];

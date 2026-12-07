@@ -153,7 +153,8 @@ export const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
 /**
  * Expand a single-test command template for one file. Supports `{file}`, `<file>`, `{dir}`
- * (`.`-relative package dir, for `go test ./{dir}`), and `{files}` (all files at once).
+ * (`.`-relative package dir, for `go test ./{dir}`), `{stem}` (basename without extension,
+ * for `cargo test --test {stem}`), and `{files}` (all files at once).
  * Without a placeholder the quoted file is appended.
  */
 export function expandTestCommand(template, files) {
@@ -167,10 +168,16 @@ export function expandTestCommand(template, files) {
   }
   return list.map((f) => {
     const dir = path.posix.dirname(f);
-    if (/\{file\}|<file>|\{dir\}/.test(tpl)) {
+    const stem = path.posix.basename(f, path.posix.extname(f));
+    if (/\{file\}|<file>|\{dir\}|\{stem\}/.test(tpl)) {
       const qf = shellQuote(f);
       const qd = shellQuote(dir === '.' ? '' : dir);
-      return tpl.replaceAll('{file}', () => qf).replaceAll('<file>', () => qf).replaceAll('{dir}', () => qd);
+      const qs = shellQuote(stem);
+      return tpl
+        .replaceAll('{file}', () => qf)
+        .replaceAll('<file>', () => qf)
+        .replaceAll('{dir}', () => qd)
+        .replaceAll('{stem}', () => qs);
     }
     return `${tpl} ${shellQuote(f)}`;
   });

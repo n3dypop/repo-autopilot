@@ -178,8 +178,18 @@ jobs:
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
           IN_TEST_CMD: ${{ inputs.test_cmd }}
           IN_NODE_VERSION: ${{ inputs.node_version }}
+          HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "${HAS_OPENAI_KEY:-false}" != "true" ] || [ "${HAS_ANTHROPIC_KEY:-false}" != "true" ]; then
+            echo "::warning::Required API secret(s) (OPENAI_API_KEY / ANTHROPIC_API_KEY) are not configured; skipping Layer 5 prototype."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase prepare \
             --mode prototype \
             --tier "$REPO_TIER" \
@@ -422,8 +432,18 @@ jobs:
         env:
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
           IN_TEST_CMD: ${{ inputs.test_cmd }}
+          HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "${HAS_OPENAI_KEY:-false}" != "true" ] || [ "${HAS_ANTHROPIC_KEY:-false}" != "true" ]; then
+            echo "::warning::Required API secret(s) (OPENAI_API_KEY / ANTHROPIC_API_KEY) are not configured; skipping Layer 5 prototype verification."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           node /tmp/repo-autopilot/scripts/run-layer5-product.mjs --phase prepare \
             --mode prototype \
             --tier "$REPO_TIER" \

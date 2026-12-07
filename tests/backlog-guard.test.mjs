@@ -153,4 +153,86 @@ describe('REQ-043: Unresponded PR / Issue / Discussion backlog guard', () => {
     }, { repoName: 'acme/cableloom' });
     assert.equal(cppRust.language, 'C++ / Rust');
   });
+
+  test('REQ-044: Rust cargo-llvm-cov + {stem}, uv without pytest, stdlib Python vault, Markdown skills, vp monorepo, and Layer 2-5 secret guards', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const pathMod = (await import('node:path')).default;
+    const { fileURLToPath } = await import('node:url');
+    const root = pathMod.resolve(pathMod.dirname(fileURLToPath(import.meta.url)), '..');
+    const { expandTestCommand } = await import('../scripts/check-coverage-gain.mjs');
+    const {
+      isProductionSource,
+      proposeTestFile,
+      resolveChildConfig,
+      buildClaudeAllowedTools,
+    } = await import('../scripts/select-coverage-targets.mjs');
+    const { renderEngineeringContract } = await import('../scripts/onboard-repo.mjs');
+
+    // 1. Rust crate (lib + bin vs binary-only) + {stem} expansion + .rs LCOV candidate
+    assert.deepEqual(expandTestCommand('cargo test --test {stem}', ['tests/bootcfg_test.rs']), ["cargo test --test 'bootcfg_test'"]);
+    const rustBinOnly = detectRepoStack({
+      files: { 'Cargo.toml': '[package]\nname = "casebmc-server"\nversion = "1.0.0"\n' },
+      paths: ['Cargo.toml', 'src/main.rs', 'src/cli.rs'],
+    }, { repoName: 'acme/casebmc-server' });
+    assert.equal(rustBinOnly.test_coverage, 'cargo llvm-cov --lcov --output-path /tmp/ai-work/cov-out/lcov.info');
+    assert.equal(rustBinOnly.test_single, 'cargo test --test {stem}');
+    assert.equal(rustBinOnly.test_file_regex, '^tests/[A-Za-z0-9_-]+\\.rs$');
+    assert.equal(isProductionSource('src/cli.rs', 'node', rustBinOnly.test_file_regex), true);
+    assert.equal(proposeTestFile('src/cli.rs', 'node', rustBinOnly.test_file_regex), 'tests/cli_test.rs');
+    const rustEng = renderEngineeringContract(rustBinOnly, { repo: 'acme/casebmc-server' });
+    assert.match(rustEng, /CARGO_BIN_EXE_casebmc-server/);
+    const rustCfg = resolveChildConfig(rustEng, 'node');
+    assert.match(buildClaudeAllowedTools(rustCfg), /cargo test --test \*/);
+
+    // 2. Python uv without pytest in pyproject.toml (CodexPulse shape)
+    const uvNoPytest = detectRepoStack({
+      files: { 'pyproject.toml': '[project]\nname = "codex-pulse"\nrequires-python = ">=3.13,<3.15"\ndependencies = ["discord.py>=2.6,<3"]\n', '.python-version': '3.14\n' },
+      paths: ['pyproject.toml', '.python-version', 'uv.lock', 'src', 'src/codex_pulse/cli.py'],
+    }, { repoName: 'acme/CodexPulse' });
+    assert.equal(uvNoPytest.test, 'uv run --with pytest pytest');
+    assert.equal(uvNoPytest.coverage_output, '/tmp/ai-work/cov-out/coverage.json');
+    assert.match(uvNoPytest.test_coverage, /--with pytest --with coverage/);
+    const uvCfg = resolveChildConfig(renderEngineeringContract(uvNoPytest, { repo: 'acme/CodexPulse' }), 'python');
+    assert.equal(uvCfg.coverage_output, '/tmp/ai-work/cov-out/coverage.json');
+
+    // 3. Stdlib Python Vault without pyproject.toml (ToolkitDevelopment-Vault shape)
+    const pyVault = detectRepoStack({
+      files: { 'README.md': '# Vault\nEngineering guides and patterns.\n', 'AGENTS.md': '# Rules\n' },
+      paths: ['README.md', 'AGENTS.md', 'guides/doc.md', 'scripts/check-vault.py', 'scripts/test_vault.py'],
+    }, { repoName: 'acme/ToolkitDevelopment-Vault' });
+    assert.equal(pyVault.runtime, 'python');
+    assert.equal(pyVault.install, 'none');
+    assert.equal(pyVault.typecheck, 'python scripts/check-vault.py');
+    assert.match(pyVault.test, /python -m unittest discover -s scripts/);
+
+    // 4. Markdown / Agent Skills repository without executable code (agent-conbination-skills shape)
+    const mdSkills = detectRepoStack({
+      files: { 'README.md': '# Agent Skills\nReusable orchestration skills.\n' },
+      paths: ['README.md', 'LICENSE', 'skills/agent-conbination/SKILL.md'],
+    }, { repoName: 'acme/agent-conbination-skills' });
+    assert.equal(mdSkills.language, 'Markdown');
+    assert.equal(mdSkills.package_manager, 'none');
+    assert.equal(mdSkills.install, 'none');
+
+    // 5. vite-plus (vp) monorepo with engines.node > 24 (t3code-forked shape)
+    const vpMono = detectRepoStack({
+      files: {
+        'package.json': JSON.stringify({
+          packageManager: 'pnpm@12.14.0',
+          engines: { node: '26.13.1' },
+          devDependencies: { 'vite-plus': 'catalog:', '@types/node': 'catalog:' },
+          scripts: { typecheck: 'vp run -r typecheck', lint: 'vp lint', test: 'vp run -r test' },
+        }),
+      },
+      paths: ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'packages/core/tsconfig.json'],
+    }, { repoName: 'acme/t3code-forked' });
+    assert.equal(vpMono.version_value, '24');
+    assert.equal(vpMono.test_single, 'pnpm exec vp test <file>');
+
+    // 6. Layer 2–5 empty-secret skip guards
+    for (const wf of ['layer2-nightly-tests.yml', 'layer3-weekly-audit.yml', 'layer4-label-fix.yml', 'layer5-product-evolve.yml', 'layer5-prototype.yml']) {
+      const yml = await readFile(pathMod.join(root, '.github', 'workflows', wf), 'utf8');
+      assert.match(yml, /HAS_OPENAI_KEY:\s*\$\{\{\s*secrets\.OPENAI_API_KEY != ''\s*\}\}/, `${wf} must guard missing OPENAI_API_KEY`);
+    }
+  });
 });

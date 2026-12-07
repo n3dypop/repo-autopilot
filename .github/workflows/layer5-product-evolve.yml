@@ -125,8 +125,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
           LAYER5_FOCUS: ${{ inputs.focus }}
+          HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "${HAS_OPENAI_KEY:-false}" != "true" ]; then
+            echo "::warning::OPENAI_API_KEY is not configured; skipping Layer 5 run."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           node /tmp/repo-autopilot/scripts/fetch-autopilot-config.mjs \
             --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
             --product-out /tmp/ai-work/baseline-PRODUCT.md
@@ -159,6 +168,10 @@ jobs:
           CLAUDE_MAX_BUDGET_USD: ${{ steps.cfg.outputs.claude_max_budget_usd }}
         run: |
           set -euo pipefail
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "::warning::ANTHROPIC_API_KEY is not configured; skipping Claude explorer phase."
+            exit 0
+          fi
           # Strictly read-only: no Edit/Write, only `git diff` / `git log` Bash, no /tmp access, no extra dirs.
           claude -p \
             --permission-mode dontAsk \

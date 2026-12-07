@@ -118,8 +118,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
+          HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "${HAS_OPENAI_KEY:-false}" != "true" ]; then
+            echo "::warning::OPENAI_API_KEY is not configured; skipping Layer 3 audit."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+              echo "claude_max_turns=10"
+              echo "claude_max_budget_usd=0.3"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           node --input-type=module -e "
             import { loadTiers, resolveTierConfig } from '/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs';
             import { shouldRunForSchedule } from '/tmp/repo-autopilot/scripts/run-layer3-audit.mjs';
@@ -207,6 +218,10 @@ jobs:
           CLAUDE_MAX_BUDGET_USD: ${{ steps.audit.outputs.claude_max_budget_usd || steps.guard.outputs.claude_max_budget_usd }}
         run: |
           set -euo pipefail
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "::warning::ANTHROPIC_API_KEY is not configured; skipping Layer 3 documentation sync."
+            exit 0
+          fi
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
           # No Bash and no extra directories: Claude cannot run git or touch /tmp/ai-work.
           # Edit/Write are scoped to documentation paths; /tmp (engine + scratch) is explicitly denied.

@@ -187,8 +187,18 @@ jobs:
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
           IN_TEST_CMD: ${{ inputs.test_cmd }}
           IN_NODE_VERSION: ${{ inputs.node_version }}
+          HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "${HAS_OPENAI_KEY:-false}" != "true" ] || [ "${HAS_ANTHROPIC_KEY:-false}" != "true" ]; then
+            echo "::warning::Required API secret(s) (OPENAI_API_KEY / ANTHROPIC_API_KEY) are not configured; skipping Layer 4 fix."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Snapshots the trusted CLAUDE.md to /tmp/ai-work BEFORE Claude runs: the gate uses this
           # baseline, so neither Claude nor an untrusted PR head can weaken security_critical_paths.
           node /tmp/repo-autopilot/scripts/run-layer4-verify.mjs --phase prepare \
@@ -441,8 +451,18 @@ jobs:
         env:
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
           IN_TEST_CMD: ${{ inputs.test_cmd }}
+          HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "${HAS_OPENAI_KEY:-false}" != "true" ] || [ "${HAS_ANTHROPIC_KEY:-false}" != "true" ]; then
+            echo "::warning::Required API secret(s) (OPENAI_API_KEY / ANTHROPIC_API_KEY) are not configured; skipping Layer 4 verification."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           node /tmp/repo-autopilot/scripts/run-layer4-verify.mjs --phase prepare \
             --claude-md-source /tmp/ai-work/baseline-CLAUDE.md \
             --tier "$REPO_TIER" \

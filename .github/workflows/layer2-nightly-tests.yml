@@ -198,8 +198,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
+          HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "${HAS_OPENAI_KEY:-false}" != "true" ] || [ "${HAS_ANTHROPIC_KEY:-false}" != "true" ]; then
+            echo "::warning::Required API secret(s) (OPENAI_API_KEY / ANTHROPIC_API_KEY) are not configured; skipping Layer 2 run."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+              echo "claude_max_turns=20"
+              echo "claude_max_budget_usd=0.6"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           gh pr list --repo "$GITHUB_REPOSITORY" --state open --label "$NIGHTLY_LABEL" --limit 10 --json number,body,author,isDraft,headRefName > /tmp/ai-work/open-nightly-prs.json
           OPEN_PRS="$(node -e "console.log(JSON.parse(require('fs').readFileSync('/tmp/ai-work/open-nightly-prs.json','utf8')).length)")"
           export OPEN_PRS
@@ -281,6 +293,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.cfg.outputs.node_version }}
+
+      - name: Set up cargo-llvm-cov for Rust coverage
+        if: steps.guard.outputs.run == 'true' && contains(steps.cfg.outputs.coverage_cmd, 'cargo llvm-cov')
+        run: |
+          set -euo pipefail
+          rustup component add llvm-tools-preview
+          if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+            mkdir -p "$HOME/.cargo/bin"
+            curl -fsSL https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz | tar xzf - -C "$HOME/.cargo/bin"
+          fi
+          cargo llvm-cov --version
 
       # Runner isolation: every step that executes child install/typecheck/test/coverage code points the
       # workflow-command files at /dev/null and runs the command through a clean env (no tokens/API keys).

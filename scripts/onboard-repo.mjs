@@ -139,11 +139,13 @@ function extractFirstReadmeSummary(readme, repoName) {
   return `${repoName} helps developers ship reliable software faster with minimal operational overhead.`;
 }
 
-function parseMajorNodeVersion(raw) {
+function parseMajorNodeVersion(raw, { capAtLts = false } = {}) {
   const m = String(raw ?? '').match(/(\d{2})/);
   if (!m) return '22';
   const n = Number.parseInt(m[1], 10);
-  return n >= 18 && n <= 26 ? String(n) : '22';
+  if (n < 18 || n > 26) return '22';
+  if (capAtLts && n > 24) return '24';
+  return String(n);
 }
 
 function parsePythonVersion(pyVerFile, pyproj) {
@@ -173,11 +175,24 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
     throw new Error(`Invalid runtime "${forcedRuntime}" (expected node, python or go)`);
   }
 
+  const hasNoManifest = !has('package.json')
+    && !has('pyproject.toml')
+    && !has('requirements.txt')
+    && !has('setup.py')
+    && !has('go.mod')
+    && !has('Cargo.toml')
+    && !has('CMakeLists.txt');
+  const nonWorkflowPaths = [...pathSet].filter((p) => !p.startsWith('.github/') && !p.startsWith('.git/'));
+  const hasPythonFiles = nonWorkflowPaths.some((p) => p.endsWith('.py'));
+  const hasJsTsFiles = nonWorkflowPaths.some((p) => /\.[cm]?[jt]sx?$/.test(p));
+  const hasAnyCodeFiles = nonWorkflowPaths.some((p) => /\.(?:[cm]?[jt]sx?|py|go|rs|cpp|cc|cxx|c|h|hpp|java|kt|swift)$/.test(p));
+
   let runtime = forcedRuntime;
   if (!runtime) {
     if (has('package.json')) runtime = 'node';
     else if (has('pyproject.toml') || has('requirements.txt') || has('setup.py')) runtime = 'python';
     else if (has('go.mod')) runtime = 'go';
+    else if (hasNoManifest && hasPythonFiles && !hasJsTsFiles) runtime = 'python';
     else runtime = 'node';
   }
 
@@ -208,7 +223,8 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
 
   if (runtime === 'python') {
     const pyproj = files['pyproject.toml'] ?? '';
-    const pyVer = parsePythonVersion(files['.python-version'], pyproj);
+    const hasPythonManifest = has('pyproject.toml') || has('requirements.txt') || has('setup.py');
+    const pyVer = hasPythonManifest ? parsePythonVersion(files['.python-version'], pyproj) : (parsePythonVersion(files['.python-version'], '') || '3.11');
     const pm = has('uv.lock') || /\[tool\.uv\]/.test(pyproj)
       ? 'uv'
       : has('poetry.lock') || /\[tool\.poetry\]/.test(pyproj)
@@ -223,28 +239,74 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
           ? 'pip install -r requirements-dev.txt'
           : has('requirements.txt')
             ? 'pip install -r requirements.txt'
-            : 'pip install -e .';
+            : has('pyproject.toml') || has('setup.py')
+              ? 'pip install -e .'
+              : 'none';
     const hasMypy = /mypy/.test(pyproj) || has('mypy.ini');
     const hasRuff = /ruff/.test(pyproj) || has('ruff.toml');
-    const framework = /fastapi/i.test(pyproj) ? 'FastAPI' : /django/i.test(pyproj) ? 'Django' : /flask/i.test(pyproj) ? 'Flask' : 'Python';
+    const hasPytestInDeps = /\bpytest\b/i.test(pyproj)
+      || /\bpytest\b/i.test(files['requirements.txt'] ?? '')
+      || /\bpytest\b/i.test(files['requirements-dev.txt'] ?? '');
+    const hasScriptsVaultCheck = has('scripts/check-vault.py');
+    const hasScriptsUnittest = !has('tests') && nonWorkflowPaths.some((p) => /^scripts\/test_[^/]+\.py$/.test(p));
+    const framework = /fastapi/i.test(pyproj)
+      ? 'FastAPI'
+      : /django/i.test(pyproj)
+        ? 'Django'
+        : /flask/i.test(pyproj)
+          ? 'Flask'
+          : !hasPythonManifest
+            ? 'Python (stdlib / documentation validation)'
+            : 'Python';
+    const typecheck = hasMypy
+      ? `${runPrefix}mypy .`
+      : hasScriptsVaultCheck
+        ? 'python scripts/check-vault.py'
+        : `${runPrefix}python -m compileall -q .`;
+    const lint = hasRuff
+      ? `${runPrefix}ruff check .`
+      : hasScriptsVaultCheck
+        ? 'python scripts/check-vault.py'
+        : `${runPrefix}python -m compileall -q .`;
+    const pytestCmd = pm === 'uv' && !hasPytestInDeps ? 'uv run --with pytest pytest' : `${runPrefix}pytest`;
+    const test = hasScriptsUnittest ? 'python -m unittest discover -s scripts -p "test_*.py" -v' : pytestCmd;
+    const testSingle = hasScriptsUnittest ? 'python -m unittest <file>' : `${pytestCmd} <file>`;
+    const covSrc = has('src') ? 'src' : '.';
+    const testCoverage = pm === 'uv'
+      ? `uv run --with pytest --with coverage python -c "import subprocess,sys; r=subprocess.run(['coverage','run','--data-file=/tmp/ai-work/cov-out/.coverage','--source=${covSrc}','-m','pytest']); r.returncode in (0,5) or sys.exit(r.returncode); sys.exit(subprocess.call(['coverage','json','--data-file=/tmp/ai-work/cov-out/.coverage','-o','/tmp/ai-work/cov-out/coverage.json']))"`
+      : hasScriptsUnittest
+        ? 'python -m unittest discover -s scripts -p "test_*.py"'
+        : `${runPrefix}pytest --cov --cov-report=json:coverage.json`;
+    const coverageOutput = pm === 'uv' ? '/tmp/ai-work/cov-out/coverage.json' : 'coverage.json';
+    const testFileRegex = hasScriptsUnittest
+      ? '^scripts/test_[^/]+\\.py$'
+      : '(^|/)(tests?/.+\\.py|test_[^/]+\\.py|[^/]+_test\\.py)$';
+    const sourceDirs = has('src')
+      ? '`src/`'
+      : hasScriptsVaultCheck
+        ? '`guides/`, `patterns/`, `templates/`, `scripts/`'
+        : '`app/` / package directories';
+    const testDirs = hasScriptsUnittest ? '`scripts/test_*.py`' : '`tests/` (`test_*.py` / `*_test.py`)';
+    const secPaths = ['**/migrations/**', '**/auth/**', '.github/**'];
+    if (has('AGENTS.md')) secPaths.push('AGENTS.md');
     return {
       runtime: 'python',
       language: 'Python',
       framework,
-      package_manager: pm,
+      package_manager: hasPythonManifest ? pm : 'none',
       version_key: 'python_version',
       version_value: pyVer,
       install,
-      typecheck: hasMypy ? `${runPrefix}mypy .` : `${runPrefix}python -m compileall -q .`,
-      lint: hasRuff ? `${runPrefix}ruff check .` : `${runPrefix}python -m compileall -q .`,
-      test: `${runPrefix}pytest`,
-      test_single: `${runPrefix}pytest <file>`,
-      test_coverage: `${runPrefix}pytest --cov --cov-report=json:coverage.json`,
-      coverage_output: 'coverage.json',
-      test_file_regex: '(^|/)(tests?/.+\\.py|test_[^/]+\\.py|[^/]+_test\\.py)$',
-      source_dirs: has('src') ? '`src/`' : '`app/` / package directories',
-      test_dirs: '`tests/` (`test_*.py` / `*_test.py`)',
-      security_critical_paths: ['**/migrations/**', '**/auth/**', '.github/**'],
+      typecheck,
+      lint,
+      test,
+      test_single: testSingle,
+      test_coverage: testCoverage,
+      coverage_output: coverageOutput,
+      test_file_regex: testFileRegex,
+      source_dirs: sourceDirs,
+      test_dirs: testDirs,
+      security_critical_paths: secPaths,
       has_agents_md: has('AGENTS.md'),
       oneLiner,
     };
@@ -255,6 +317,14 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
       const cargoToml = files['Cargo.toml'] ?? '';
       const isWorkspace = /\[workspace\]/.test(cargoToml);
       const hasCmake = has('CMakeLists.txt');
+      const isBinOnlyCrate = !isWorkspace && has('src/main.rs') && !has('src/lib.rs');
+      const crateName = cargoToml.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1] ?? repoName;
+      const extraNotes = [
+        ...(isBinOnlyCrate
+          ? [`Binary-only Cargo crate (\`src/main.rs\`, no \`src/lib.rs\`): integration tests under \`tests/*.rs\` cannot \`use\` internal crate modules directly; exercise CLI subcommands, flags, and config parsing via \`std::process::Command::new(env!("CARGO_BIN_EXE_${crateName}"))\` with isolated temporary directories.`]
+          : []),
+        'Keep all generated Rust tests `rustfmt`-clean and `cargo clippy --all-targets -- -D warnings`-clean.',
+      ];
       return {
         runtime: 'node',
         language: hasCmake ? 'C++ / Rust' : 'Rust',
@@ -264,16 +334,17 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
         version_value: '22',
         install: 'cargo fetch',
         typecheck: 'cargo check --all-targets',
-        lint: 'cargo clippy --all-targets',
+        lint: 'cargo clippy --all-targets -- -D warnings',
         test: 'cargo test',
-        test_single: 'cargo test --test <file>',
-        test_coverage: 'node -e "require(\'fs\').writeFileSync(\'/tmp/ai-work/cov-out/lcov.info\',\'\')"',
+        test_single: isWorkspace ? 'cargo test --workspace --tests' : 'cargo test --test {stem}',
+        test_coverage: 'cargo llvm-cov --lcov --output-path /tmp/ai-work/cov-out/lcov.info',
         coverage_output: '/tmp/ai-work/cov-out/lcov.info',
-        test_file_regex: '(^|/)(tests/.+\\.rs|.+_tests?\\.rs)$',
+        test_file_regex: isWorkspace ? '(^|/)(tests/[A-Za-z0-9_-]+\\.rs|.+_tests?\\.rs)$' : '^tests/[A-Za-z0-9_-]+\\.rs$',
         source_dirs: isWorkspace ? '`crates/*/src/` or workspace crates' : '`src/`',
-        test_dirs: '`tests/` and inline `#[cfg(test)]`',
+        test_dirs: '`tests/*.rs` integration tests and inline `#[cfg(test)]`',
         security_critical_paths: ['**/migrations/**', '**/auth*', '**/selfupdate*', '**/update*', '**/*.pem', '.github/**', ...(has('AGENTS.md') ? ['AGENTS.md'] : [])],
         has_agents_md: has('AGENTS.md'),
+        extra_notes: extraNotes,
         oneLiner,
       };
     }
@@ -300,6 +371,31 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
         oneLiner,
       };
     }
+    if (!hasAnyCodeFiles) {
+      const hasSkillsDir = has('skills') || nonWorkflowPaths.some((p) => p.startsWith('skills/'));
+      return {
+        runtime: 'node',
+        language: 'Markdown',
+        framework: hasSkillsDir ? 'Agent Skills / Documentation' : 'Documentation',
+        package_manager: 'none',
+        version_key: 'node_version',
+        version_value: '22',
+        install: 'none',
+        typecheck: 'none',
+        lint: 'none',
+        test: 'node -e "process.exit(0)"',
+        test_single: 'node -e "process.exit(0)"',
+        test_coverage: 'node -e "require(\'fs\').writeFileSync(\'/tmp/ai-work/cov-out/lcov.info\',\'\')"',
+        coverage_output: '/tmp/ai-work/cov-out/lcov.info',
+        test_file_regex: '^tests/.+\\.test\\.mjs$',
+        source_dirs: hasSkillsDir ? '`skills/`, `README.md`' : 'markdown documents (`README.md`, `docs/`)',
+        test_dirs: 'none (documentation-only repository)',
+        security_critical_paths: ['.github/**', ...(hasSkillsDir ? ['skills/**/*restriction*.md'] : []), ...(has('AGENTS.md') ? ['AGENTS.md'] : [])],
+        has_agents_md: has('AGENTS.md'),
+        extra_notes: ['Documentation / skill definition repository without executable runtime tests; focus reviews and audits on prompt safety, accuracy, and structural consistency.'],
+        oneLiner,
+      };
+    }
   }
 
   // Node.js / TypeScript
@@ -314,7 +410,10 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
       : 'npm';
   const runScript = (name) => (pm === 'npm' ? `npm run ${name}` : `${pm} run ${name}`);
   const hasTs = Boolean(allDeps.typescript || has('tsconfig.json') || [...pathSet].some((p) => p.endsWith('/tsconfig.json')));
-  const nodeVersion = parseMajorNodeVersion(files['.nvmrc'] || files['.node-version'] || pkg.engines?.node || '22');
+  const explicitNodeFile = files['.nvmrc'] || files['.node-version'] || '';
+  const nodeVersion = explicitNodeFile
+    ? parseMajorNodeVersion(explicitNodeFile)
+    : parseMajorNodeVersion(pkg.engines?.node || '22', { capAtLts: true });
 
   let framework = hasTs ? 'TypeScript (Node.js)' : 'Node.js (ESM)';
   if (allDeps.next) framework = 'Next.js';
@@ -350,12 +449,14 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
   const testScriptBody = String(scripts.test ?? '').trim();
   const covScriptName = ['test:coverage', 'coverage', 'test:cov'].find((k) => Boolean(scripts[k]));
   const covScriptBody = covScriptName ? String(scripts[covScriptName]) : '';
+  const usesVitePlus = Boolean(allDeps['vite-plus'] || /\bvp\s+(?:run|test|lint)\b/.test(testScriptBody));
   const usesVitest = Boolean(allDeps.vitest || /vitest/.test(testScriptBody) || /vitest/.test(covScriptBody));
   const usesJest = Boolean(allDeps.jest || /jest/.test(testScriptBody));
-  const usesNodeTest = /^node\s+.*--test\b/.test(testScriptBody) || (!usesVitest && !usesJest && !scripts.test);
+  const usesNodeTest = /^node\s+.*--test\b/.test(testScriptBody) || (!usesVitePlus && !usesVitest && !usesJest && !scripts.test);
 
   let testSingle = 'node --test <file>';
-  if (usesVitest) testSingle = pm === 'pnpm' ? 'pnpm exec vitest run <file>' : 'npx vitest run <file>';
+  if (usesVitePlus) testSingle = pm === 'pnpm' ? 'pnpm exec vp test <file>' : 'npx vp test <file>';
+  else if (usesVitest) testSingle = pm === 'pnpm' ? 'pnpm exec vitest run <file>' : 'npx vitest run <file>';
   else if (usesJest) testSingle = pm === 'pnpm' ? 'pnpm exec jest <file>' : 'npx jest <file>';
   else if (hasTs && (allDeps.tsx || /--import\s+tsx/.test(testScriptBody))) testSingle = 'npx tsx --test <file>';
 
@@ -499,7 +600,7 @@ test_file_regex: ${stack.test_file_regex}
 \`\`\`
 
 - Follow existing assertion and fixture conventions in the repository.
-- Run every test or typecheck command as a standalone \`node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>\` call from the repository root.
+- Run every test or typecheck command as a standalone \`node /tmp/repo-autopilot/scripts/run-child-cmd.mjs <cmd>\` call from the repository root.${Array.isArray(stack.extra_notes) && stack.extra_notes.length ? `\n${stack.extra_notes.map((n) => `- ${n}`).join('\n')}` : ''}
 
 ---
 
