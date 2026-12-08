@@ -114,12 +114,22 @@ jobs:
           esac
 
       - name: Checkout child repository
-        uses: actions/checkout@v4
-        with:
-          # PRs: fix on top of the PR head (the fix PR targets the PR branch). Issues: default branch.
-          ref: ${{ github.event.pull_request.head.sha || '' }}
-          fetch-depth: 1
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # persist-credentials: false — PRs fix on top of PR head; Issues fix on default branch HEAD.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch --tags --no-recurse-submodules --depth 1 origin "$TARGET_SHA"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -131,6 +141,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Set up uv for Python tasks
+        if: inputs.runtime == 'python'
+        run: python -m pip install --quiet uv
 
       - name: Set up Go
         if: inputs.runtime == 'go'
@@ -149,11 +163,14 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
           git init -q /tmp/repo-autopilot
-          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          git -C /tmp/repo-autopilot remote add origin "${GITHUB_SERVER_URL}/${ENGINE_REPO}.git"
           if [ -n "${AUTOPILOT_PAT:-}" ]; then
             AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
             echo "::add-mask::${AUTH_B64}"
-            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           else
             git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           fi
@@ -193,6 +210,26 @@ jobs:
           set -euo pipefail
           if [ "${HAS_OPENAI_KEY:-false}" != "true" ] || [ "${HAS_ANTHROPIC_KEY:-false}" != "true" ]; then
             echo "::warning::Required API secret(s) (OPENAI_API_KEY / ANTHROPIC_API_KEY) are not configured; skipping Layer 4 fix."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! node --input-type=module -e "
+            import { verifyLabelerWritePermission } from '/tmp/repo-autopilot/scripts/run-layer4-verify.mjs';
+            const res = await verifyLabelerWritePermission({
+              repo: process.env.GITHUB_REPOSITORY,
+              actor: process.env.GITHUB_ACTOR,
+              token: process.env.GH_TOKEN,
+              eventName: process.env.GITHUB_EVENT_NAME,
+              apiBaseUrl: process.env.GITHUB_API_URL,
+            });
+            if (!res.allowed) {
+              console.error('::warning::Skipping Layer 4 — ' + (res.reason || 'insufficient labeler permission'));
+              process.exit(1);
+            }
+          "; then
             {
               echo "run=false"
               echo "claude_model=sonnet"
@@ -290,7 +327,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write,Bash" \
             --allowedTools "$CLAUDE_ALLOWED_TOOLS" \
-            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**),Edit(.git/*),Write(.git/*),Edit(.git/**),Write(.git/**),Edit(//.git/**),Write(//.git/**)" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**),Edit(.git/*),Write(.git/*),Edit(.git/**),Write(.git/**),Edit(//.git/**),Write(//.git/**),Read(/proc/*),Read(//proc/**),Read(/opt/hostedtoolcache/*),Read(//opt/hostedtoolcache/**)" \
             < /tmp/ai-work/claude-fix-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: Snapshot touched files (SHA-256)
@@ -398,11 +435,22 @@ jobs:
           esac
 
       - name: Checkout child repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || '' }}
-          fetch-depth: 1
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # persist-credentials: false — transient GIT_CONFIG_* env never writes tokens to .git/config or argv.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch --no-tags --no-recurse-submodules --depth 1 origin "$TARGET_SHA"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -413,16 +461,19 @@ jobs:
         env:
           AUTOPILOT_PAT: ${{ secrets.AUTOPILOT_PAT }}
           ENGINE_REPO: ${{ job.workflow_repository || format('{0}/repo-autopilot', github.repository_owner) }}
-          ENGINE_REF: ${{ job.workflow_sha || 'main' }}
+          ENGINE_REF: ${{ inputs.autopilot_ref || job.workflow_sha || 'main' }}
         run: |
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
           git init -q /tmp/repo-autopilot
-          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          git -C /tmp/repo-autopilot remote add origin "${GITHUB_SERVER_URL}/${ENGINE_REPO}.git"
           if [ -n "${AUTOPILOT_PAT:-}" ]; then
             AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
             echo "::add-mask::${AUTH_B64}"
-            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           else
             git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           fi
@@ -449,6 +500,7 @@ jobs:
       - name: Resolve tier and trusted policy
         id: cfg
         env:
+          GH_TOKEN: ${{ github.token }}
           IN_TYPECHECK_CMD: ${{ inputs.typecheck_cmd }}
           IN_TEST_CMD: ${{ inputs.test_cmd }}
           HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
@@ -457,6 +509,26 @@ jobs:
           set -euo pipefail
           if [ "${HAS_OPENAI_KEY:-false}" != "true" ] || [ "${HAS_ANTHROPIC_KEY:-false}" != "true" ]; then
             echo "::warning::Required API secret(s) (OPENAI_API_KEY / ANTHROPIC_API_KEY) are not configured; skipping Layer 4 verification."
+            {
+              echo "run=false"
+              echo "claude_model=sonnet"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! node --input-type=module -e "
+            import { verifyLabelerWritePermission } from '/tmp/repo-autopilot/scripts/run-layer4-verify.mjs';
+            const res = await verifyLabelerWritePermission({
+              repo: process.env.GITHUB_REPOSITORY,
+              actor: process.env.GITHUB_ACTOR,
+              token: process.env.GH_TOKEN,
+              eventName: process.env.GITHUB_EVENT_NAME,
+              apiBaseUrl: process.env.GITHUB_API_URL,
+            });
+            if (!res.allowed) {
+              console.error('::warning::Skipping Layer 4 verification — ' + (res.reason || 'insufficient labeler permission'));
+              process.exit(1);
+            }
+          "; then
             {
               echo "run=false"
               echo "claude_model=sonnet"
@@ -532,7 +604,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
-          BASE_BRANCH: ${{ github.event.pull_request.head.ref || github.event.repository.default_branch }}
+          BASE_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name || github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           BRANCH="ai/fix-${TARGET_NUMBER}-${RUN_ID}"
@@ -551,7 +623,10 @@ jobs:
           echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::${AUTH_B64}"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
           {
             echo "Automated minimal-diff fix for #${TARGET_NUMBER} (repo-autopilot Layer 4, \`ai-fix\`)."
             echo

@@ -1091,10 +1091,16 @@ export const LAYER5_MONTHLY_UX_LAST_UTC_DAY = 7;
  * scheduled tick is accepted only during the first 7 UTC days (skipping the 15th-of-month tick).
  * `workflow_dispatch` (and any non-`schedule` event, e.g. the prototype label) always runs.
  */
-export function shouldRunLayer5ForSchedule(schedule, mode, eventName, now = new Date()) {
+export function shouldRunLayer5ForSchedule(schedule, mode, eventName, now = new Date(), eventSchedule = '') {
   if (eventName !== 'schedule') return true;
   const m = mode === 'ux-friction' || mode === 'ux' ? 'ux' : mode;
-  if (schedule === 'monthly' && m === 'ux') return now.getUTCDate() <= LAYER5_MONTHLY_UX_LAST_UTC_DAY;
+  if (schedule === 'monthly' && m === 'ux') {
+    const cronFields = String(eventSchedule ?? '').trim().split(/\s+/);
+    if (cronFields.length === 5 && /^[1-7](?:-[1-7])?$/.test(cronFields[2])) {
+      return true;
+    }
+    return now.getUTCDate() <= LAYER5_MONTHLY_UX_LAST_UTC_DAY;
+  }
   return true;
 }
 
@@ -1140,7 +1146,13 @@ export async function runPrepare(options = {}) {
     allowedTools = 'Read,Grep,Glob,Bash(git diff *),Bash(git log *)';
   }
   if (mode === 'prototype' && /Bash\((?:\S+\/)?git(\s|\))/.test(allowedTools)) throw new Error('git must never be granted to Claude in ai-prototype');
-  const cadenceDue = shouldRunLayer5ForSchedule(baseTierCfg.schedule, mode, eventName, typeof now === 'function' ? now() : now);
+  const cadenceDue = shouldRunLayer5ForSchedule(
+    baseTierCfg.schedule,
+    mode,
+    eventName,
+    typeof now === 'function' ? now() : now,
+    options.eventSchedule ?? env?.EVENT_SCHEDULE ?? '',
+  );
   const trustedAuthor = mode !== 'prototype' || isTrustedIssueAuthor(event);
   if (!trustedAuthor) {
     logger.warn?.(`::warning::layer5: issue author_association "${String(event?.issue?.author_association ?? '').slice(0, 40)}" is not OWNER/MEMBER/COLLABORATOR; skipping ai-prototype.`);

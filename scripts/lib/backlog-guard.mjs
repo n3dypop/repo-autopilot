@@ -8,9 +8,10 @@
 export const DEFAULT_GRAPHQL_URL = 'https://api.github.com/graphql';
 export const TRUSTED_HUMAN_ASSOCIATIONS = Object.freeze(['OWNER', 'MEMBER', 'COLLABORATOR']);
 export const AUTOPILOT_PR_LABELS = Object.freeze(['ai-nightly-tests', 'ai-doc-sync', 'ai-prototype', 'ai-fix']);
-export const AUTOPILOT_ISSUE_LABELS = Object.freeze(['ai-weekly-audit', 'ai-cost-report']);
+export const AUTOPILOT_ISSUE_LABELS = Object.freeze(['ai-weekly-audit']);
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const AUTOPILOT_HEAD_PREFIXES = Object.freeze(['ai/nightly-tests-', 'ai/doc-sync-', 'ai/fix-', 'ai/prototype-']);
 
 export function isBotActor(actor) {
   if (!isPlainObject(actor)) return false;
@@ -36,42 +37,57 @@ function getLabelNames(node) {
 
 export function isAutopilotPr(pr) {
   if (!isPlainObject(pr)) return false;
-  const head = String(pr.headRefName ?? '').trim();
-  if (head.startsWith('ai/')) return true;
+  if (pr.isCrossRepository === true) return false;
+  if (!isAutopilotBotActor(pr.author)) return false;
   const labels = getLabelNames(pr);
   if (AUTOPILOT_PR_LABELS.some((l) => labels.includes(l))) return true;
-  return isAutopilotBotActor(pr.author);
+  const head = String(pr.headRefName ?? '').trim();
+  if (!head) return true;
+  return head.startsWith('ai/') || AUTOPILOT_HEAD_PREFIXES.some((p) => head.startsWith(p));
 }
 
 export function isAutopilotIssue(issue) {
   if (!isPlainObject(issue)) return false;
   const labels = getLabelNames(issue);
+  if (labels.includes('ai-cost-report')) return false;
   if (AUTOPILOT_ISSUE_LABELS.some((l) => labels.includes(l))) return true;
   const body = String(issue.body ?? '');
-  if (body.includes('<!-- ai-weekly-audit')) return true;
+  if (isAutopilotBotActor(issue.author) && body.includes('<!-- ai-weekly-audit')) return true;
   return false;
 }
 
-export function isTrustedHumanInteraction(entry, repoOwner = '') {
+function buildTrustedLoginSet(repoOwner = '', trustedLogins = []) {
+  const out = new Set();
+  const owner = String(repoOwner ?? '').trim().toLowerCase();
+  if (owner) out.add(owner);
+  for (const l of Array.isArray(trustedLogins) ? trustedLogins : []) {
+    const clean = String(l ?? '').trim().toLowerCase();
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+export function isTrustedHumanInteraction(entry, repoOwner = '', trustedLogins = []) {
   if (!isPlainObject(entry)) return false;
   const actor = entry.author ?? entry.user ?? null;
   if (!isPlainObject(actor) || isBotActor(actor)) return false;
   const login = String(actor.login ?? '').trim().toLowerCase();
   if (!login) return false;
-  if (repoOwner && login === String(repoOwner).trim().toLowerCase()) return true;
+  const trustedSet = buildTrustedLoginSet(repoOwner, trustedLogins);
+  if (trustedSet.has(login)) return true;
   const assoc = String(entry.authorAssociation ?? '').trim().toUpperCase();
   return TRUSTED_HUMAN_ASSOCIATIONS.includes(assoc);
 }
 
-export function hasMaintainerResponse(item, { repoOwner = '' } = {}) {
+export function hasMaintainerResponse(item, { repoOwner = '', trustedLogins = [] } = {}) {
   if (!isPlainObject(item)) return false;
   const comments = Array.isArray(item.comments?.nodes) ? item.comments.nodes : [];
-  if (comments.some((c) => isTrustedHumanInteraction(c, repoOwner))) return true;
+  if (comments.some((c) => isTrustedHumanInteraction(c, repoOwner, trustedLogins))) return true;
   const reviews = Array.isArray(item.reviews?.nodes) ? item.reviews.nodes : [];
-  if (reviews.some((r) => isTrustedHumanInteraction(r, repoOwner))) return true;
+  if (reviews.some((r) => isTrustedHumanInteraction(r, repoOwner, trustedLogins))) return true;
   const reactions = Array.isArray(item.reactions?.nodes) ? item.reactions.nodes : [];
-  const ownerLower = String(repoOwner ?? '').trim().toLowerCase();
-  if (ownerLower && reactions.some((r) => !isBotActor(r?.user) && String(r?.user?.login ?? '').trim().toLowerCase() === ownerLower)) {
+  const trustedSet = buildTrustedLoginSet(repoOwner, trustedLogins);
+  if (trustedSet.size > 0 && reactions.some((r) => !isBotActor(r?.user) && trustedSet.has(String(r?.user?.login ?? '').trim().toLowerCase()))) {
     return true;
   }
   return false;
@@ -97,12 +113,32 @@ function extractRefSlug(body) {
   return sm ? sm[1].trim().toLowerCase() : '';
 }
 
+function isTrustedPrototypeRefIssue(issue, repoOwner = '', trustedLogins = [], { fromLabeledQuery = false } = {}) {
+  if (!isPlainObject(issue)) return false;
+  if (getLabelNames(issue).includes('ai-prototype')) return true;
+  if (isAutopilotBotActor(issue.author) || isTrustedHumanInteraction(issue, repoOwner, trustedLogins)) return true;
+  if (fromLabeledQuery && !issue.author) return true;
+  return false;
+}
+
+function dedupeByNumber(...lists) {
+  const byNum = new Map();
+  for (const list of lists) {
+    for (const node of Array.isArray(list) ? list : []) {
+      if (isPlainObject(node) && Number.isInteger(node.number) && !byNum.has(node.number)) {
+        byNum.set(node.number, node);
+      }
+    }
+  }
+  return [...byNum.values()];
+}
+
 /**
  * Pure evaluator over fetched repository nodes.
- * @param {{ pullRequests?: object[], issues?: object[], discussions?: object[], prototypeRefs?: object[] }} snapshot
- * @param {{ layer?: string, eventName?: string, repoOwner?: string }} options
+ * @param {{ pullRequests?: object[], issues?: object[], discussions?: object[], prototypeRefs?: object[], trustedLogins?: string[] }} snapshot
+ * @param {{ layer?: string, eventName?: string, repoOwner?: string, trustedLogins?: string[] }} options
  */
-export function evaluateScheduledBacklog(snapshot = {}, { layer = 'layer2', eventName = 'schedule', repoOwner = '' } = {}) {
+export function evaluateScheduledBacklog(snapshot = {}, { layer = 'layer2', eventName = 'schedule', repoOwner = '', trustedLogins = [] } = {}) {
   if (eventName !== 'schedule') {
     return { skip: false, reason: null, unrespondedPrs: [], unrespondedIssues: [], unrespondedDiscussions: [] };
   }
@@ -111,12 +147,13 @@ export function evaluateScheduledBacklog(snapshot = {}, { layer = 'layer2', even
   const issues = Array.isArray(snapshot.issues) ? snapshot.issues : [];
   const discussions = Array.isArray(snapshot.discussions) ? snapshot.discussions : [];
   const protoRefs = Array.isArray(snapshot.prototypeRefs) ? snapshot.prototypeRefs : [];
+  const effectiveTrusted = [...(Array.isArray(snapshot.trustedLogins) ? snapshot.trustedLogins : []), ...(Array.isArray(trustedLogins) ? trustedLogins : [])];
 
   const aiPrs = prs.filter(isAutopilotPr);
-  const unrespondedPrs = aiPrs.filter((pr) => !hasMaintainerResponse(pr, { repoOwner })).map((pr) => pr.number);
+  const unrespondedPrs = aiPrs.filter((pr) => !hasMaintainerResponse(pr, { repoOwner, trustedLogins: effectiveTrusted })).map((pr) => pr.number);
 
   const aiIssues = issues.filter(isAutopilotIssue);
-  const unrespondedIssues = aiIssues.filter((iss) => !hasMaintainerResponse(iss, { repoOwner })).map((iss) => iss.number);
+  const unrespondedIssues = aiIssues.filter((iss) => !hasMaintainerResponse(iss, { repoOwner, trustedLogins: effectiveTrusted })).map((iss) => iss.number);
 
   const reasons = [];
   if (unrespondedPrs.length > 0) {
@@ -149,12 +186,12 @@ export function evaluateScheduledBacklog(snapshot = {}, { layer = 'layer2', even
     if (botDiscs.length > 0) {
       const latest = botDiscs[0];
       const actedSlugs = new Set([
-        ...issues.map((i) => extractRefSlug(i.body)),
-        ...protoRefs.map((i) => extractRefSlug(i.body)),
+        ...issues.filter((i) => isTrustedPrototypeRefIssue(i, repoOwner, effectiveTrusted)).map((i) => extractRefSlug(i.body)),
+        ...protoRefs.filter((i) => isTrustedPrototypeRefIssue(i, repoOwner, effectiveTrusted, { fromLabeledQuery: true })).map((i) => extractRefSlug(i.body)),
       ].filter(Boolean));
       const discSlugs = extractLedgerProposalSlugs(latest.body);
       const convertedToIssue = discSlugs.some((s) => actedSlugs.has(s));
-      if (!convertedToIssue && !hasMaintainerResponse(latest, { repoOwner })) {
+      if (!convertedToIssue && !hasMaintainerResponse(latest, { repoOwner, trustedLogins: effectiveTrusted })) {
         unrespondedDiscussions.push(latest.number);
         reasons.push(`latest AI Product Discussion (#${latest.number}) has no maintainer reaction, reply, or prototype Issue yet`);
       }
@@ -170,38 +207,64 @@ export function evaluateScheduledBacklog(snapshot = {}, { layer = 'layer2', even
   };
 }
 
-const BACKLOG_PR_QUERY = `
-query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    pullRequests(first: 30, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
-      nodes {
+const PR_NODE_FIELDS = `
         number
         title
         headRefName
         isDraft
+        isCrossRepository
         author { login __typename }
         labels(first: 10) { nodes { name } }
-        comments(last: 20) { nodes { author { login __typename } authorAssociation } }
-        reviews(last: 20) { nodes { author { login __typename } authorAssociation state } }
-        reactions(first: 20) { nodes { user { login __typename } } }
-      }
+        comments(last: 50) { nodes { author { login __typename } authorAssociation } }
+        reviews(last: 50) { nodes { author { login __typename } authorAssociation state } }
+        reactions(first: 50) { nodes { user { login __typename } } }
+`;
+
+const BACKLOG_PR_QUERY = `
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    labeledPrs: pullRequests(first: 50, states: [OPEN], labels: ["ai-nightly-tests", "ai-doc-sync", "ai-prototype", "ai-fix"], orderBy: { field: CREATED_AT, direction: ASC }) {
+      nodes {${PR_NODE_FIELDS}}
+    }
+    recentPrs: pullRequests(first: 25, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {${PR_NODE_FIELDS}}
     }
   }
 }`;
 
-const BACKLOG_ISSUE_QUERY = `
-query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    issues(first: 30, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
-      nodes {
+const ISSUE_NODE_FIELDS = `
         number
         title
         body
         author { login __typename }
+        authorAssociation
         labels(first: 10) { nodes { name } }
-        comments(last: 20) { nodes { author { login __typename } authorAssociation } }
-        reactions(first: 20) { nodes { user { login __typename } } }
-      }
+        comments(last: 50) { nodes { author { login __typename } authorAssociation } }
+        reactions(first: 50) { nodes { user { login __typename } } }
+`;
+
+const BACKLOG_ISSUE_QUERY = `
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    assignableUsers(first: 100) {
+      pageInfo { hasNextPage endCursor }
+      nodes { login }
+    }
+    labeledIssues: issues(first: 50, states: [OPEN], labels: ["ai-weekly-audit"], orderBy: { field: CREATED_AT, direction: ASC }) {
+      nodes {${ISSUE_NODE_FIELDS}}
+    }
+    recentIssues: issues(first: 25, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {${ISSUE_NODE_FIELDS}}
+    }
+  }
+}`;
+
+const BACKLOG_ASSIGNABLE_PAGE_QUERY = `
+query($owner: String!, $name: String!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    assignableUsers(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { login }
     }
   }
 }`;
@@ -209,18 +272,18 @@ query($owner: String!, $name: String!) {
 const BACKLOG_DISCUSSION_QUERY = `
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
-    discussions(first: 5, orderBy: { field: CREATED_AT, direction: DESC }) {
+    discussions(first: 20, orderBy: { field: CREATED_AT, direction: DESC }) {
       nodes {
         number
         title
         body
         author { login __typename }
-        comments(last: 20) { nodes { author { login __typename } authorAssociation } }
-        reactions(first: 20) { nodes { user { login __typename } } }
+        comments(last: 50) { nodes { author { login __typename } authorAssociation } }
+        reactions(first: 50) { nodes { user { login __typename } } }
       }
     }
-    prototypeIssues: issues(first: 20, labels: ["ai-prototype"], orderBy: { field: CREATED_AT, direction: DESC }) {
-      nodes { number body }
+    prototypeIssues: issues(first: 30, labels: ["ai-prototype"], orderBy: { field: CREATED_AT, direction: DESC }) {
+      nodes { number body author { login __typename } authorAssociation labels(first: 5) { nodes { name } } }
     }
   }
 }`;
@@ -271,15 +334,35 @@ export async function checkScheduledBacklog({
 
   try {
     const prData = await runGraphql(BACKLOG_PR_QUERY, { owner, name }, { token, fetchImpl, graphqlUrl });
+    const repoNode = prData?.repository ?? {};
     const snapshot = {
-      pullRequests: prData?.repository?.pullRequests?.nodes ?? [],
+      pullRequests: dedupeByNumber(repoNode.labeledPrs?.nodes, repoNode.recentPrs?.nodes, repoNode.pullRequests?.nodes),
       issues: [],
       discussions: [],
       prototypeRefs: [],
+      trustedLogins: (Array.isArray(repoNode.assignableUsers?.nodes) ? repoNode.assignableUsers.nodes : [])
+        .map((u) => u?.login)
+        .filter(Boolean),
     };
     try {
       const issData = await runGraphql(BACKLOG_ISSUE_QUERY, { owner, name }, { token, fetchImpl, graphqlUrl });
-      snapshot.issues = issData?.repository?.issues?.nodes ?? [];
+      const issRepo = issData?.repository ?? {};
+      snapshot.issues = dedupeByNumber(issRepo.labeledIssues?.nodes, issRepo.recentIssues?.nodes, issRepo.issues?.nodes);
+      const issAssignees = [
+        ...(Array.isArray(issRepo.assignableUsers?.nodes) ? issRepo.assignableUsers.nodes : []).map((u) => u?.login),
+      ].filter(Boolean);
+      let pageInfo = issRepo.assignableUsers?.pageInfo;
+      let pagesFetched = 1;
+      while (pageInfo?.hasNextPage && pageInfo?.endCursor && pagesFetched < 5) {
+        const nextAssign = await runGraphql(BACKLOG_ASSIGNABLE_PAGE_QUERY, { owner, name, after: pageInfo.endCursor }, { token, fetchImpl, graphqlUrl });
+        const conn = nextAssign?.repository?.assignableUsers;
+        for (const u of Array.isArray(conn?.nodes) ? conn.nodes : []) {
+          if (u?.login) issAssignees.push(u.login);
+        }
+        pageInfo = conn?.pageInfo;
+        pagesFetched += 1;
+      }
+      if (issAssignees.length) snapshot.trustedLogins = [...new Set([...snapshot.trustedLogins, ...issAssignees])];
     } catch (issErr) {
       const msg = String(issErr?.message ?? issErr);
       if (/FORBIDDEN|Resource not accessible/i.test(msg)) {
@@ -294,8 +377,12 @@ export async function checkScheduledBacklog({
         snapshot.discussions = discData?.repository?.discussions?.nodes ?? [];
         snapshot.prototypeRefs = discData?.repository?.prototypeIssues?.nodes ?? [];
       } catch (discErr) {
-        // Discussions might not be enabled yet; only fail closed if PR/Issue query itself fails.
-        logger?.warn?.(`::warning::backlog-guard (layer5): discussion backlog check unavailable (${String(discErr?.message ?? discErr).slice(0, 160)})`);
+        const msg = String(discErr?.message ?? discErr);
+        if (/disabled|not enabled|FORBIDDEN|Resource not accessible|Could not resolve to a Discussion/i.test(msg)) {
+          logger?.warn?.(`::warning::backlog-guard (layer5): discussion backlog check unavailable (${msg.slice(0, 160)})`);
+        } else {
+          throw discErr;
+        }
       }
     }
     return evaluateScheduledBacklog(snapshot, { layer, eventName, repoOwner: owner });

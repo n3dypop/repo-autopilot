@@ -300,6 +300,7 @@ export function parseCoverageReport(input, runtime = 'node', options = {}) {
   let data = input;
   if (typeof input === 'string') {
     const trimmed = input.trim();
+    if (runtime === 'node' && trimmed === '') return { runtime, total: aggregateTotal([]), files: [] };
     if (!trimmed.startsWith('{') && looksLikeLcov(trimmed)) return { runtime, ...parseLcov(input, workspaceRoot, goModulePath, runtime) };
     if (runtime === 'go' && !trimmed.startsWith('{')) return { runtime, ...parseGoProfile(input, workspaceRoot, goModulePath) };
     try {

@@ -608,6 +608,69 @@ async function postComment({ body, repo, number, dryRun, env, fetchImpl, apiBase
 // ---------------------------------------------------------------------------
 
 export const TRUSTED_AUTHOR_ASSOCIATIONS = Object.freeze(['OWNER', 'MEMBER', 'COLLABORATOR']);
+export const ALLOWED_LABELER_PERMISSIONS = Object.freeze(['admin', 'maintain', 'write']);
+
+/**
+ * Verify via GitHub REST API (`/repos/{owner}/{repo}/collaborators/{username}/permission`) that the
+ * actor who applied an `ai-fix` / `ai-prototype` label holds `write`, `maintain`, or `admin` access
+ * (preventing `triage`-only actors from triggering write-capable AI workflows). Fails closed on API errors.
+ */
+export async function verifyLabelerWritePermission({
+  repo,
+  actor,
+  token,
+  eventName = '',
+  fetchImpl = globalThis.fetch,
+  apiBaseUrl = process.env.GITHUB_API_URL || DEFAULT_API_BASE_URL,
+  logger = console,
+} = {}) {
+  if (eventName === 'workflow_dispatch') {
+    return { allowed: true, permission: 'workflow_dispatch', apiError: false, status: null, reason: null };
+  }
+  const { owner, name } = splitRepo(repo);
+  const login = String(actor ?? '').trim();
+  if (!owner || !name || !login || !token) {
+    const reason = 'missing repository, actor login, or GitHub token (fail-closed)';
+    logger?.warn?.(`::warning::labeler permission check rejected: ${reason}`);
+    return { allowed: false, permission: 'none', apiError: false, status: null, reason };
+  }
+  const base = String(apiBaseUrl || DEFAULT_API_BASE_URL).replace(/\/+$/, '');
+  const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/collaborators/${encodeURIComponent(login)}/permission`;
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'repo-autopilot',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      const acceptedPerms = res.headers?.get?.('x-accepted-github-permissions') || '';
+      const reason = `collaborator permission API returned HTTP ${res.status}${acceptedPerms ? ` (accepted-permissions: ${acceptedPerms})` : ''}`;
+      logger?.warn?.(`::warning::labeler permission check API failure (${reason}); failing closed.`);
+      return { allowed: false, permission: 'api_error', apiError: true, status: res.status, reason };
+    }
+    const data = await res.json();
+    const roleName = String(data?.role_name ?? '').trim().toLowerCase();
+    const permField = String(data?.permission ?? 'none').trim().toLowerCase();
+    const effective = ALLOWED_LABELER_PERMISSIONS.includes(roleName) ? roleName : (permField || roleName || 'none');
+    const allowed = ALLOWED_LABELER_PERMISSIONS.includes(roleName) || ALLOWED_LABELER_PERMISSIONS.includes(permField);
+    return {
+      allowed,
+      permission: effective,
+      apiError: false,
+      status: res.status,
+      reason: allowed ? null : `actor "${login}" holds "${roleName || permField}" permission (requires write, maintain, or admin)`,
+    };
+  } catch (err) {
+    const reason = `collaborator permission check failed: ${String(err?.message ?? err).slice(0, 160)}`;
+    logger?.warn?.(`::warning::${reason}`);
+    return { allowed: false, permission: 'api_error', apiError: true, status: null, reason };
+  }
+}
 
 /**
  * True unless the triggering Issue was opened by an untrusted author. Pull-request events and

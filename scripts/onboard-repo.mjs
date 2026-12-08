@@ -339,7 +339,9 @@ export function detectRepoStack(snapshot = {}, opts = {}) {
         test_single: isWorkspace ? 'cargo test --workspace --tests' : 'cargo test --test {stem}',
         test_coverage: 'cargo llvm-cov --lcov --output-path /tmp/ai-work/cov-out/lcov.info',
         coverage_output: '/tmp/ai-work/cov-out/lcov.info',
-        test_file_regex: isWorkspace ? '(^|/)(tests/[A-Za-z0-9_-]+\\.rs|.+_tests?\\.rs)$' : '^tests/[A-Za-z0-9_-]+\\.rs$',
+        test_file_regex: isWorkspace
+          ? '(^|/)(tests/(?:[A-Za-z0-9_-]+\\.rs|(?:common|support|helpers|fixtures)/mod\\.rs)|.+_tests?\\.rs)$'
+          : '^tests/(?:[A-Za-z0-9_-]+\\.rs|(?:common|support|helpers|fixtures)/mod\\.rs)$',
         source_dirs: isWorkspace ? '`crates/*/src/` or workspace crates' : '`src/`',
         test_dirs: '`tests/*.rs` integration tests and inline `#[cfg(test)]`',
         security_critical_paths: ['**/migrations/**', '**/auth*', '**/selfupdate*', '**/update*', '**/*.pem', '.github/**', ...(has('AGENTS.md') ? ['AGENTS.md'] : [])],
@@ -1376,9 +1378,6 @@ export async function ensureConfigBranchRuleset({
     throw err;
   }
   const existing = existingList.find((r) => r?.name === CONFIG_RULESET_NAME);
-  if (existing?.id) {
-    return { dryRun: false, status: 'exists', rulesetId: existing.id, branch };
-  }
   const payload = {
     name: CONFIG_RULESET_NAME,
     target: 'branch',
@@ -1399,6 +1398,31 @@ export async function ensureConfigBranchRuleset({
       { type: 'non_fast_forward' },
     ],
   };
+  if (existing?.id) {
+    let detail = null;
+    try {
+      detail = await ghApiJson(execImpl, `repos/${cleanRepo}/rulesets/${existing.id}`);
+    } catch {
+      detail = null;
+    }
+    const inc = Array.isArray(detail?.conditions?.ref_name?.include) ? detail.conditions.ref_name.include : [];
+    const exc = Array.isArray(detail?.conditions?.ref_name?.exclude) ? detail.conditions.ref_name.exclude : [];
+    const bypass = Array.isArray(detail?.bypass_actors) ? detail.bypass_actors : [];
+    const adminOnlyBypass = bypass.length === 1
+      && bypass[0]?.actor_type === 'RepositoryRole'
+      && Number(bypass[0]?.actor_id) === 5;
+    const ruleTypes = new Set((Array.isArray(detail?.rules) ? detail.rules : []).map((r) => r?.type));
+    const matchesTarget = detail?.enforcement === 'active'
+      && inc.includes(`refs/heads/${branch}`)
+      && exc.length === 0
+      && adminOnlyBypass
+      && ['creation', 'update', 'deletion', 'non_fast_forward'].every((t) => ruleTypes.has(t));
+    if (matchesTarget) {
+      return { dryRun: false, status: 'exists', rulesetId: existing.id, branch };
+    }
+    const updated = await ghApiJson(execImpl, `repos/${cleanRepo}/rulesets/${existing.id}`, { method: 'PUT', payload });
+    return { dryRun: false, status: 'updated', rulesetId: updated?.id ?? existing.id, branch };
+  }
   try {
     const created = await ghApiJson(execImpl, `repos/${cleanRepo}/rulesets`, { method: 'POST', payload });
     return { dryRun: false, status: 'created', rulesetId: created?.id ?? null, branch };

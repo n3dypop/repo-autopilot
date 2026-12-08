@@ -79,10 +79,22 @@ jobs:
           esac
 
       - name: Checkout child repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # persist-credentials: false — transient GIT_CONFIG_* env never writes tokens to .git/config or argv
+          # and avoids actions/checkout's post-fetch `git submodule foreach` crash on broken/orphaned gitlinks.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch --no-tags --no-recurse-submodules --depth 250 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -100,11 +112,14 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
           git init -q /tmp/repo-autopilot
-          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          git -C /tmp/repo-autopilot remote add origin "${GITHUB_SERVER_URL}/${ENGINE_REPO}.git"
           if [ -n "${AUTOPILOT_PAT:-}" ]; then
             AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
             echo "::add-mask::${AUTH_B64}"
-            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           else
             git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           fi
@@ -235,7 +250,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write" \
             --allowedTools "Read,Grep,Glob,Edit(README.md),Edit(CHANGELOG.md),Edit(docs/**),Write(README.md),Write(CHANGELOG.md),Write(docs/**)" \
-            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**),Edit(.git/*),Write(.git/*),Edit(.git/**),Write(.git/**),Edit(//.git/**),Write(//.git/**)" \
+            --disallowedTools "Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**),Edit(.git/*),Write(.git/*),Edit(.git/**),Write(.git/**),Edit(//.git/**),Write(//.git/**),Read(/proc/*),Read(//proc/**),Read(/opt/hostedtoolcache/*),Read(//opt/hostedtoolcache/**)" \
             < /tmp/ai-work/claude-doc-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: Doc-only gate
@@ -310,7 +325,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
-          BASE_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+          BASE_BRANCH: ${{ github.ref_name || github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           BRANCH="ai/doc-sync-${RUN_ID}"
@@ -323,7 +338,10 @@ jobs:
           git commit -m "docs: sync documentation with implementation (AI weekly audit run ${RUN_ID})"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::${AUTH_B64}"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push "https://github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
           gh label create "$DOC_SYNC_LABEL" --repo "$GITHUB_REPOSITORY" --color 0075CA --description "repo-autopilot Layer 3 documentation sync" 2>/dev/null || true
           gh pr create --repo "$GITHUB_REPOSITORY" --draft --base "$BASE_BRANCH" --head "$BRANCH" \
             --label "$DOC_SYNC_LABEL" --title "docs: sync documentation with implementation (run ${RUN_ID})" \

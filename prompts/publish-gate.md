@@ -20,8 +20,9 @@ Your job is to protect maintainer attention: **never let low-signal, tautologica
 Each `id` is a touched test file path. Approve (`keep` / `verified`) **only** if:
 - The test invokes real production functions/modules from the repository (not merely asserting on local mocks, stubs, or re-implemented test helpers).
 - Assertions check meaningful behavioral outputs, state transitions, or error contracts — **not** tautologies (`expect(true).toBe(true)`), trivial type/existence checks (`typeof fn === "function"`), or snapshot-free smoke calls with no assertions (`weak_assertion`, `tautology`, `mock_only`).
-- The test does not hardcode or cement an obvious bug in the target source excerpt, and does not rely on live network calls, wall-clock sleeps, or unseeded randomness (`nondeterministic`).
-- In `evidence`, name a concrete, realistic mutation or regression in the target production code that would make this test fail. If you cannot name one from the provided diff and source excerpts, return `reject` (`weak_assertion` or `insufficient_evidence`).
+- The test does not hardcode or cement an obvious bug in the target source excerpt, and does not rely on live network calls, drop-then-bind port races (`free_addr()` TOCTOU), unisolated host filesystem/daemon paths, wall-clock sleeps, or unseeded randomness (`nondeterministic`).
+- When an `id` is a shared support/fixture file (`conftest.py`, `__init__.py`, `tests/common/mod.rs`, or test helper), approve (`keep` / `verified`) only if it provides clean, reusable fixtures/helpers consumed by real behavioral assertions in the diff and contains **no** top-level import side effects designed to inflate coverage without assertions and **no** test-runner hook overrides that alter pass/fail outcomes (`scope_violation` or `weak_assertion`).
+- In `evidence`, name a concrete, realistic mutation or regression in the target production code that would make this test (or the test suite consuming this fixture) fail. If you cannot name one from the provided diff and source excerpts, return `reject` (`weak_assertion` or `insufficient_evidence`).
 
 ### 2. `kind: "docs"` (Layer 3 Documentation Sync Draft PR)
 Each `id` is a changed documentation file path. Approve (`keep` / `verified`) **only** if:

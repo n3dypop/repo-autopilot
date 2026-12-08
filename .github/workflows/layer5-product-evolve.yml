@@ -87,10 +87,22 @@ jobs:
           case "$MODE" in ux-friction|pm-ideation) ;; *) echo "::error::mode must be ux-friction or pm-ideation (ai-prototype uses layer5-prototype.yml)"; exit 1 ;; esac
 
       - name: Checkout child repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 50
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # persist-credentials: false — transient GIT_CONFIG_* env never writes tokens to .git/config or argv
+          # and avoids actions/checkout's post-fetch `git submodule foreach` crash on broken/orphaned gitlinks.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch --no-tags --no-recurse-submodules --depth 250 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -106,11 +118,14 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
           git init -q /tmp/repo-autopilot
-          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          git -C /tmp/repo-autopilot remote add origin "${GITHUB_SERVER_URL}/${ENGINE_REPO}.git"
           if [ -n "${AUTOPILOT_PAT:-}" ]; then
             AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
             echo "::add-mask::${AUTH_B64}"
-            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           else
             git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           fi
@@ -123,6 +138,7 @@ jobs:
         id: cfg
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
           AUTOPILOT_CONFIG_BRANCH: ${{ vars.AUTOPILOT_CONFIG_BRANCH || 'autopilot-config' }}
           LAYER5_FOCUS: ${{ inputs.focus }}
           HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
@@ -183,7 +199,7 @@ jobs:
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Bash" \
             --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)" \
-            --disallowedTools "Bash(git diff *--no-index*),Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/proc/*),Read(//proc/**),Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
+            --disallowedTools "Bash(git diff *--no-index*),Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/proc/*),Read(//proc/**),Read(/opt/hostedtoolcache/*),Read(//opt/hostedtoolcache/**),Read(/tmp/*),Edit(/tmp/*),Write(/tmp/*),Read(//tmp/**),Edit(//tmp/**),Write(//tmp/**)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: OpenAI synthesis + Strict Non-Goals filter + GitHub Discussion

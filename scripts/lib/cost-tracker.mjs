@@ -377,9 +377,12 @@ export function normalizeOpenAiRecord(record, defaultModel = null) {
 export function buildCostSummary(input = {}) {
   const {
     repository = null, layer = null, tier = null, runId = null,
-    claudeRaw = null, claudeModel = 'sonnet', openaiRecords = [], pricingData = {}, defaultOpenAiModel = null,
+    claudeRaw = null, claudeRaws = null, claudeModel = 'sonnet', openaiRecords = [], pricingData = {}, defaultOpenAiModel = null,
   } = input;
-  const claudeUsd = extractClaudeCost(claudeRaw, pricingData, claudeModel);
+  const rawList = Array.isArray(claudeRaws) && claudeRaws.length > 0
+    ? claudeRaws.filter((x) => x !== null && x !== undefined)
+    : (claudeRaw !== null && claudeRaw !== undefined ? [claudeRaw] : []);
+  const claudeUsd = roundUsd(rawList.reduce((acc, item) => acc + extractClaudeCost(item, pricingData, claudeModel), 0));
   const openai = (Array.isArray(openaiRecords) ? openaiRecords : [openaiRecords])
     .map((r) => normalizeOpenAiRecord(r, defaultOpenAiModel))
     .filter(Boolean)
@@ -390,7 +393,7 @@ export function buildCostSummary(input = {}) {
     layer,
     tier,
     runId,
-    claude: { model: claudeRaw ? claudeModel : null, usd: claudeUsd, present: claudeRaw !== null && claudeRaw !== undefined },
+    claude: { model: rawList.length > 0 ? claudeModel : null, usd: claudeUsd, present: rawList.length > 0 },
     openai,
     openaiUsd,
     totalUsd: roundUsd(claudeUsd + openaiUsd),
@@ -514,6 +517,7 @@ export async function recordWorkflowCost(options = {}) {
   const {
     env = process.env,
     claudeJsonPath = null,
+    claudeJsonPaths = null,
     claudeRaw: claudeRawInput,
     claudeModel = 'sonnet',
     openaiUsageJsonPaths = [],
@@ -551,7 +555,20 @@ export async function recordWorkflowCost(options = {}) {
     }
   }
 
-  const claudeRaw = claudeRawInput !== undefined ? claudeRawInput : await readJsonOptional(claudeJsonPath, warn, 'claude-json');
+  let claudeRaw = claudeRawInput;
+  let claudeRaws = null;
+  if (claudeRawInput === undefined) {
+    const cPaths = Array.isArray(claudeJsonPaths)
+      ? claudeJsonPaths.filter(Boolean)
+      : (Array.isArray(claudeJsonPath) ? claudeJsonPath.filter(Boolean) : (claudeJsonPath ? [claudeJsonPath] : []));
+    const loaded = [];
+    for (const cp of cPaths) {
+      const parsed = await readJsonOptional(cp, warn, 'claude-json');
+      if (parsed !== null) loaded.push(parsed);
+    }
+    claudeRaw = loaded.length === 1 ? loaded[0] : (loaded.length === 0 ? null : loaded[0]);
+    if (loaded.length > 1) claudeRaws = loaded;
+  }
   let openaiRecords = openaiRecordsInput ?? [];
   if (!openaiRecordsInput) {
     const paths = Array.isArray(openaiUsageJsonPaths) ? openaiUsageJsonPaths : [openaiUsageJsonPaths];
@@ -561,7 +578,7 @@ export async function recordWorkflowCost(options = {}) {
     }
   }
 
-  const summary = buildCostSummary({ repository, layer, tier, runId, claudeRaw, claudeModel, openaiRecords, pricingData, defaultOpenAiModel });
+  const summary = buildCostSummary({ repository, layer, tier, runId, claudeRaw, claudeRaws, claudeModel, openaiRecords, pricingData, defaultOpenAiModel });
   for (const r of summary.openai) if (!r.priced) warn(`no pricing entry for OpenAI model "${r.model}"`);
   const markdown = formatCostSummaryMarkdown(summary);
 
@@ -639,7 +656,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const { values } = parseArgs({
     args: argv,
     options: {
-      'claude-json': { type: 'string' },
+      'claude-json': { type: 'string', multiple: true },
       'claude-model': { type: 'string', default: 'sonnet' },
       'openai-usage-json': { type: 'string', multiple: true },
       'openai-model': { type: 'string' },
@@ -658,7 +675,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   });
   return recordWorkflowCost({
     env,
-    claudeJsonPath: values['claude-json'] ?? null,
+    claudeJsonPaths: values['claude-json'] ?? [],
     claudeModel: values['claude-model'],
     openaiUsageJsonPaths: values['openai-usage-json'] ?? [],
     defaultOpenAiModel: values['openai-model'] ?? null,

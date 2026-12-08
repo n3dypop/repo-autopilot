@@ -198,16 +198,51 @@ export function parseMockOpenAi(data, fallbackModel) {
 
 const SENSITIVE_RE = /(^|\/)(\.env(\.[^/]*)?|\.npmrc|\.pypirc|id_(rsa|ed25519|ecdsa)[^/]*|credentials[^/]*\.json|[^/]*\.(pem|key|p12|pfx|jks|keystore|crt))$/i;
 const SKIP_RE = /(^|\/)(node_modules|vendor|dist|build|coverage|\.git)\/|(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|go\.sum|Cargo\.lock)$|\.(min\.js|map|png|jpe?g|gif|webp|ico|svg|pdf|zip|gz|woff2?|ttf|lock)$/i;
+const MANAGED_CALLER_WORKFLOW_RE = /^\.github\/workflows\/ai-qa-(?:events|schedules)\.ya?ml$/i;
+const CALLER_PINNED_USES_RE = /^[A-Za-z0-9_.-]+\/repo-autopilot\/\.github\/workflows\/layer[1-5]-[A-Za-z0-9_.-]+\.ya?ml@[0-9a-f]{40}$/;
+const CALLER_LEAKED_SECRET_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/;
 const CONFIG_RE = /^(\.github\/workflows\/[^/]+\.ya?ml|\.github\/dependabot\.ya?ml|\.github\/autopilot\/(engineering|product|CLAUDE|PRODUCT)\.md|(.*\/)?(package\.json|pyproject\.toml|setup\.cfg|requirements[^/]*\.txt|go\.mod|Cargo\.toml|wrangler\.toml|wrangler\.jsonc?|Dockerfile|docker-compose[^/]*\.ya?ml)|(CLAUDE|PRODUCT|SECURITY|AGENTS)\.md|config\/[^/]+\.(json|ya?ml|toml))$/i;
 const SECURITY_SRC_RE = /(auth|security|permission|access|session|token|crypto|middleware|polic(y|ies)|acl|rbac|login|admin|secret|guard|sanitiz|validat)/i;
-const ENTRYPOINT_RE = /(^|\/)(index|main|cli|server|app|router|routes)\.(?:[cm]?[jt]sx?|py|go|rs)$/i;
+const ENTRYPOINT_RE = /(^|\/)(?:(index|main|cli|server|app|router|routes)\.(?:[cm]?[jt]sx?|py|go|rs)|SKILL\.md)$/i;
 
 /**
- * Pick and order the files worth sending: config & workflows, docs, child-declared security-critical
- * paths, heuristic security source, then source entrypoints.
+ * True only when `relPath` is a standard `ai-qa-{events,schedules}.yml` caller workflow whose content
+ * passes deterministic safety checks (no `pull_request_target`, no `write-all`, no inline `run:` shell steps,
+ * no hardcoded tokens, and every `uses:` pinned to an immutable 40-char `repo-autopilot` commit SHA).
+ * Any tampered caller workflow returns `false` so Layer 3 includes and audits it!
  */
-export function selectContextFiles(trackedFiles, { securityCriticalGlobs = [] } = {}) {
-  const usable = trackedFiles.filter((p) => p && !SENSITIVE_RE.test(p) && !SKIP_RE.test(p));
+export function isUntamperedManagedCallerWorkflow(relPath, content, { expectedOwner = '' } = {}) {
+  if (!MANAGED_CALLER_WORKFLOW_RE.test(String(relPath ?? '').trim())) return false;
+  if (typeof content !== 'string' || !content.trim()) return false;
+  const codeLines = content.split(/\r?\n/).filter((l) => !/^\s*#/.test(l));
+  const stripped = codeLines.join('\n');
+  if (/\bpull_request_target\b|\bwrite-all\b|^\s*run\s*:/m.test(stripped)) return false;
+  if (!/^permissions:\s*\{\}\s*$/m.test(stripped)) return false;
+  if (CALLER_LEAKED_SECRET_RE.test(stripped)) return false;
+  for (const m of stripped.matchAll(/^\s*autopilot_ref:\s*(.+)$/gm)) {
+    const val = m[1].trim().replace(/^['"]|['"]$/g, '');
+    if (val && !/^[0-9a-f]{40}$/.test(val)) return false;
+  }
+  for (const m of stripped.matchAll(/^\s*(ANTHROPIC_API_KEY|OPENAI_API_KEY|COST_WEBHOOK_URL|COST_WEBHOOK_TOKEN|AUTOPILOT_PAT):\s*(.+)$/gm)) {
+    const val = m[2].trim();
+    if (!/^\$\{\{\s*secrets\.[A-Z0-9_]+\s*\}\}$/.test(val)) return false;
+  }
+  const usesMatches = [...stripped.matchAll(/^\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1].replace(/^['"]|['"]$/g, ''));
+  if (usesMatches.length === 0) return false;
+  const ownerClean = String(expectedOwner ?? '').trim().toLowerCase();
+  return usesMatches.every((u) => {
+    if (!CALLER_PINNED_USES_RE.test(u)) return false;
+    if (ownerClean && !u.toLowerCase().startsWith(`${ownerClean}/repo-autopilot/`)) return false;
+    return true;
+  });
+}
+
+/**
+ * Pick and order the files worth sending: config & workflows, docs, child-declared security-critical paths,
+ * heuristic security source, then source/skill entrypoints.
+ */
+export function selectContextFiles(trackedFiles, { securityCriticalGlobs = [], excludeManagedCallers = false } = {}) {
+  const usable = trackedFiles.filter((p) => p && !SENSITIVE_RE.test(p) && !SKIP_RE.test(p) && (!excludeManagedCallers || !MANAGED_CALLER_WORKFLOW_RE.test(p)));
   const config = usable.filter((p) => CONFIG_RE.test(p));
   const docs = usable.filter((p) => DOC_PATH_RE.test(p));
   const taken = new Set([...config, ...docs]);
@@ -291,6 +326,9 @@ export async function buildAuditContext({ cwd = process.cwd(), repo = null, tier
       continue;
     }
     if (content.includes('\0')) continue;
+    // Skip untampered `ai-qa-{events,schedules}.yml` caller boilerplate, while keeping any tampered caller in audit scope!
+    const expectedCallerOwner = typeof repo === 'string' && repo.includes('/') ? repo.split('/')[0] : '';
+    if (isUntamperedManagedCallerWorkflow(rel, content, { expectedOwner: expectedCallerOwner })) continue;
     const text = truncateUtf8(content, Math.min(MAX_FILE_BYTES, budget));
     budget -= Buffer.byteLength(text, 'utf8');
     included.push(rel);
@@ -563,6 +601,7 @@ export async function publishWeeklyAuditIssue(options = {}) {
     publishGate = false,
     publishGateImpl = runPublishGate,
     publishGateArgs = null,
+    suppressLowOnlyHealthy = undefined,
     fetchImpl = globalThis.fetch,
     apiBaseUrl = DEFAULT_API_BASE_URL,
     maxPages = DEFAULT_MAX_PAGES,
@@ -594,6 +633,21 @@ export async function publishWeeklyAuditIssue(options = {}) {
   const { fresh: dedupedFresh, suppressed } = deduplicateFindingsAgainstOpenIssues(audit.findings, openIssues);
   if (suppressed.length) logger.log?.(`layer3: suppressed ${suppressed.length} already-open finding(s): ${suppressed.map((s) => s.fingerprint).join(', ')}`);
   if (dedupedFresh.length === 0) return { action: 'none', issueNumber: existing?.number ?? null, fresh: [], suppressed, gateRejected: [], body: null };
+
+  const shouldSuppressLowOnly = suppressLowOnlyHealthy ?? (meta?.tier === 'B');
+  const existingCanFitPreGate = Boolean(existing && appendFitsIssueBody(existing.body, dedupedFresh, { weekKey, now }));
+  // Short-circuit BEFORE calling the paid upper-tier publish-gate when the repository's full audit health is
+  // `healthy`, all net-new findings are `low` severity, and publishing would create a brand-new or overflow Issue.
+  if (
+    shouldSuppressLowOnly
+    && !existingCanFitPreGate
+    && audit.overall_health === 'healthy'
+    && dedupedFresh.length > 0
+    && dedupedFresh.every((f) => f.severity === 'low')
+  ) {
+    logger.log?.(`layer3: skipping Issue creation before publish-gate (${dedupedFresh.length} low-severity finding(s) only on healthy repository).`);
+    return { action: 'skipped-low-only', issueNumber: existing?.number ?? null, fresh: dedupedFresh, suppressed, gateRejected: [], body: null };
+  }
 
   let fresh = dedupedFresh;
   let gateRejected = [];
@@ -640,6 +694,16 @@ export async function publishWeeklyAuditIssue(options = {}) {
     if (dryRun) return { action: 'dry-run', wouldAction: 'update', issueNumber: existing.number ?? null, fresh, suppressed, gateRejected, body, title };
     const { data } = await ghRequest(fetchImpl, `${base}/issues/${Number(existing.number)}`, { method: 'PATCH', token, body: { body } });
     return { action: 'updated', issueNumber: data?.number ?? existing.number, url: data?.html_url ?? null, fresh, suppressed, gateRejected, body, title };
+  }
+
+  if (
+    shouldSuppressLowOnly
+    && audit.overall_health === 'healthy'
+    && fresh.length > 0
+    && fresh.every((f) => f.severity === 'low')
+  ) {
+    logger.log?.(`layer3: skipping new/overflow Issue creation (${fresh.length} low-severity finding(s) only on healthy repository).`);
+    return { action: 'skipped-low-only', issueNumber: existing?.number ?? null, fresh, suppressed, gateRejected, body: null };
   }
 
   const overflow = Boolean(existing);
@@ -945,6 +1009,18 @@ export async function runLayer3Audit(options = {}) {
     logger,
   });
   if (issue.body) await writeOut(issueBodyOut, issue.body, writeFileImpl, mkdirImpl);
+  if (issue.action === 'skipped-low-only' && env?.GITHUB_STEP_SUMMARY && Array.isArray(issue.fresh) && issue.fresh.length) {
+    const summaryLines = [
+      '',
+      `### Layer 3 Weekly Audit — Low-Severity Hygiene Notes (${weekKey}, Issue Suppressed)`,
+      '',
+      `Repository health is **healthy**; ${issue.fresh.length} \`low\`-severity note(s) were recorded here instead of opening a new Issue:`,
+      '',
+      ...issue.fresh.map((f) => `- **${sanitizeText(f.title, { inline: true })}** (\`${sanitizeText(f.file, { inline: true })}${f.line ? `:${f.line}` : ''}\`) — ${sanitizeText(f.remediation, { inline: true })}`),
+      '',
+    ].join('\n');
+    try { await appendFile(env.GITHUB_STEP_SUMMARY, summaryLines, 'utf8'); } catch { /* non-fatal */ }
+  }
 
   if (audit.doc_drift_targets.length) {
     const instructions = await readFileImpl(syncPromptPath, 'utf8');

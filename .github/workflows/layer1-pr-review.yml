@@ -91,11 +91,28 @@ jobs:
 
       - name: Checkout child repository
         if: steps.ctx.outputs.skip != 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CHECKOUT_REF: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # fetch-depth: 0 / ref: ${{ github.event.pull_request.head.sha }} / persist-credentials: false
+          # Transient GIT_CONFIG_* env never writes tokens to .git/config or process argv, and --no-recurse-submodules
+          # avoids actions/checkout's post-fetch `git submodule foreach` crash on broken/orphaned gitlinks.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          FETCH_REFS=("$CHECKOUT_REF")
+          if [ -n "${BASE_SHA:-}" ]; then FETCH_REFS+=("$BASE_SHA"); fi
+          if [ -n "${BASE_REF:-}" ]; then FETCH_REFS+=("+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"); fi
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch --no-tags --no-recurse-submodules origin "${FETCH_REFS[@]}"
+          git checkout -q --detach "$CHECKOUT_REF"
 
       - name: Set up Node.js 22
         if: steps.ctx.outputs.skip != 'true'
@@ -115,11 +132,14 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
           git init -q /tmp/repo-autopilot
-          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          git -C /tmp/repo-autopilot remote add origin "${GITHUB_SERVER_URL}/${ENGINE_REPO}.git"
           if [ -n "${AUTOPILOT_PAT:-}" ]; then
             AUTH_B64="$(printf 'x-access-token:%s' "$AUTOPILOT_PAT" | base64 -w0)"
             echo "::add-mask::${AUTH_B64}"
-            git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           else
             git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           fi
@@ -142,7 +162,7 @@ jobs:
             --base-ref "${BASE_REF:-}" \
             --engineering-out /tmp/ai-work/baseline-CLAUDE.md \
             --product-out /tmp/ai-work/baseline-PRODUCT.md
-          if DIFF_BASE="$(git merge-base "origin/${BASE_REF}" "$HEAD_SHA" 2>/dev/null)" && [ -n "$DIFF_BASE" ]; then
+          if [ -n "${BASE_SHA:-}" ] && DIFF_BASE="$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)" && [ -n "$DIFF_BASE" ]; then
             git -c core.quotepath=false diff --no-color "${DIFF_BASE}" "${HEAD_SHA}" > /tmp/ai-work/pr.diff
           else
             git -c core.quotepath=false diff --no-color "${BASE_SHA}...${HEAD_SHA}" > /tmp/ai-work/pr.diff
@@ -217,7 +237,7 @@ jobs:
             --add-dir /tmp/ai-work/prompt \
             --tools "Read,Grep,Glob,Bash" \
             --allowedTools "Read,Grep,Glob,Bash(git diff *),Bash(git log *)" \
-            --disallowedTools "Bash(git diff *--no-index*),Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/proc/*),Read(//proc/**),Read(/etc/*),Read(//etc/**),Read(//home/runner/work/_temp/**),Read(/tmp/repo-autopilot/*),Read(//tmp/repo-autopilot/**),Edit(/tmp/*),Edit(//tmp/**),Write(/tmp/*),Write(//tmp/**)" \
+            --disallowedTools "Bash(git diff *--no-index*),Bash(git diff *--output*),Bash(git diff *-o *),Bash(git diff *--ext-diff*),Bash(git diff *--textconv*),Bash(git log *--output*),Read(/proc/*),Read(//proc/**),Read(/opt/hostedtoolcache/*),Read(//opt/hostedtoolcache/**),Read(/etc/*),Read(//etc/**),Read(//home/runner/work/_temp/**),Read(/tmp/repo-autopilot/*),Read(//tmp/repo-autopilot/**),Edit(/tmp/*),Edit(//tmp/**),Write(/tmp/*),Write(//tmp/**)" \
             < /tmp/ai-work/claude-prompt.md > /tmp/ai-work/claude-raw.json
 
       - name: OpenAI adversarial audit and PR comment

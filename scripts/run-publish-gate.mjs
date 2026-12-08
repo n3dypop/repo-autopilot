@@ -62,7 +62,17 @@ const isUnsafeRelPath = (p) => {
 };
 
 // Sensitive / secret / lockfile / artifact paths that must NEVER be read into OpenAI gate prompts.
-const SENSITIVE_OR_ARTIFACT_PATH_RE = /(?:^|\/)(?:\.env[^/]*|secrets?(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|\.gnupg(?:\/|$)|\.npmrc$|\.pypirc$|\.netrc$|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.|$)|[^/]*-lock\.json$|npm-shrinkwrap\.json$|pnpm-lock\.ya?ml$|(?:dist|build|node_modules|\.git)\/)|\.(?:env[^/]*|lockb?|pem|key|p12|pfx|jks|keystore|kdbx|asc|gpg|der|secret[^/]*|min\.js|min\.css|map)$/i;
+const SENSITIVE_OR_ARTIFACT_PATH_RE = /(?:^|\/)(?:\.env[^/]*|secrets?(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|\.gnupg(?:\/|$)|\.terraform(?:\/|$)|\.npmrc$|\.pypirc$|\.netrc$|kubeconfig$|credentials[^/]*\.json$|service[-_]?account[^/]*\.json$|token[^/]*\.json$|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.|$)|[^/]*-lock\.json$|npm-shrinkwrap\.json$|pnpm-lock\.ya?ml$|(?:dist|build|node_modules|\.git)\/)|\.(?:env[^/]*|lockb?|pem|key|p12|pfx|jks|keystore|kdbx|asc|gpg|der|tfvars|secret[^/]*|min\.js|min\.css|map)$/i;
+
+function fenceCodeBlock(content, lang = '') {
+  const text = String(content ?? '');
+  let maxRun = 3;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  const fence = '`'.repeat(Math.max(4, maxRun + 1));
+  return `${fence}${lang}\n${text}\n${fence}`;
+}
 
 export function isSensitiveGatePath(relPath) {
   const norm = String(relPath ?? '').trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
@@ -252,25 +262,41 @@ export async function readWorkspaceFileSafe(workspace, relRaw, {
   if (isSensitiveGatePath(rel)) return null;
   const wsReal = await realpathImpl(workspace).catch(() => null);
   if (!wsReal) return null;
-  const abs = path.join(wsReal, ...rel.split('/'));
-  const st = await lstatImpl(abs).catch(() => null);
-  if (!st || st.isSymbolicLink?.() || !st.isFile()) return null;
-  if (typeof st.size === 'number' && st.size > MAX_RAW_READ_BYTES) return null;
-  const fileReal = await realpathImpl(abs).catch(() => null);
-  const normWs = String(wsReal).replace(/\\/g, '/').replace(/\/+$/, '');
-  const normReal = typeof fileReal === 'string' ? fileReal.replace(/\\/g, '/') : '';
-  if (!normReal || (normReal !== normWs && !normReal.startsWith(`${normWs}/`))) return null;
-  const resolvedRel = normReal.slice(normWs.length).replace(/^\/+/, '');
-  if (isSensitiveGatePath(resolvedRel)) return null;
 
-  if (requireTracked) {
-    const tracked = await execImpl('git', ['ls-files', '--error-unmatch', '--', resolvedRel], { cwd: wsReal }).then(() => true, () => false);
-    if (!tracked) return null;
+  let text = null;
+  if (requireTracked && isGitRepo) {
+    // Fail-closed immutable HEAD blob read: verify regular blob mode via `ls-tree` and read exact object ID via `git show <blobSha>`.
+    const lsTreeOut = await execImpl('git', ['ls-tree', 'HEAD', '--', `:(literal)${rel}`], { cwd: wsReal }).then((s) => String(s ?? ''), () => null);
+    if (lsTreeOut === null) return null;
+    const trimmed = lsTreeOut.trim();
+    if (!trimmed) return null;
+    const m = trimmed.match(/^(\d+)\s+(\w+)\s+([0-9a-f]{40}(?:[0-9a-f]{24})?)\t(.+)$/i);
+    if (!m || m[2] !== 'blob' || (m[1] !== '100644' && m[1] !== '100755')) return null;
+    const blobSha = m[3];
+    const blobText = await execImpl('git', ['show', blobSha], { cwd: wsReal }).then((s) => String(s ?? ''), () => null);
+    if (blobText === null || Buffer.byteLength(blobText, 'utf8') > MAX_RAW_READ_BYTES) return null;
+    text = blobText;
+  } else {
+    const abs = path.join(wsReal, ...rel.split('/'));
+    const st = await lstatImpl(abs).catch(() => null);
+    if (!st || st.isSymbolicLink?.() || !st.isFile()) return null;
+    if (typeof st.size === 'number' && st.size > MAX_RAW_READ_BYTES) return null;
+    const fileReal = await realpathImpl(abs).catch(() => null);
+    const normWs = String(wsReal).replace(/\\/g, '/').replace(/\/+$/, '');
+    const normReal = typeof fileReal === 'string' ? fileReal.replace(/\\/g, '/') : '';
+    if (!normReal || (normReal !== normWs && !normReal.startsWith(`${normWs}/`))) return null;
+    const resolvedRel = normReal.slice(normWs.length).replace(/^\/+/, '');
+    if (isSensitiveGatePath(resolvedRel)) return null;
+
+    if (requireTracked) {
+      const tracked = await execImpl('git', ['ls-files', '--error-unmatch', '--', `:(literal)${resolvedRel}`], { cwd: wsReal }).then(() => true, () => false);
+      if (!tracked) return null;
+    }
+    text = await readFileImpl(abs, 'utf8').catch(() => null);
   }
 
-  const text = await readFileImpl(abs, 'utf8').catch(() => null);
   if (typeof text !== 'string' || text.includes('\0')) return null;
-  const cleaned = text.replace(/\r\n?/g, '\n').replace(/`{4,}/g, "'''");
+  const cleaned = text.replace(/\r\n?/g, '\n');
   const start = Number.isInteger(lineStart) && lineStart > 0 ? lineStart : parsed.lineStart;
   const end = Number.isInteger(lineEnd) && lineEnd > 0 ? lineEnd : (parsed.lineEnd ?? start);
   if (Number.isInteger(start) && start > 0) {
@@ -332,6 +358,132 @@ async function collectFilesUnifiedDiff({ workspace, files, execImpl = defaultExe
   return { ok: true, diffText: san.text };
 }
 
+/**
+ * Discover repo-relative candidate paths for sibling test helpers imported by candidate test diffs
+ * (e.g. `./helpers.js` -> `packages/worker/test/helpers.ts`, `mod common;` -> `tests/common/mod.rs`,
+ * `tests/conftest.py`) so Gate 5 never rejects valid tests with `insufficient_evidence` on shared fixtures.
+ */
+export function extractTestHelperCandidates(files = [], diffText = '', excludePaths = new Set()) {
+  const out = [];
+  const seen = new Set([...excludePaths]);
+  const add = (rel) => {
+    const norm = path.posix.normalize(String(rel ?? '').trim().replace(/\\/g, '/')).replace(/^(?:\.\/)+/, '');
+    if (!norm || norm === '.' || isUnsafeRelPath(norm) || isSensitiveGatePath(norm) || seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+
+  // Partition diff sections per test file so relative imports resolve against the importing file's directory.
+  const sections = String(diffText ?? '').split(/^(?=diff --git )/m).filter((s) => s.startsWith('diff --git '));
+  for (const sec of sections) {
+    const plusMatch = sec.match(/^\+\+\+\s+(?:b\/|"b\/)([^"\r\n]+)"?\s*$/m);
+    const headerMatch = sec.match(/^diff --git "?a\/.+?"? "?b\/([^"\r\n]+)"?\s*$/m);
+    const importer = (plusMatch ? plusMatch[1] : (headerMatch ? headerMatch[1] : (files[0] ?? ''))).trim();
+    if (!importer || importer === '/dev/null' || isUnsafeRelPath(importer)) continue;
+    const baseDir = path.posix.dirname(importer);
+    // Inspect both context and added lines (never removed `-` lines) so imports untouched on existing test edits still resolve.
+    const activeLines = sec
+      .split(/\r?\n/)
+      .filter((l) => (l.startsWith('+') && !l.startsWith('+++')) || l.startsWith(' '))
+      .map((l) => l.slice(1))
+      .join('\n');
+
+    for (const m of activeLines.matchAll(/(?:from\s+|import\s+(?:[^'"\r\n]+?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)['"](\.\.?\/[^'"\r\n]+)['"]/g)) {
+      const spec = m[1].trim();
+      const joined = path.posix.join(baseDir, spec);
+      const stripped = joined.replace(/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/, '');
+      for (const suffix of ['', '.ts', '.tsx', '.mts', '.mjs', '.js', '.cjs', '/index.ts', '/index.mjs', '/index.js']) {
+        add(`${stripped}${suffix}`);
+      }
+      add(joined);
+    }
+
+    if (importer.endsWith('.rs')) {
+      for (const m of activeLines.matchAll(/^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/gm)) {
+        const modName = m[1];
+        add(path.posix.join(baseDir, `${modName}.rs`));
+        add(path.posix.join(baseDir, modName, 'mod.rs'));
+      }
+    }
+
+    if (importer.endsWith('.py')) {
+      let curDir = baseDir;
+      while (curDir && curDir !== '.' && curDir !== '/') {
+        add(path.posix.join(curDir, 'conftest.py'));
+        curDir = path.posix.dirname(curDir);
+      }
+      add('conftest.py');
+      add('tests/conftest.py');
+      for (const m of activeLines.matchAll(/^\s*from\s+(\.+[A-Za-z0-9_.]*)\s+import\s+([A-Za-z0-9_,\s]+)/gm)) {
+        const dotsMatch = m[1].match(/^(\.+)(.*)$/);
+        if (!dotsMatch) continue;
+        const upCount = Math.max(0, dotsMatch[1].length - 1);
+        let anchor = baseDir;
+        for (let i = 0; i < upCount; i++) anchor = path.posix.dirname(anchor);
+        const modRest = dotsMatch[2].replace(/\./g, '/');
+        if (modRest) {
+          add(path.posix.join(anchor, `${modRest}.py`));
+        } else {
+          for (const sym of m[2].split(',').map((s) => s.trim()).filter(Boolean)) {
+            add(path.posix.join(anchor, `${sym}.py`));
+          }
+        }
+      }
+      for (const m of activeLines.matchAll(/^\s*from\s+(tests(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s+import\b/gm)) {
+        add(`${m[1].replace(/\./g, '/')}.py`);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract referenced repository paths (workflows, source modules, scripts, manifests) mentioned in added/context
+ * documentation diff lines or drift summaries so Gate 5 (`kind=docs`) can verify claims against tracked files.
+ */
+export function extractDocReferencedPaths(diffText = '', driftTargets = []) {
+  const out = [];
+  const seen = new Set();
+  const add = (rel) => {
+    const parsed = parsePathAndLineRange(rel);
+    const norm = path.posix.normalize(String(parsed.rel ?? '').trim().replace(/\\/g, '/')).replace(/^(?:\.\/)+/, '');
+    if (!norm || norm === '.' || isUnsafeRelPath(norm) || isSensitiveGatePath(norm) || seen.has(norm)) return;
+    seen.add(norm);
+    out.push(parsed.lineStart ? `${norm}:${parsed.lineStart}${parsed.lineEnd && parsed.lineEnd !== parsed.lineStart ? `-${parsed.lineEnd}` : ''}` : norm);
+  };
+
+  for (const t of Array.isArray(driftTargets) ? driftTargets : []) {
+    if (t?.code_reference) add(String(t.code_reference));
+  }
+
+  const activeDiffLines = String(diffText ?? '')
+    .split(/\r?\n/)
+    .filter((l) => !l.startsWith('-') && !l.startsWith('diff --git ') && !l.startsWith('+++ '))
+    .map((l) => (l.startsWith('+') || l.startsWith(' ') ? l.slice(1) : l))
+    .join('\n');
+
+  const combinedText = [
+    activeDiffLines,
+    ...(Array.isArray(driftTargets) ? driftTargets.map((t) => `${t?.code_reference ?? ''} ${t?.drift_summary ?? ''}`) : []),
+  ].join('\n');
+
+  const pathRe = /(?:\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml|(?:src|apps|packages|crates|cmd|internal|pkg|lib|scripts|tools|include|driver|examples)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?::\d+(?:-\d+)?)?/g;
+  for (const m of combinedText.matchAll(pathRe)) {
+    add(m[0]);
+  }
+  if (/\b(?:CI|Release)\s+workflows?\b|\bworkflow\s+permissions?\b/i.test(combinedText)) {
+    add('.github/workflows/ci.yml');
+    add('.github/workflows/check.yml');
+    add('.github/workflows/release.yml');
+    add('.github/workflows/build.yml');
+  }
+  add('package.json');
+  add('Cargo.toml');
+  add('pyproject.toml');
+  add('go.mod');
+  return out;
+}
+
 export async function buildTestsGateInput({
   repo, tier, workspace, files = [], targets = [], claudeMd = '', diffText: diffInput = null,
   execImpl = defaultExec, readFileImpl = readFile, lstatImpl = lstat, realpathImpl = realpath,
@@ -351,12 +503,17 @@ export async function buildTestsGateInput({
 
   const targetList = Array.isArray(targets) ? targets : (Array.isArray(targets?.targets) ? targets.targets : []);
   const activeTargets = targetList.slice(0, 6);
-  const perTargetBudget = Math.max(2048, Math.floor(MAX_SOURCE_CONTEXT_BYTES / Math.max(1, activeTargets.length)));
+  const helperCandidates = extractTestHelperCandidates(files, diffText, new Set(files.map((f) => String(f ?? '').trim())));
+  const helperBudgetTotal = helperCandidates.length ? Math.floor(MAX_SOURCE_CONTEXT_BYTES * 0.25) : 0;
+  const targetBudgetTotal = MAX_SOURCE_CONTEXT_BYTES - helperBudgetTotal;
+  const perTargetBudget = Math.max(2048, Math.floor(targetBudgetTotal / Math.max(1, activeTargets.length)));
   const isGitRepo = workspace ? await execImpl('git', ['rev-parse', '--is-inside-work-tree'], { cwd: workspace }).then(() => true, () => false) : false;
   const excerpts = [];
+  const loadedSourceSet = new Set(files.map((f) => String(f ?? '').trim()));
   for (const t of activeTargets) {
     const srcRel = t?.source_file ?? t?.file;
     if (!srcRel) continue;
+    loadedSourceSet.add(parsePathAndLineRange(srcRel).rel);
     const uncov = Array.isArray(t?.uncovered_lines) && t.uncovered_lines.length ? t.uncovered_lines.filter((n) => Number.isInteger(n) && n > 0) : [];
     const lineStart = uncov.length ? Math.min(...uncov) : null;
     const lineEnd = uncov.length ? Math.min(lineStart + 120, Math.max(...uncov)) : null;
@@ -372,7 +529,29 @@ export async function buildTestsGateInput({
       realpathImpl,
     });
     if (content !== null) {
-      excerpts.push(`### ${srcRel}\n\`\`\`\n${content}\n\`\`\``);
+      excerpts.push(`### ${srcRel}\n${fenceCodeBlock(content)}`);
+    }
+  }
+
+  const helperExcerpts = [];
+  let remainingHelperBudget = helperBudgetTotal;
+  for (const helperRel of helperCandidates) {
+    if (loadedSourceSet.has(helperRel)) continue;
+    if (helperExcerpts.length >= 4 || remainingHelperBudget < 512) break;
+    const maxBytes = Math.min(3072, remainingHelperBudget);
+    const content = await readWorkspaceFileSafe(workspace, helperRel, {
+      maxBytes,
+      requireTracked: true,
+      isGitRepo,
+      execImpl,
+      readFileImpl,
+      lstatImpl,
+      realpathImpl,
+    });
+    if (content !== null) {
+      loadedSourceSet.add(helperRel);
+      remainingHelperBudget -= Buffer.byteLength(content, 'utf8');
+      helperExcerpts.push(`### ${helperRel}\n${fenceCodeBlock(content)}`);
     }
   }
 
@@ -391,6 +570,7 @@ export async function buildTestsGateInput({
     '```',
     '',
     ...(excerpts.length ? ['## Production Target Source Excerpts (read-only from clean checkout)', '', ...excerpts, ''] : []),
+    ...(helperExcerpts.length ? ['## Referenced Test Helper Excerpts (read-only from clean checkout)', '', ...helperExcerpts, ''] : []),
     '## Candidate Test Diff',
     '',
     '````diff',
@@ -418,16 +598,23 @@ export async function buildDocsGateInput({
   }
 
   const driftTargets = Array.isArray(audit?.doc_drift_targets) ? audit.doc_drift_targets : [];
-  const refs = [...new Set([
-    ...driftTargets.map((t) => String(t?.code_reference ?? '').trim()).filter(Boolean),
-    'package.json',
-    'Cargo.toml',
-    'pyproject.toml',
-  ])].slice(0, 8);
-  const perRefBudget = Math.max(1536, Math.floor(MAX_SOURCE_CONTEXT_BYTES / Math.max(1, refs.length)));
+  const refs = extractDocReferencedPaths(diffText, driftTargets);
   const isGitRepo = workspace ? await execImpl('git', ['rev-parse', '--is-inside-work-tree'], { cwd: workspace }).then(() => true, () => false) : false;
   const excerpts = [];
-  for (const ref of refs) {
+  let remainingDocRefBudget = MAX_SOURCE_CONTEXT_BYTES;
+  // Always ensure root manifests stay represented when present even if many code paths were mentioned.
+  const rootManifests = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod'];
+  const orderedRefs = [
+    ...refs.filter((r) => !rootManifests.includes(r)).slice(0, 8),
+    ...rootManifests.filter((m) => refs.includes(m)),
+    ...refs.filter((r) => !rootManifests.includes(r)).slice(8),
+  ];
+  const triedRefs = new Set();
+  for (const ref of orderedRefs) {
+    if (triedRefs.has(ref)) continue;
+    triedRefs.add(ref);
+    if (excerpts.length >= 10 || remainingDocRefBudget < 768) break;
+    const perRefBudget = Math.min(3072, remainingDocRefBudget);
     const content = await readWorkspaceFileSafe(workspace, ref, {
       maxBytes: perRefBudget,
       requireTracked: true,
@@ -438,7 +625,8 @@ export async function buildDocsGateInput({
       realpathImpl,
     });
     if (content !== null) {
-      excerpts.push(`### ${ref}\n\`\`\`\n${content}\n\`\`\``);
+      remainingDocRefBudget -= Buffer.byteLength(content, 'utf8');
+      excerpts.push(`### ${ref}\n${fenceCodeBlock(content)}`);
     }
   }
 
@@ -496,7 +684,7 @@ export async function buildFindingsGateInput({
       realpathImpl,
     });
     if (numbered === null) continue;
-    excerpts.push(`### ${rel} (around L${lineNum})\n\`\`\`\n${numbered}\n\`\`\``);
+    excerpts.push(`### ${rel} (around L${lineNum})\n${fenceCodeBlock(numbered)}`);
   }
   const expectedIds = findings.map((f) => String(f.fingerprint));
   const input = [
@@ -830,9 +1018,9 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve
 if (isMain) {
   try {
     const res = await main();
-    if (!res.approved) process.exitCode = 1;
+    if (!res.approved) process.exitCode = res.source === 'error' ? 2 : 1;
   } catch (err) {
     console.error(`::error::publish-gate: ${err?.message ?? err}`);
-    process.exitCode = 1;
+    process.exitCode = 2;
   }
 }

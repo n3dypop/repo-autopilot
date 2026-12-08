@@ -41,7 +41,7 @@ export const WORKSPACE_PRODUCT_CANDIDATES = Object.freeze([
 
 const SAFE_REF_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 const SAFE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const SAFE_SERVER_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._/-]*)?$/;
+const SAFE_SERVER_RE = /^(?:https:\/\/[A-Za-z0-9.-]+(?::\d+)?|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?)(?:\/[A-Za-z0-9._/-]*)?$/;
 const MISSING_REMOTE_REF_RE = /couldn't find remote ref|no such remote ref|remote ref does not exist|not found.*refs\/heads\//i;
 
 export function assertSafeRefName(ref, label = 'git ref') {
@@ -168,8 +168,10 @@ export async function fetchAutopilotConfig(options = {}) {
       const lsOut = await execImpl('git', ['-C', bareDir, 'ls-tree', refName, '--', ...candidates], {});
       const entries = new Map();
       for (const line of String(lsOut ?? '').split(/\r?\n/)) {
-        const m = line.match(/^(\d+)\s+(\w+)\s+([0-9a-f]{40})\t(.+)$/i);
-        if (m) entries.set(m[4], { mode: m[1], type: m[2], sha: m[3] });
+        if (!line.trim()) continue;
+        const m = line.match(/^(\d+)\s+(\w+)\s+([0-9a-f]{40}(?:[0-9a-f]{24})?)\t(.+)$/i);
+        if (!m) throw new Error(`Unexpected git ls-tree entry for ${prefixLabel}`);
+        entries.set(m[4], { mode: m[1], type: m[2], sha: m[3] });
       }
       for (const rel of candidates) {
         const entry = entries.get(rel);

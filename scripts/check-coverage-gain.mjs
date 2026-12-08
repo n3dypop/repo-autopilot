@@ -185,18 +185,58 @@ export function expandTestCommand(template, files) {
 
 function defaultExec(command, { cwd, logger }) {
   logger.log?.(`$ ${command}`);
-  const r = spawnSync(command, { cwd, shell: true, stdio: 'inherit' });
+  const r = process.platform === 'win32'
+    ? spawnSync(command, { cwd, shell: true, stdio: 'inherit' })
+    : spawnSync('bash', ['-euo', 'pipefail', '-c', command], { cwd, stdio: 'inherit' });
   return { exitCode: r.status ?? 1, error: r.error?.message };
 }
 
 /**
- * Gate 3: run every touched test file `runs` consecutive times. Any failing command fails the run.
- * @param {{ cmdTemplate: string, files: string[], runs?: number, cwd?: string, execImpl?: Function, logger?: object }} opts
+ * True for shared test fixture / package marker modules (`conftest.py`, `__init__.py`, `tests/common/mod.rs`,
+ * `tests/helpers.py`) located inside a test directory (or root `conftest.py`) that are permitted by Gate 1
+ * `test_file_regex` but contain zero standalone test entrypoints when passed individually to `pytest <file>`
+ * (exit code 5) or `cargo test --test <stem>`. Production paths like `src/helpers/mod.rs` NEVER match.
  */
-export async function verifyConsecutiveTestRuns({ cmdTemplate, files, runs = DEFAULT_CONSECUTIVE_RUNS, cwd = process.cwd(), execImpl = defaultExec, logger = console }) {
+const TEST_ROOT_PREFIX_RE = /^(?:(?:packages|apps|crates|services|libs|modules|plugins)\/[^/]+\/)*(?:tests?|__tests__)\//;
+// Note: In Rust Cargo, top-level `tests/<name>.rs` (even `tests/helpers.rs`) IS an executable integration test target,
+// whereas nested `tests/<subdir>/*.rs` (e.g. `tests/common/mod.rs`) is a non-executable module.
+const NON_EXECUTABLE_TEST_SUPPORT_LEAF_RE = /^(?:(?:[^/]+\/)*(?:conftest\.py|__init__\.py)|(?:[^/]+\/)+(?:mod|[A-Za-z0-9_-]+)\.rs|(?:[^/]+\/)*(?:helpers?|utils?|support|fixtures?|factories|test_helpers?)\.py)$/;
+
+export function isTestSupportOnlyFile(relPath) {
+  const norm = String(relPath ?? '').trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+  if (!norm) return false;
+  if (norm === 'conftest.py') return true;
+  const m = norm.match(TEST_ROOT_PREFIX_RE);
+  if (!m) return false;
+  const subPath = norm.slice(m[0].length);
+  return Boolean(subPath) && NON_EXECUTABLE_TEST_SUPPORT_LEAF_RE.test(subPath);
+}
+
+/**
+ * Gate 3: run every touched executable test file `runs` consecutive times. Any failing command fails the run.
+ * Shared fixture-only modules (`conftest.py`, `__init__.py`, `tests/common/mod.rs`) are excluded from per-file
+ * invocation when at least one executable test file is present; if ONLY support files were touched, `suiteCmd`
+ * is executed `runs` consecutive times (failing closed when `suiteCmd` is unset).
+ * @param {{ cmdTemplate: string, files: string[], suiteCmd?: string, runs?: number, cwd?: string, execImpl?: Function, logger?: object }} opts
+ */
+export async function verifyConsecutiveTestRuns({ cmdTemplate, files, suiteCmd = '', runs = DEFAULT_CONSECUTIVE_RUNS, cwd = process.cwd(), execImpl = defaultExec, logger = console }) {
   const list = (files ?? []).filter((f) => typeof f === 'string' && f.trim());
   if (list.length === 0) return { ok: false, failedRun: null, runs: [], reason: 'no test files to run' };
-  const commands = expandTestCommand(cmdTemplate, list);
+  const runnableFiles = list.filter((f) => !isTestSupportOnlyFile(f));
+  let commands;
+  if (runnableFiles.length > 0) {
+    commands = expandTestCommand(cmdTemplate, runnableFiles);
+  } else if (typeof suiteCmd === 'string' && suiteCmd.trim()) {
+    commands = [suiteCmd.trim()];
+  } else {
+    return {
+      ok: false,
+      failedRun: null,
+      runs: [],
+      commands: [],
+      reason: 'only non-executable test support file(s) touched and no --suite-cmd fallback provided',
+    };
+  }
   const result = await runConsecutiveChecks(async (run) => {
     for (const command of commands) {
       const r = await execImpl(command, { cwd, run, logger });
@@ -336,6 +376,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       'manifest-out': { type: 'string' },
       'manifest-in': { type: 'string' },
       cmd: { type: 'string' },
+      'suite-cmd': { type: 'string' },
       files: { type: 'string', multiple: true },
       'files-from': { type: 'string' },
       runs: { type: 'string', default: String(DEFAULT_CONSECUTIVE_RUNS) },
@@ -375,7 +416,15 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     if (!values.cmd) throw new Error('--cmd is required for --mode consecutive-test');
     const runs = Number(values.runs);
     if (!Number.isInteger(runs) || runs < 1) throw new Error('--runs must be a positive integer');
-    result = await verifyConsecutiveTestRuns({ cmdTemplate: values.cmd, files: await readFilesList(values), runs, cwd, execImpl, logger });
+    result = await verifyConsecutiveTestRuns({
+      cmdTemplate: values.cmd,
+      suiteCmd: values['suite-cmd'] ?? '',
+      files: await readFilesList(values),
+      runs,
+      cwd,
+      execImpl,
+      logger,
+    });
     logger.log(`layer2 gate 3 (consecutive-test x${runs}): ${result.ok ? 'PASS' : 'FAIL'} — ${result.reason}`);
   } else {
     if (!SUPPORTED_RUNTIMES.includes(values.runtime)) throw new Error(`--runtime must be one of ${SUPPORTED_RUNTIMES.join('|')}`);

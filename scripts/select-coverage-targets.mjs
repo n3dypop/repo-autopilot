@@ -262,7 +262,7 @@ export function buildClaudeAllowedTools(cfg, { useWrapper = true } = {}) {
   };
   if (cfg.test_single) {
     const prefix = cfg.test_single.split(/\{file\}|<file>|\{dir\}|\{files\}|\{stem\}/)[0].trim();
-    if (prefix) add(`${prefix} *`);
+    if (prefix) add(prefix.endsWith('/') ? `${prefix}*` : `${prefix} *`);
   }
   if (cfg.test) { add(cfg.test); add(`${cfg.test} *`); }
   if (cfg.typecheck) add(cfg.typecheck);
@@ -351,8 +351,8 @@ const SOURCE_EXT = Object.freeze({
   python: /\.py$/,
   go: /\.go$/,
 });
-const EXCLUDED_DIR_RE = /(^|\/)(node_modules|vendor|dist|build|out|coverage|\.next|\.nuxt|__pycache__|\.venv|venv|site-packages|migrations|testdata|fixtures|__mocks__|__snapshots__|\.git|\.github)\//;
-const EXCLUDED_FILE_RE = /(\.d\.ts|\.min\.js|\.config\.[cm]?[jt]s|\.pb\.go|_pb2\.py|setup\.py|conftest\.py)$/;
+const EXCLUDED_DIR_RE = /(^|\/)(node_modules|vendor|dist|build|out|coverage|\.next|\.nuxt|__pycache__|\.venv|venv|site-packages|migrations|testdata|fixtures|__mocks__|__snapshots__|benches|examples|\.git|\.github)\//;
+const EXCLUDED_FILE_RE = /(\.d\.ts|\.min\.js|\.config\.[cm]?[jt]s|\.pb\.go|_pb2\.py|setup\.py|conftest\.py|(^|\/)build\.rs)$/;
 
 /** True when `p` is a repo-relative production source path for `runtime` that tests could target. */
 export function isProductionSource(p, runtime, testFileRegex) {

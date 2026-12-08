@@ -588,6 +588,7 @@ export async function callResponsesApi(options = {}) {
   }
   const body = {
     ...(maxOutputTokens !== null && !('max_output_tokens' in (extraBody ?? {})) ? { max_output_tokens: maxOutputTokens } : {}),
+    ...(!('store' in (extraBody ?? {})) ? { store: false } : {}),
     ...(extraBody ?? {}),
     model,
     reasoning: { effort: reasoningEffort },
