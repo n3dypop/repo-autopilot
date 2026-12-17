@@ -194,17 +194,22 @@ function extractAuthoritativeCostStepSection(rawLog) {
   let bestStart = -1;
 
   // 1. Real GitHub Actions `##[group]Run ...` step header for the workflow `Record AI cost` command:
-  //    must start with the workflow's `if [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]` (or direct node
-  //    invocation of `/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs`), never an arbitrary child command or Post step.
+  //    must start with the workflow's `if [ "$GUARD_RUN" != "true" ]`, `if [ "$CFG_RUN" != "true" ]`,
+  //    `if [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]`, or direct `node /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs`
+  //    line (stripping GitHub's `\x1b[36;1m` ANSI escapes) and contain an actual `node /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs`
+  //    command line with `--layer`, never an arbitrary `echo` or child step.
+  const stripAnsi = (s) => String(s ?? '').replace(/\u001b\[[0-9;]*m/g, '');
   const groupRe = /^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?##\[group\]Run ([^\r\n]*)([\s\S]*?)^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?##\[endgroup\][ \t]*\r?$/gm;
   for (const m of src.matchAll(groupRe)) {
-    const firstCmdLine = m[1].trim();
-    const fullHeader = m[0];
-    const isWorkflowCostStep =
-      /^(?:if\s+\[\s+-f\s+["']?\/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs["']?\s*\];\s*then|(?:node|"\$\{ENGINE_NODE:-node\}")\s+["']?\/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs["']?\b)/.test(firstCmdLine) &&
-      /--layer\b/.test(fullHeader);
+    const firstCmdLine = stripAnsi(m[1]).trim();
+    const cleanBody = stripAnsi(m[0]);
+    const validFirstLine =
+      /^(?:if\s+\[\s+"?\$(?:GUARD_RUN|CFG_RUN)"?\s*!=\s*"true"\s*\];\s*then|if\s+\[\s+-f\s+["']?\/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs["']?\s*\];\s*then|(?:node|"\$\{ENGINE_NODE:-node\}")\s+["']?\/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs["']?\b)/.test(firstCmdLine);
+    const hasNodeInvocationLine =
+      /(?:^|\r?\n)(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?(?:##\[group\]Run )?[ \t]*(?:node|"\$\{ENGINE_NODE:-node\}")\s+["']?\/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs["']?\b/.test(cleanBody);
+    const isWorkflowCostStep = validFirstLine && hasNodeInvocationLine && /--layer\b/.test(cleanBody);
     if (!/##\[group\]/.test(m[2]) && isWorkflowCostStep) {
-      const afterEndgroup = m.index + fullHeader.length;
+      const afterEndgroup = m.index + m[0].length;
       if (afterEndgroup > bestStart) bestStart = afterEndgroup;
     }
   }
@@ -566,7 +571,7 @@ export async function collectGitHubActionsCosts({
         // Layer 5 `implement-prototype`), Job 1 uploads its usage JSON bundle and delegates `Record AI cost`
         // to Job 2 (`verify-and-publish`) in the same attempt.
         const isTwoJobProducer = (j) =>
-          /\b(?:generate-tests|implement-fix|implement-prototype)\b/i.test(String(j?.name ?? '')) ||
+          /\b(?:generate-tests|prepare-and-test|build-prototype|implement-fix|implement-prototype)\b/i.test(String(j?.name ?? '')) ||
           (Array.isArray(j?.steps) && j.steps.some((s) => /^Upload (?:candidate|fix|prototype) bundle$/i.test(String(s?.name ?? ''))));
         const hasExecutedProducerInMonth = attemptJobs.some((j) => {
           if (j?.status !== 'completed' || j?.conclusion === 'skipped' || !isTwoJobProducer(j)) return false;

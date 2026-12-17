@@ -736,10 +736,12 @@ describe('REQ-046: GCP-free monthly cost aggregation, HTML-comment-safe cost rec
         }
         if (u.pathname.endsWith('/jobs/882/logs')) {
           return new Response([
-            '2026-12-12T18:07:59.0000000Z ##[group]Run if [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]; then',
-            '2026-12-12T18:07:59.1000000Z   node /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs --layer layer2',
+            '2026-12-12T18:07:59.0000000Z ##[group]Run if [ "$GUARD_RUN" != "true" ]; then',
+            '2026-12-12T18:07:59.0500000Z \u001b[36;1mif [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]; then\u001b[0m',
+            '2026-12-12T18:07:59.1000000Z \u001b[36;1m  node /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs --layer layer2\u001b[0m',
             '2026-12-12T18:07:59.2000000Z ##[endgroup]',
-            '2026-12-12T18:08:00.0000000Z cost-tracker-record: {"schema_version":1,"layer":"layer2","tier":"A","claude":{"usd":0.18},"openai_usd":0.12,"total_usd":0.30}',
+            '2026-12-12T18:08:00.0000000Z cost-tracker-step-begin: v1',
+            '2026-12-12T18:08:00.0100000Z cost-tracker-record: {"schema_version":1,"layer":"layer2","tier":"A","claude":{"usd":0.18},"openai_usd":0.12,"total_usd":0.30}',
           ].join('\n'), { status: 200 });
         }
         return new Response('unexpected', { status: 500 });
