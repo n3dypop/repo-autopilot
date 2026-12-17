@@ -220,7 +220,7 @@ jobs:
       - name: Install Claude Code CLI
         if: steps.guard.outputs.run == 'true' && steps.audit.outputs.doc_drift_count != '0'
         env:
-          CLAUDE_CODE_VERSION: '2.1.330'
+          CLAUDE_CODE_VERSION: '2.1.346'
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude syncs documentation (file tools only, no git)
@@ -237,6 +237,11 @@ jobs:
             echo "::warning::ANTHROPIC_API_KEY is not configured; skipping Layer 3 documentation sync."
             exit 0
           fi
+          FALLBACK_ARGS=()
+          case "${CLAUDE_MODEL:-}" in
+            fable|claude-fable*) FALLBACK_ARGS=(--fallback-model opus) ;;
+            opus|claude-opus*) FALLBACK_ARGS=(--fallback-model sonnet) ;;
+          esac
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
           # No Bash and no extra directories: Claude cannot run git or touch /tmp/ai-work.
           # Edit/Write are scoped to documentation paths; /tmp (engine + scratch) is explicitly denied.
@@ -246,6 +251,7 @@ jobs:
             --no-session-persistence \
             --output-format json \
             --model "$CLAUDE_MODEL" \
+            "${FALLBACK_ARGS[@]}" \
             --max-turns "$CLAUDE_MAX_TURNS" \
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write" \

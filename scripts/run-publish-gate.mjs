@@ -4,7 +4,7 @@
 // before any artifact is published to GitHub.
 
 import { execFile } from 'node:child_process';
-import { appendFile, lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readFile, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -20,6 +20,17 @@ import {
 } from './lib/openai-client.mjs';
 import { DEFAULT_TIERS_PATH, loadTiers, resolveTierConfig } from './lib/cost-tracker.mjs';
 import { sanitizeText } from './run-layer1-audit.mjs';
+import {
+  assertNoSymlinkInAbsolutePath,
+  assertSymlinkFreeAncestors,
+  checkCoverageGainGate,
+  buildTestFileManifest,
+  isTestSupportOnlyFile,
+  verifyTestFileManifest,
+  verifyRegularTestFiles,
+  sha256,
+} from './check-coverage-gain.mjs';
+import { checkCoverageNetGain, parseCoverageReport } from './lib/coverage-parser.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_SCHEMA_PATH = path.join(REPO_ROOT, 'schemas', 'publish-gate.schema.json');
@@ -146,6 +157,7 @@ export function evaluatePublishGateVerdict(parsed, { kind, expectedIds = [] } = 
     return {
       approved: false,
       keptIds: [],
+      verifiedIds: [],
       rejectedItems: expected.map((id) => ({ id, verdict: 'reject', reason_code: 'insufficient_evidence', evidence: 'Malformed publish-gate payload' })),
       missingIds: expected,
       reasons: ['Malformed publish-gate verdict payload'],
@@ -156,6 +168,7 @@ export function evaluatePublishGateVerdict(parsed, { kind, expectedIds = [] } = 
     return {
       approved: false,
       keptIds: [],
+      verifiedIds: [],
       rejectedItems: [],
       missingIds: [],
       reasons: ['No candidate items provided to publish gate'],
@@ -184,6 +197,7 @@ export function evaluatePublishGateVerdict(parsed, { kind, expectedIds = [] } = 
   const keptIds = [];
   const rejectedItems = [];
   const missingIds = [];
+  const duplicateIds = [...byId.entries()].filter(([, arr]) => arr.length > 1).map(([id]) => id);
   for (const id of expected) {
     const entries = byId.get(id) ?? [];
     if (entries.length === 0) {
@@ -213,12 +227,15 @@ export function evaluatePublishGateVerdict(parsed, { kind, expectedIds = [] } = 
   if (allOrNothing) {
     if (parsed.approved !== true) reasons.push(`Upper-tier ${kind} gate returned approved=false${summary ? `: ${summary}` : ''}`);
     if (unexpectedIds.length) reasons.push(`Unexpected item ID(s) in publish-gate output: ${unexpectedIds.join(', ')}`);
+    if (duplicateIds.length) reasons.push(`Duplicate item ID(s) in publish-gate output: ${duplicateIds.join(', ')}`);
     if (missingIds.length) reasons.push(`Missing verdict for expected ${kind} file(s): ${missingIds.join(', ')}`);
     for (const r of rejectedItems) {
       reasons.push(`${r.id} rejected (${r.reason_code})${r.evidence ? `: ${r.evidence}` : ''}`);
     }
     const approved = reasons.length === 0 && keptIds.length === expected.length;
-    return { approved, keptIds: approved ? keptIds : [], rejectedItems, missingIds, reasons, summary };
+    // Partial subset salvage is permitted ONLY when every expected item received exactly one unambiguous verdict.
+    const verifiedIds = (unexpectedIds.length === 0 && duplicateIds.length === 0 && missingIds.length === 0) ? [...keptIds] : [];
+    return { approved, keptIds: approved ? keptIds : [], verifiedIds, rejectedItems, missingIds, duplicateIds, unexpectedIds, reasons, summary };
   }
 
   if (parsed.approved !== true) {
@@ -226,13 +243,13 @@ export function evaluatePublishGateVerdict(parsed, { kind, expectedIds = [] } = 
     for (const r of rejectedItems) {
       reasons.push(`${r.id} filtered (${r.reason_code})${r.evidence ? `: ${r.evidence}` : ''}`);
     }
-    return { approved: false, keptIds: [], rejectedItems, missingIds, reasons, summary };
+    return { approved: false, keptIds: [], verifiedIds: [], rejectedItems, missingIds, duplicateIds, unexpectedIds, reasons, summary };
   }
   for (const r of rejectedItems) {
     reasons.push(`${r.id} filtered (${r.reason_code})${r.evidence ? `: ${r.evidence}` : ''}`);
   }
   const approved = keptIds.length > 0;
-  return { approved, keptIds, rejectedItems, missingIds, reasons, summary };
+  return { approved, keptIds, verifiedIds: [...keptIds], rejectedItems, missingIds, duplicateIds, unexpectedIds, reasons, summary };
 }
 
 function parsePathAndLineRange(relRaw) {
@@ -874,7 +891,7 @@ export async function runPublishGate(options = {}) {
       }
       logger.warn?.(`::warning::publish-gate (${kind}) failed closed: ${String(err?.message ?? err).slice(0, 400)}`);
       const errRes = {
-        kind, tier, model, reasoningEffort, source: 'error',
+        kind, tier, model: usageRecord?.model ?? model, reasoningEffort, source: 'error',
         approved: false, keptIds: [], rejectedItems: [], missingIds: expectedIds,
         reasons: [`OpenAI publish-gate error: ${String(err?.message ?? err).slice(0, 300)}`],
         summary: '', usageRecord,
@@ -916,6 +933,303 @@ export async function runPublishGate(options = {}) {
   return result;
 }
 
+/**
+ * Untainted Job 2 Layer 2 verified-subset salvage:
+ * When Gate 5 rejects 1+ sibling test files in a multi-target run (`approved === false`) but individually
+ * verified (`keep` + `verified`) 1+ test files (`verifiedIds`), revert the unverified test files and re-verify
+ * Gate 1 + Gate 4 + SHA-256 manifest + regular-file checks against Job 1's standalone `per-file/cov-<idx>.dat`
+ * WITHOUT running any child code on Job 2.
+ */
+export async function salvageVerifiedLayer2Subset({
+  workspace = process.cwd(),
+  bundleDir = '/tmp/ai-work/bundle',
+  gateResult,
+  testFileRegex,
+  runtime = 'node',
+  goModulePath = '',
+  runId = null,
+  prBodyOut = null,
+  filesOut = null,
+  execImpl = defaultExec,
+  readFileImpl = readFile,
+  lstatImpl = lstat,
+  writeFileImpl = writeFile,
+  mkdirImpl = mkdir,
+  logger = console,
+} = {}) {
+  const fail = (reason) => ({ salvaged: false, reason, file: null, droppedFiles: [], gainedTargets: [] });
+  if (!isPlainObject(gateResult) || gateResult.approved === true || gateResult.source === 'error') {
+    return fail('gateResult is not a partial-rejection verdict');
+  }
+  const verifiedIds = [...new Set((Array.isArray(gateResult.verifiedIds) ? gateResult.verifiedIds : []).filter(Boolean))];
+  if (verifiedIds.length === 0) return fail('no individually verified test files in publish-gate verdict');
+  const missingIds = Array.isArray(gateResult.missingIds) ? gateResult.missingIds : [];
+  if (missingIds.length > 0) return fail('publish-gate verdict has missing item IDs; refusing partial salvage');
+  const duplicateIds = Array.isArray(gateResult.duplicateIds) ? gateResult.duplicateIds : [];
+  if (duplicateIds.length > 0) return fail('publish-gate verdict has duplicate item IDs; refusing partial salvage');
+  const unexpectedIds = Array.isArray(gateResult.unexpectedIds) ? gateResult.unexpectedIds : [];
+  if (unexpectedIds.length > 0) return fail('publish-gate verdict has unexpected item IDs; refusing partial salvage');
+  const rejectedItems = Array.isArray(gateResult.rejectedItems) ? gateResult.rejectedItems : [];
+  if (rejectedItems.length === 0) return fail('contradictory approved=false verdict without rejected siblings; refusing salvage');
+  if (!testFileRegex) return fail('testFileRegex is required');
+
+  const perFileDir = path.join(bundleDir, 'per-file');
+  try {
+    await assertNoSymlinkInAbsolutePath(perFileDir, { expectDirectoryLeaf: true, lstatImpl });
+  } catch {
+    return fail('no standalone per-file coverage proof directory in bundle');
+  }
+  const indexPath = path.join(perFileDir, 'index.json');
+  let indexStat;
+  try {
+    indexStat = await lstatImpl(indexPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return fail('missing or non-regular per-file/index.json');
+    throw err;
+  }
+  if (!indexStat || indexStat.isSymbolicLink() || !indexStat.isFile()) {
+    return fail('missing or non-regular per-file/index.json');
+  }
+
+  let indexData;
+  let gate1Manifest;
+  let beforeRaw;
+  let selection;
+  try {
+    const manifestFile = path.join(bundleDir, 'gate1-manifest.json');
+    const beforeFile = path.join(bundleDir, 'coverage-before.json');
+    const targetsFile = path.join(bundleDir, 'targets.json');
+    await assertNoSymlinkInAbsolutePath(indexPath, { expectFileLeaf: true, lstatImpl });
+    await assertNoSymlinkInAbsolutePath(manifestFile, { expectFileLeaf: true, lstatImpl });
+    await assertNoSymlinkInAbsolutePath(beforeFile, { expectFileLeaf: true, lstatImpl });
+    await assertNoSymlinkInAbsolutePath(targetsFile, { expectFileLeaf: true, lstatImpl });
+    indexData = JSON.parse(await readFileImpl(indexPath, 'utf8'));
+    gate1Manifest = JSON.parse(await readFileImpl(manifestFile, 'utf8'));
+    beforeRaw = await readFileImpl(beforeFile, 'utf8');
+    selection = JSON.parse(await readFileImpl(targetsFile, 'utf8'));
+  } catch (err) {
+    return fail(`cannot load bundle artifacts for salvage: ${err?.message ?? err}`);
+  }
+  if (!Array.isArray(indexData?.entries) || !Array.isArray(gate1Manifest?.files)) {
+    return fail('malformed per-file/index.json or gate1-manifest.json');
+  }
+
+  const manifestEntries = gate1Manifest.files.filter(
+    (e) => isPlainObject(e) && typeof e.path === 'string' && !isUnsafeRelPath(e.path) && !isTestSupportOnlyFile(e.path) && /^[0-9a-f]{64}$/.test(e.sha256 ?? ''),
+  );
+  if (manifestEntries.length !== gate1Manifest.files.length || manifestEntries.length < 2 || manifestEntries.length > 4) {
+    return fail('gate1-manifest.json must contain 2..4 valid executable test entries for subset salvage');
+  }
+  const manifestByPath = new Map(manifestEntries.map((e, idx) => [e.path, { sha256: e.sha256, index: idx }]));
+  if (manifestByPath.size !== manifestEntries.length) return fail('duplicate paths in gate1-manifest.json');
+  const verifiedSet = new Set(verifiedIds.filter((id) => manifestByPath.has(id)));
+  if (verifiedSet.size === 0 || verifiedSet.size >= manifestByPath.size) {
+    return fail('salvage requires a strict subset of verified manifest files (1..N-1)');
+  }
+  const rejectedIdList = rejectedItems.map((r) => String(r?.id ?? '').trim()).filter(Boolean);
+  if (new Set(rejectedIdList).size !== rejectedIdList.length) {
+    return fail('duplicate rejected item IDs in publish-gate verdict');
+  }
+  const rejectedIds = new Set(rejectedIdList.filter((id) => manifestByPath.has(id)));
+  if ([...rejectedIds].some((id) => verifiedSet.has(id))) {
+    return fail('overlapping verified and rejected item IDs in publish-gate verdict');
+  }
+  if ([...manifestByPath.keys()].some((p) => !verifiedSet.has(p) && !rejectedIds.has(p))) {
+    return fail('every non-verified manifest file must have an explicit rejection entry');
+  }
+
+  // Reject duplicate index or file claims in `per-file/index.json` to prevent cross-file coverage-report swapping.
+  const seenProofIndices = new Set();
+  const seenProofFiles = new Set();
+  for (const entry of indexData.entries) {
+    if (!isPlainObject(entry)) return fail('malformed entry in per-file/index.json');
+    const idx = entry.index;
+    const f = String(entry.file ?? '').trim();
+    if (!Number.isInteger(idx) || idx < 0 || idx >= manifestEntries.length || seenProofIndices.has(idx) || seenProofFiles.has(f)) {
+      return fail('invalid or duplicate index/file mapping in per-file/index.json');
+    }
+    if (manifestEntries[idx].path !== f || entry.coverageFile !== `per-file/cov-${idx}.dat`) {
+      return fail('per-file/index.json entry does not match 1-to-1 manifest position and coverage filename');
+    }
+    seenProofIndices.add(idx);
+    seenProofFiles.add(f);
+  }
+
+  const targetPaths = (Array.isArray(selection?.targets) ? selection.targets : []).map((t) => t?.source_file).filter(Boolean);
+  if (targetPaths.length === 0) return fail('no targets in targets.json');
+
+  const baseParsed = parseCoverageReport(beforeRaw, runtime, { workspaceRoot: workspace, goModulePath });
+  const rankedCandidates = [];
+  for (const entry of indexData.entries) {
+    const relFile = String(entry.file ?? '').trim();
+    const relCov = String(entry.coverageFile ?? '').trim();
+    if (!relFile || !verifiedSet.has(relFile) || isUnsafeRelPath(relFile)) continue;
+    if (entry.consecutivePassed !== true) continue;
+    const expectedInfo = manifestByPath.get(relFile);
+    if (!expectedInfo || entry.sha256 !== expectedInfo.sha256) continue;
+    if (!/^[0-9a-f]{64}$/.test(entry.coverageSha256 ?? '')) continue;
+    const covAbs = path.join(bundleDir, relCov);
+    try {
+      await assertNoSymlinkInAbsolutePath(covAbs, { lstatImpl });
+    } catch {
+      continue;
+    }
+    const covSt = await lstatImpl(covAbs);
+    if (!covSt || covSt.isSymbolicLink() || !covSt.isFile()) continue;
+    const covRaw = await readFileImpl(covAbs, 'utf8').catch(() => null);
+    if (covRaw === null || sha256(covRaw) !== entry.coverageSha256) continue;
+    let gain;
+    try {
+      const afterParsed = parseCoverageReport(covRaw, runtime, { workspaceRoot: workspace, goModulePath });
+      gain = checkCoverageNetGain(baseParsed, afterParsed, targetPaths, { runtime, workspaceRoot: workspace, goModulePath });
+    } catch {
+      continue;
+    }
+    if (!gain.ok) continue;
+    const deltaLines = gain.targets.filter((t) => t.gained).reduce((s, t) => s + (t.deltaCoveredLines || 0), 0);
+    const deltaPct = gain.targets.filter((t) => t.gained).reduce((s, t) => s + (t.deltaPct || 0), 0);
+    rankedCandidates.push({ relFile, expectedSha: expectedInfo.sha256, covRaw, gain, deltaLines, deltaPct });
+  }
+  if (rankedCandidates.length === 0) {
+    return fail('no Gate-5-verified file has a passing standalone coverage proof');
+  }
+  rankedCandidates.sort((a, b) => (b.deltaLines - a.deltaLines) || (b.deltaPct - a.deltaPct) || a.relFile.localeCompare(b.relFile));
+  const winner = rankedCandidates[0];
+  const droppedFiles = [...manifestByPath.keys()].filter((p) => p !== winner.relFile);
+
+  // Revert every non-selected touched test file in the clean Job 2 workspace without running child code.
+  const wsResolved = await realpath(workspace);
+  for (const dropPath of droppedFiles) {
+    if (isUnsafeRelPath(dropPath)) return fail(`unsafe touched path in manifest: ${dropPath}`);
+    try {
+      await assertSymlinkFreeAncestors(wsResolved, dropPath, { lstatImpl });
+    } catch (err) {
+      return fail(`unsafe path or ancestor at dropped path "${dropPath}": ${err?.message ?? err}`);
+    }
+    let lsOut;
+    try {
+      lsOut = await execImpl('git', ['ls-tree', 'HEAD', '--', dropPath], { cwd: wsResolved });
+    } catch (err) {
+      return fail(`git ls-tree HEAD failed for dropped path "${dropPath}": ${err?.message ?? err}`);
+    }
+    const trimmedLs = String(lsOut ?? '').trim();
+    if (trimmedLs) {
+      const headMode = trimmedLs.split(/\s+/)[0];
+      if (headMode !== '100644') {
+        return fail(`refusing to restore non-regular HEAD mode (${headMode}) for dropped path: ${dropPath}`);
+      }
+      try {
+        await execImpl('git', ['checkout', '-q', 'HEAD', '--', dropPath], { cwd: wsResolved });
+      } catch (err) {
+        return fail(`git checkout HEAD failed for dropped path "${dropPath}": ${err?.message ?? err}`);
+      }
+      try {
+        await assertSymlinkFreeAncestors(wsResolved, dropPath, { lstatImpl });
+      } catch (err) {
+        return fail(`restored HEAD path failed regular-file verification "${dropPath}": ${err?.message ?? err}`);
+      }
+      const restoredRegular = await verifyRegularTestFiles([dropPath], { cwd: wsResolved, lstatImpl });
+      if (!restoredRegular.ok) {
+        return fail(`restored HEAD path failed non-executable regular-file verification "${dropPath}": ${restoredRegular.reason}`);
+      }
+    } else {
+      const dropAbs = path.join(wsResolved, dropPath);
+      await rm(dropAbs, { force: true });
+      let parent = path.dirname(dropAbs);
+      while (parent !== wsResolved && parent.startsWith(wsResolved + path.sep)) {
+        let pst;
+        try {
+          pst = await lstatImpl(parent);
+        } catch (err) {
+          if (err?.code === 'ENOENT') break;
+          throw err;
+        }
+        if (!pst || pst.isSymbolicLink() || !pst.isDirectory()) break;
+        const removed = await rmdir(parent).then(() => true, (err) => {
+          if (err?.code === 'ENOTEMPTY' || err?.code === 'ENOENT') return false;
+          throw err;
+        });
+        if (!removed) break;
+        parent = path.dirname(parent);
+      }
+    }
+  }
+
+  const porcelainText = await execImpl('git', ['status', '--porcelain', '-uall'], { cwd: wsResolved });
+  const gainedTargetSet = new Set(winner.gain.targets.filter((t) => t.gained).map((t) => t.path));
+  const fullGate = checkCoverageGainGate({
+    porcelainText,
+    testFileRegex,
+    before: beforeRaw,
+    after: winner.covRaw,
+    selection,
+    runtime,
+    workspaceRoot: wsResolved,
+    goModulePath,
+    runId,
+  });
+  if (!fullGate.ok) return fail(`standalone Gate 4 re-check failed: ${fullGate.reason}`);
+  if (fullGate.filesOnly.testFiles.length !== 1 || fullGate.filesOnly.testFiles[0] !== winner.relFile) {
+    return fail(`unexpected working-tree test file set after reverting rejected siblings: ${fullGate.filesOnly.testFiles.join(', ')}`);
+  }
+
+  // Verify symlink-free ancestors and regular non-executable file mode BEFORE reading/hashing the winner.
+  try {
+    await assertSymlinkFreeAncestors(wsResolved, winner.relFile, { lstatImpl });
+  } catch (err) {
+    return fail(`unsafe ancestor or non-regular file on salvaged winner "${winner.relFile}": ${err?.message ?? err}`);
+  }
+  const regular = await verifyRegularTestFiles([winner.relFile], { cwd: wsResolved, lstatImpl });
+  if (!regular.ok) return fail(`regular-file check failed on salvaged file: ${regular.reason}`);
+
+  const singleManifest = { version: 1, files: [{ path: winner.relFile, sha256: winner.expectedSha }] };
+  const currentManifest = await buildTestFileManifest([winner.relFile], { cwd: wsResolved, readImpl: (p) => readFileImpl(p) });
+  const binding = verifyTestFileManifest(singleManifest, currentManifest);
+  if (!binding.ok) return fail(`Gate 1 SHA-256 binding failed on salvaged file: ${binding.reason}`);
+
+  const narrowedTargets = (Array.isArray(selection?.targets) ? selection.targets : []).filter((t) => gainedTargetSet.has(t?.source_file));
+  const narrowedSelection = narrowedTargets.length > 0 ? { ...selection, targets: narrowedTargets } : selection;
+  const bodyGate = narrowedTargets.length > 0 && narrowedTargets.length < selection.targets.length
+    ? checkCoverageGainGate({
+        porcelainText,
+        testFileRegex,
+        before: beforeRaw,
+        after: winner.covRaw,
+        selection: narrowedSelection,
+        runtime,
+        workspaceRoot: workspace,
+        goModulePath,
+        runId,
+      })
+    : fullGate;
+  const baseBody = (bodyGate.ok && bodyGate.prBody) ? bodyGate.prBody : fullGate.prBody;
+  const safeModel = sanitizeText(gateResult.model || 'gpt-6.3-astra', { inline: true });
+  const safeEffort = sanitizeText(gateResult.reasoningEffort || 'high', { inline: true });
+  const rejectedSiblings = droppedFiles.filter((f) => !verifiedSet.has(f));
+  const otherVerifiedSiblings = droppedFiles.filter((f) => verifiedSet.has(f));
+  const noteParts = [
+    `filtered rejected sibling file(s): ${rejectedSiblings.map((f) => `\`${String(f).replace(/[`\r\n]/g, '')}\``).join(', ')}`,
+    ...(otherVerifiedSiblings.length > 0
+      ? [`verified but deferred to next run: ${otherVerifiedSiblings.map((f) => `\`${String(f).replace(/[`\r\n]/g, '')}\``).join(', ')}`]
+      : []),
+  ];
+  const gateNote =
+    `\n\n> ✅ **Upper-tier quality gate (\`${safeModel}\`, \`${safeEffort}\`):** verified \`${winner.relFile.replace(/[`\r\n]/g, '')}\` ` +
+    `with standalone coverage proof (${noteParts.join('; ')}).\n<!-- publish-gate:tests -->\n`;
+  const finalBody = `${String(baseBody ?? '').trimEnd()}${gateNote}`;
+
+  await writeOut(prBodyOut, finalBody, writeFileImpl, mkdirImpl);
+  await writeOut(filesOut, `${winner.relFile}\n`, writeFileImpl, mkdirImpl);
+  logger.log?.(`publish-gate: salvaged verified test file "${winner.relFile}" (dropped: ${droppedFiles.join(', ')})`);
+  return {
+    salvaged: true,
+    reason: `Salvaged verified test file ${winner.relFile}`,
+    file: winner.relFile,
+    droppedFiles,
+    gainedTargets: [...gainedTargetSet],
+  };
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -948,9 +1262,41 @@ export async function main(argv = process.argv.slice(2), env = process.env, logg
       'github-output': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       'mock-openai-json': { type: 'string' },
+      'salvage-layer2': { type: 'boolean', default: false },
+      'bundle-dir': { type: 'string' },
+      'gate-json': { type: 'string' },
+      'test-file-regex': { type: 'string' },
+      runtime: { type: 'string', default: 'node' },
+      'go-module': { type: 'string', default: '' },
+      'files-out': { type: 'string' },
+      'run-id': { type: 'string' },
     },
     strict: true,
   });
+
+  if (values['salvage-layer2']) {
+    const readFileImpl = deps.readFileImpl ?? readFile;
+    const workspace = values.workspace ?? env.GITHUB_WORKSPACE ?? process.cwd();
+    const gateRaw = values['gate-json'] ? await readOptional(values['gate-json'], readFileImpl) : null;
+    if (!gateRaw) throw new Error('--gate-json is required with --salvage-layer2');
+    const salvageRes = await salvageVerifiedLayer2Subset({
+      ...deps,
+      workspace,
+      bundleDir: values['bundle-dir'] ?? '/tmp/ai-work/bundle',
+      gateResult: JSON.parse(gateRaw),
+      testFileRegex: values['test-file-regex'] ?? '',
+      runtime: values.runtime || 'node',
+      goModulePath: values['go-module'] || '',
+      runId: values['run-id'] ?? env.GITHUB_RUN_ID ?? null,
+      prBodyOut: values['pr-body'] ?? null,
+      filesOut: values['files-out'] ?? null,
+      logger,
+    });
+    if (!salvageRes.salvaged) {
+      logger.warn?.(`::notice::publish-gate salvage skipped: ${salvageRes.reason}`);
+    }
+    return { approved: salvageRes.salvaged, ...salvageRes };
+  }
 
   if (!['S', 'A', 'B'].includes(values.tier)) throw new Error(`--tier must be S, A or B (got ${JSON.stringify(values.tier)})`);
   const readFileImpl = deps.readFileImpl ?? readFile;

@@ -9,9 +9,10 @@
 //                                   target source files with zero regressions; writes the Draft PR body.
 //
 // Exit code 0 only when the gate passes; 1 on gate failure or error.
-import { readFile, writeFile, mkdir, lstat } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, lstat, rm, rmdir, realpath } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -330,6 +331,395 @@ async function readFilesList(values) {
     files.push(...(await readFile(values['files-from'], 'utf8')).split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
   }
   return files;
+}
+
+const isSafeRepoRelPath = (rel) => {
+  const s = String(rel ?? '');
+  return Boolean(s) && !path.isAbsolute(s) && !s.startsWith('/') && !s.includes('\\') && !s.includes('\0') && !/(^|\/)\.\.?(\/|$)|^\.git(\/|$)/.test(s);
+};
+
+async function lstatIfExists(targetPath, lstatImpl = lstat) {
+  try {
+    return await lstatImpl(targetPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+export async function assertNoSymlinkInAbsolutePath(absPath, {
+  allowMissingLeaf = false,
+  expectDirectoryLeaf = false,
+  expectFileLeaf = false,
+  lstatImpl = lstat,
+} = {}) {
+  const resolved = path.resolve(String(absPath ?? ''));
+  const tmpDir = path.resolve(os.tmpdir());
+  const tmpReal = await realpath(tmpDir).catch(() => tmpDir);
+  let startRoot = path.parse(resolved).root;
+  let rest = resolved.slice(startRoot.length);
+  if (tmpDir !== tmpReal && (resolved === tmpDir || resolved.startsWith(tmpDir + path.sep))) {
+    startRoot = tmpDir;
+    rest = resolved.slice(tmpDir.length);
+  }
+  const segs = rest.split(path.sep).filter(Boolean);
+  let cur = startRoot;
+  for (let i = 0; i < segs.length; i++) {
+    cur = path.join(cur, segs[i]);
+    const isLeaf = i === segs.length - 1;
+    const st = await lstatIfExists(cur, lstatImpl);
+    if (!st) {
+      if (isLeaf && allowMissingLeaf) return resolved;
+      // Missing intermediate directories are allowed only when allowMissingLeaf is true and leaf doesn't exist yet.
+      if (allowMissingLeaf) continue;
+      throw new Error(`Expected path does not exist: "${cur}"`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Symlink encountered in path "${resolved}" at "${cur}"`);
+    }
+    if (!isLeaf && !st.isDirectory()) {
+      throw new Error(`Non-directory ancestor encountered in path "${resolved}" at "${cur}"`);
+    }
+    if (isLeaf && expectDirectoryLeaf && !st.isDirectory()) {
+      throw new Error(`Expected directory at "${cur}"`);
+    }
+    if (isLeaf && expectFileLeaf && !st.isFile()) {
+      throw new Error(`Expected regular file at "${cur}"`);
+    }
+  }
+  return resolved;
+}
+
+export async function assertSymlinkFreeAncestors(ws, relPath, {
+  createMissing = false,
+  allowNonFileTarget = false,
+  lstatImpl = lstat,
+  mkdirImpl = mkdir,
+} = {}) {
+  if (!isSafeRepoRelPath(relPath)) throw new Error(`Unsafe repo-relative path: ${relPath}`);
+  const segs = relPath.split('/').slice(0, -1);
+  let cur = ws;
+  for (const seg of segs) {
+    cur = path.join(cur, seg);
+    const st = await lstatIfExists(cur, lstatImpl);
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Symlink or non-directory ancestor encountered at "${cur}"`);
+      }
+    } else if (createMissing) {
+      await mkdirImpl(cur);
+    }
+  }
+  const targetAbs = path.join(ws, relPath);
+  const tst = await lstatIfExists(targetAbs, lstatImpl);
+  if (tst && (tst.isSymbolicLink() || (!allowNonFileTarget && !tst.isFile()))) {
+    throw new Error(`Symlink or non-regular target file encountered at "${targetAbs}"`);
+  }
+  return targetAbs;
+}
+
+/**
+ * Capture standalone per-file test + coverage proof for 2..4 independent executable test files in Job 1
+ * (under secret-free `CHILD_ENV`) so Job 2 can salvage Gate-5-verified sibling files without executing
+ * child code on the untainted runner.
+ *
+ * Security & integrity invariants:
+ * - Every path and ancestor component is checked with `lstat` (symlinks rejected before every read/write/rm).
+ * - Each isolated candidate must pass Gate 3 (`verifyConsecutiveTestRuns` x2), `testCmd`, and `coverageCmd`,
+ *   and after child commands finish, `git status --porcelain -uall` must list ONLY that 1 file with its
+ *   exact original Gate 1 SHA-256 and regular-file mode.
+ * - Proof files (`outDir/cov-<idx>.dat` + `outDir/index.json`) are staged in memory and written ONLY AFTER
+ *   all touched files are restored and verified against `gate1-manifest.json`. Any restoration/integrity
+ *   error throws (exit non-zero -> workflow `discard`), whereas benign skip conditions return `{ skipped: true }`.
+ */
+export async function capturePerFileCoverageProofs({
+  workspaceRoot = process.cwd(),
+  testFileRegex,
+  manifestPath,
+  beforePath,
+  targetsPath,
+  runtime = 'node',
+  goModulePath = '',
+  typecheckCmd = '',
+  testSingleCmd = '',
+  testCmd = '',
+  coverageCmd = '',
+  coverageFile = '',
+  outDir = '/tmp/ai-work/bundle/per-file',
+  consecutiveRuns = DEFAULT_CONSECUTIVE_RUNS,
+  execImpl = defaultExec,
+  logger = console,
+} = {}) {
+  // Invalidate any pre-existing or child-planted proof directory BEFORE any early skip return,
+  // failing closed on symlink ancestors or cleanup failures so stale/spoofed proofs can never survive.
+  if (outDir) {
+    await assertNoSymlinkInAbsolutePath(outDir, { allowMissingLeaf: true });
+    await rm(outDir, { recursive: true, force: true });
+  }
+  if (!manifestPath || !beforePath || !targetsPath || !coverageCmd || !coverageFile || !testCmd || !testSingleCmd || !testFileRegex) {
+    return { skipped: true, reason: 'missing required inputs (including standalone testSingleCmd)', entries: [] };
+  }
+  const ws = await realpath(workspaceRoot);
+  // Validate input paths for symlinks/non-regular files OUTSIDE the benign-skip catch so any symlink tampering
+  // fails closed (throws -> workflow `discard`) instead of returning `{ skipped: true }`.
+  for (const inputFile of [manifestPath, beforePath, targetsPath]) {
+    await assertNoSymlinkInAbsolutePath(inputFile, { allowMissingLeaf: true });
+    const ist = await lstatIfExists(inputFile);
+    if (ist && !ist.isFile()) {
+      throw new Error(`Non-regular input file for per-file proof capture: "${inputFile}"`);
+    }
+  }
+  let manifest;
+  let beforeRaw;
+  let selection;
+  try {
+    manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    beforeRaw = await readFile(beforePath, 'utf8');
+    selection = JSON.parse(await readFile(targetsPath, 'utf8'));
+  } catch (err) {
+    return { skipped: true, reason: `cannot read inputs: ${err?.message ?? err}`, entries: [] };
+  }
+  const manifestFiles = Array.isArray(manifest?.files) ? manifest.files : [];
+  if (manifestFiles.length < 2 || manifestFiles.length > 4) {
+    return { skipped: true, reason: `file count ${manifestFiles.length} outside 2..4`, entries: [] };
+  }
+  if (manifestFiles.some((e) => !isSafeRepoRelPath(e?.path) || isTestSupportOnlyFile(e.path) || !/^[0-9a-f]{64}$/.test(e?.sha256 ?? ''))) {
+    return { skipped: true, reason: 'unsafe, malformed, or support-only test file present', entries: [] };
+  }
+
+  const isTmpCovFile = /^\/tmp\/ai-work\/cov-out\/[A-Za-z0-9._-]+$/.test(coverageFile);
+  if (!isTmpCovFile && !isSafeRepoRelPath(coverageFile)) {
+    return { skipped: true, reason: 'unsafe coverageFile path', entries: [] };
+  }
+
+  const staged = new Map();
+  for (const entry of manifestFiles) {
+    const abs = await assertSymlinkFreeAncestors(ws, entry.path);
+    const bytes = await readFile(abs);
+    if (sha256(bytes) !== entry.sha256) {
+      throw new Error(`Touched file "${entry.path}" does not match Gate 1 SHA-256 before per-file proof capture`);
+    }
+    let wasTracked = false;
+    try {
+      execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'ls-files', '--error-unmatch', '--', entry.path], { cwd: ws, stdio: 'ignore' });
+      wasTracked = true;
+    } catch {
+      wasTracked = false;
+    }
+    staged.set(entry.path, { bytes, sha256: entry.sha256, wasTracked });
+  }
+
+  const covAbs = isTmpCovFile ? coverageFile : path.join(ws, coverageFile);
+  let covTracked = false;
+  if (!isTmpCovFile) {
+    try {
+      execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'ls-files', '--error-unmatch', '--', coverageFile], { cwd: ws, stdio: 'ignore' });
+      covTracked = true;
+    } catch {
+      covTracked = false;
+    }
+  }
+
+  const stagedProofs = [];
+  const createdCovDirs = new Set();
+  const cleanupCovOutput = async () => {
+    if (isTmpCovFile || !covTracked) {
+      const targetCov = isTmpCovFile
+        ? await assertNoSymlinkInAbsolutePath(covAbs, { allowMissingLeaf: true })
+        : await assertSymlinkFreeAncestors(ws, coverageFile);
+      const st = await lstatIfExists(targetCov);
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new Error(`Unsafe coverage output encountered during cleanup: ${targetCov}`);
+        }
+        await rm(targetCov, { force: true });
+      }
+    }
+    for (const dir of [...createdCovDirs].reverse()) {
+      await assertNoSymlinkInAbsolutePath(dir, { allowMissingLeaf: true });
+      const dst = await lstatIfExists(dir);
+      if (dst) {
+        if (dst.isSymbolicLink() || !dst.isDirectory()) {
+          throw new Error(`Unsafe coverage directory encountered during cleanup: ${dir}`);
+        }
+        await rmdir(dir).catch((err) => {
+          if (err?.code !== 'ENOTEMPTY' && err?.code !== 'ENOENT') throw err;
+        });
+      }
+    }
+    createdCovDirs.clear();
+  };
+
+  let loopError = null;
+  try {
+    for (let idx = 0; idx < manifestFiles.length; idx++) {
+      const item = manifestFiles[idx];
+      for (const other of manifestFiles) {
+        const info = staged.get(other.path);
+        const otherAbs = await assertSymlinkFreeAncestors(ws, other.path, { createMissing: other.path === item.path });
+        if (other.path === item.path) {
+          await writeFile(otherAbs, info.bytes);
+        } else if (info.wasTracked) {
+          execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'checkout', '-q', 'HEAD', '--', other.path], { cwd: ws, stdio: 'ignore' });
+          // Verify HEAD did not restore a symlink at `other.path`.
+          await assertSymlinkFreeAncestors(ws, other.path);
+        } else {
+          await rm(otherAbs, { force: true });
+        }
+      }
+
+      if (typecheckCmd) {
+        const tc = await execImpl(typecheckCmd, { cwd: ws, logger });
+        if (!runPassed(tc)) continue;
+      }
+      const consec = await verifyConsecutiveTestRuns({
+        cmdTemplate: testSingleCmd,
+        suiteCmd: testCmd,
+        files: [item.path],
+        runs: consecutiveRuns,
+        cwd: ws,
+        execImpl,
+        logger,
+      });
+      if (!consec.ok) continue;
+      const tr = await execImpl(testCmd, { cwd: ws, logger });
+      if (!runPassed(tr)) continue;
+
+      if (isTmpCovFile) {
+        await assertNoSymlinkInAbsolutePath('/tmp/ai-work/cov-out', { allowMissingLeaf: true });
+        await mkdir('/tmp/ai-work/cov-out', { recursive: true });
+        await assertNoSymlinkInAbsolutePath('/tmp/ai-work/cov-out', { expectDirectoryLeaf: true });
+      } else {
+        let cur = ws;
+        for (const seg of coverageFile.split('/').slice(0, -1)) {
+          cur = path.join(cur, seg);
+          const st = await lstatIfExists(cur);
+          if (st) {
+            if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`Unsafe coverage directory: ${cur}`);
+          } else {
+            await mkdir(cur);
+            createdCovDirs.add(cur);
+          }
+        }
+      }
+      if (isTmpCovFile) {
+        await assertNoSymlinkInAbsolutePath(covAbs, { allowMissingLeaf: true });
+      } else {
+        await assertSymlinkFreeAncestors(ws, coverageFile);
+      }
+      const preCovSt = await lstatIfExists(covAbs);
+      if (preCovSt) {
+        if (preCovSt.isSymbolicLink() || !preCovSt.isFile()) throw new Error(`Unsafe pre-existing coverage file: ${covAbs}`);
+        await rm(covAbs, { force: true });
+      }
+      const cr = await execImpl(coverageCmd, { cwd: ws, logger });
+      if (!runPassed(cr)) {
+        await cleanupCovOutput();
+        continue;
+      }
+      if (isTmpCovFile) {
+        await assertNoSymlinkInAbsolutePath(covAbs, { allowMissingLeaf: true });
+      } else {
+        await assertSymlinkFreeAncestors(ws, coverageFile);
+      }
+      const cst = await lstatIfExists(covAbs);
+      if (!cst || cst.isSymbolicLink() || !cst.isFile()) {
+        await cleanupCovOutput();
+        continue;
+      }
+      const covRaw = await readFile(covAbs, 'utf8');
+      await cleanupCovOutput();
+
+      // Re-verify after child execution: ONLY `item.path` may be modified/untracked, it must still be a
+      // regular non-executable non-symlink file, and its bytes on disk must still match `item.sha256`.
+      const postItemAbs = await assertSymlinkFreeAncestors(ws, item.path);
+      const postRegular = await verifyRegularTestFiles([item.path], { cwd: ws });
+      if (!postRegular.ok) continue;
+      const postSha = sha256(await readFile(postItemAbs));
+      if (postSha !== item.sha256) continue;
+
+      const porcelainText = execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'status', '--porcelain', '-uall'], {
+        cwd: ws,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      const gateRes = checkCoverageGainGate({
+        porcelainText,
+        testFileRegex,
+        before: beforeRaw,
+        after: covRaw,
+        selection,
+        runtime,
+        workspaceRoot: ws,
+        goModulePath,
+      });
+      if (!gateRes.ok) continue;
+      if (gateRes.filesOnly.testFiles.length !== 1 || gateRes.filesOnly.testFiles[0] !== item.path) continue;
+
+      stagedProofs.push({
+        index: idx,
+        file: item.path,
+        sha256: item.sha256,
+        coverageFile: `per-file/cov-${idx}.dat`,
+        coverageSha256: sha256(covRaw),
+        consecutivePassed: true,
+        covRaw,
+      });
+    }
+  } catch (err) {
+    loopError = err;
+  } finally {
+    await cleanupCovOutput();
+    for (const entry of manifestFiles) {
+      const info = staged.get(entry.path);
+      const abs = await assertSymlinkFreeAncestors(ws, entry.path, { createMissing: true });
+      await writeFile(abs, info.bytes);
+    }
+    const restoredPaths = manifestFiles.map((e) => e.path);
+    const regular = await verifyRegularTestFiles(restoredPaths, { cwd: ws });
+    if (!regular.ok) {
+      throw new Error(`Failed regular-file check after per-file proof capture: ${regular.reason}`);
+    }
+    const restored = await buildTestFileManifest(restoredPaths, { cwd: ws });
+    const verify = verifyTestFileManifest(manifest, restored);
+    if (!verify.ok) {
+      throw new Error(`Failed to restore Gate 1 manifest after per-file proof capture: ${verify.reason}`);
+    }
+    const finalPorcelain = execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'status', '--porcelain', '-uall'], {
+      cwd: ws,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const finalFilesOnly = checkFilesOnly(finalPorcelain, testFileRegex);
+    if (!finalFilesOnly.ok || finalFilesOnly.testFiles.slice().sort().join('\0') !== restoredPaths.slice().sort().join('\0')) {
+      throw new Error(`Workspace dirty or mismatched after per-file proof restore: ${finalFilesOnly.reason}`);
+    }
+  }
+
+  // Publish proof artifacts ONLY after workspace restoration & Gate 1 manifest verification succeeded,
+  // re-validating that `outDir` has zero symlink ancestors and failing closed on any cleanup/write error.
+  await assertNoSymlinkInAbsolutePath(outDir, { allowMissingLeaf: true });
+  await rm(outDir, { recursive: true, force: true });
+  if (loopError) {
+    logger.warn?.(`::notice::Per-file proof capture skipped due to isolated run error (workspace cleanly restored): ${loopError?.message ?? loopError}`);
+    return { skipped: true, reason: String(loopError?.message ?? loopError), entries: [] };
+  }
+  await mkdir(outDir, { recursive: true });
+  await assertNoSymlinkInAbsolutePath(outDir, { expectDirectoryLeaf: true });
+  const entries = [];
+  for (const p of stagedProofs) {
+    await writeFile(path.join(outDir, `cov-${p.index}.dat`), p.covRaw, 'utf8');
+    entries.push({
+      index: p.index,
+      file: p.file,
+      sha256: p.sha256,
+      coverageFile: p.coverageFile,
+      coverageSha256: p.coverageSha256,
+      consecutivePassed: true,
+    });
+  }
+  await writeFile(path.join(outDir, 'index.json'), `${JSON.stringify({ version: 1, entries }, null, 2)}\n`, 'utf8');
+  return { skipped: false, entries };
 }
 
 /**

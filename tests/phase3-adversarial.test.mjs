@@ -70,7 +70,7 @@ test('Layer 3 resolves S to astra/xhigh and A skips by default', async () => {
   const opts = { context: 'fixture', env: {}, dryRun: true, logger: quiet };
   const s = await runLayer3Audit({ ...opts, tier: 'S', eventName: 'schedule' });
   assert.equal(s.skipped, false);
-  assert.equal(s.usageRecord.model, 'gpt-6.2-astra');
+  assert.equal(s.usageRecord.model, 'gpt-6.3-astra');
   assert.equal(s.tierConfig.openai.reasoningEffort, 'xhigh');
   for (const eventName of ['schedule', 'workflow_dispatch']) {
     assert.equal((await runLayer3Audit({ ...opts, tier: 'A', eventName })).skipped, true);

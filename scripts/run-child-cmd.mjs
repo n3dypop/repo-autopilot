@@ -26,7 +26,7 @@ export const SAFE_ENV_KEYS = Object.freeze([
 
 /** Secrets / tokens that must never reach the child (removed even if a caller adds them). */
 export const SECRET_ENV_KEYS = Object.freeze([
-  'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN', 'AUTOPILOT_PAT',
+  'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN', 'AUTOPILOT_PAT', 'COST_REPORT_PAT',
   'COST_WEBHOOK_URL', 'COST_WEBHOOK_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
   'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_RUNTIME_TOKEN',
 ]);

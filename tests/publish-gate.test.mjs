@@ -65,7 +65,7 @@ describe('REQ-041: flexible importance routing & non-downgradable publish_gate f
     // Upgrading reasoning_effort to xhigh in publish_gate IS permitted.
     const upgradeAttempt = '```autopilot\nopenai_reasoning_effort: xhigh\n```';
     const up = resolveTierConfig(tiers, 'B', 'layer3', { phase: 'publish_gate', contractOverrides: upgradeAttempt });
-    assert.equal(up.openai.model, 'gpt-6.2-astra');
+    assert.equal(up.openai.model, 'gpt-6.3-astra');
     assert.equal(up.openai.reasoningEffort, 'xhigh');
   });
 
@@ -91,7 +91,7 @@ describe('REQ-041: flexible importance routing & non-downgradable publish_gate f
     const l2 = resolveTierConfig(tiers, 'A', 'layer2', { contractOverrides: md });
     assert.equal(l2.claude.model, 'opus');
     assert.equal(l2.claude.maxBudgetUsd, 2);
-    assert.equal(l2.openai.model, 'gpt-6.2-astra');
+    assert.equal(l2.openai.model, 'gpt-6.3-astra');
     assert.equal(l2.openai.reasoningEffort, 'xhigh');
 
     // Explicit `importance_layer1: standard` cannot downgrade auto-detected security/workflow importance.
@@ -100,7 +100,7 @@ describe('REQ-041: flexible importance routing & non-downgradable publish_gate f
       autoImportance: true,
       contractOverrides: '```autopilot\nimportance_layer1: standard\n```',
     });
-    assert.equal(nonDowngraded.openai.model, 'gpt-6.2-astra');
+    assert.equal(nonDowngraded.openai.model, 'gpt-6.3-astra');
   });
 
   test('detectDiffImportance escalates security/workflow/crypto/updater diffs without false positives on CSS tokens or authors', () => {
@@ -186,11 +186,11 @@ describe('REQ-041: evaluatePublishGateVerdict & runPublishGate across tests, doc
         logger: quiet,
       });
       assert.equal(res.approved, true);
-      assert.equal(capturedCall.model, 'gpt-6.2-astra');
+      assert.equal(capturedCall.model, 'gpt-6.3-astra');
       assert.equal(capturedCall.reasoningEffort, 'high');
       assert.ok(!('temperature' in capturedCall) && !('top_p' in capturedCall));
       const updatedBody = await readFile(path.join(dir, 'pr-body.md'), 'utf8');
-      assert.match(updatedBody, /Upper-tier quality gate \(`gpt-6\.2-astra`, `high`\)/);
+      assert.match(updatedBody, /Upper-tier quality gate \(`gpt-6\.3-astra`, `high`\)/);
 
       const docReject = await runPublishGate({
         kind: 'docs',
@@ -268,7 +268,7 @@ describe('REQ-041: Cross-layer integration (L1 auto-escalate, L3 Issue gate, L4/
       ...common,
       diffText: 'diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-a\n+b\n',
     });
-    assert.equal(modelUsed, 'gpt-6.2-astra');
+    assert.equal(modelUsed, 'gpt-6.3-astra');
 
     await runLayer1Audit({
       ...common,
@@ -378,7 +378,7 @@ describe('REQ-041: Cross-layer integration (L1 auto-escalate, L3 Issue gate, L4/
       mkdirImpl: async () => {},
       logger: quiet,
     });
-    assert.equal(l4VerifyModel, 'gpt-6.2-astra');
+    assert.equal(l4VerifyModel, 'gpt-6.3-astra');
 
     const productMd = '# Product\n\n## Strict Non-Goals\n- Never add telemetry.\n\n```autopilot\nstage: mvp\nmonetization: free\nbottleneck: activation\nnorth_star_metric: weekly_active\nfeature_flag_mechanism: none\nfeature_flag_default: off\n```\n';
     const l5Retry = await runLayer5Prepare({
@@ -489,8 +489,8 @@ describe('REQ-041: Cross-layer integration (L1 auto-escalate, L3 Issue gate, L4/
       autoImportance: true,
       contractOverrides: '```autopilot\nimportance: critical\nclaude_model: sonnet\nopenai_model: gpt-6.2-sol\n```',
     });
-    assert.equal(critCfg.claude.model, 'opus');
-    assert.equal(critCfg.openai.model, 'gpt-6.2-astra');
+    assert.equal(critCfg.claude.model, 'fable');
+    assert.equal(critCfg.openai.model, 'gpt-6.3-astra');
     assert.equal(critCfg.openai.reasoningEffort, 'xhigh');
 
     const retryCfg = resolveTierConfig(tiers, 'A', 'layer4', {

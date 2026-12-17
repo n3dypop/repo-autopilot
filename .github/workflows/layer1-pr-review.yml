@@ -209,7 +209,7 @@ jobs:
         if: steps.ctx.outputs.skip != 'true' && steps.cfg.outputs.enabled == 'true'
         continue-on-error: true
         env:
-          CLAUDE_CODE_VERSION: '2.1.330'
+          CLAUDE_CODE_VERSION: '2.1.346'
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude read-only exploration
@@ -224,6 +224,11 @@ jobs:
           CLAUDE_MAX_BUDGET_USD: ${{ steps.cfg.outputs.claude_max_budget_usd }}
         run: |
           set -euo pipefail
+          FALLBACK_ARGS=()
+          case "${CLAUDE_MODEL:-}" in
+            fable|claude-fable*) FALLBACK_ARGS=(--fallback-model opus) ;;
+            opus|claude-opus*) FALLBACK_ARGS=(--fallback-model sonnet) ;;
+          esac
           # --setting-sources user: never load the PR's .claude/settings*.json or project hooks.
           claude -p \
             --permission-mode dontAsk \
@@ -232,6 +237,7 @@ jobs:
             --output-format json \
             --json-schema "$(cat /tmp/repo-autopilot/schemas/layer1-claude-review.schema.json)" \
             --model "$CLAUDE_MODEL" \
+            "${FALLBACK_ARGS[@]}" \
             --max-turns "$CLAUDE_MAX_TURNS" \
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --add-dir /tmp/ai-work/prompt \

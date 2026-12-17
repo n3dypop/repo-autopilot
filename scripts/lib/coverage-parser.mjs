@@ -3,7 +3,22 @@
 //   { path, linesPct, statementsPct, branchesPct, functionsPct, coveredLines, totalLines }
 // Percentages are rounded to 2 decimals; null means "not reported by this runtime".
 
+import { lstatSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+
 export const SUPPORTED_RUNTIMES = Object.freeze(['node', 'python', 'go']);
+const MAX_GO_MOD_BYTES = 256 * 1024;
+
+/** Extract `module <path>` from a Go `go.mod` file text (handles comments, quotes, and backticks). */
+export function parseGoModModulePath(goModText) {
+  if (typeof goModText !== 'string' || !goModText) return '';
+  for (const rawLine of goModText.replace(/\r\n?/g, '\n').split('\n')) {
+    const clean = rawLine.replace(/\/\/.*$/, '').trim();
+    const m = clean.match(/^module\s+(?:"([^"]+)"|`([^`]+)`|(\S+))\s*$/);
+    if (m) return (m[1] ?? m[2] ?? m[3] ?? '').trim();
+  }
+  return '';
+}
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -295,7 +310,22 @@ const looksLikeLcov = (s) => s.includes('SF:') && s.includes('end_of_record');
  * @param {{ workspaceRoot?: string, goModulePath?: string }} [options]
  */
 export function parseCoverageReport(input, runtime = 'node', options = {}) {
-  const { workspaceRoot = '', goModulePath = '' } = options;
+  const { workspaceRoot = '' } = options;
+  let { goModulePath = '' } = options;
+  if (runtime === 'go' && !goModulePath && workspaceRoot) {
+    try {
+      const rootStat = lstatSync(workspaceRoot);
+      if (rootStat.isDirectory() && !rootStat.isSymbolicLink()) {
+        const goModPath = path.join(workspaceRoot, 'go.mod');
+        const st = lstatSync(goModPath);
+        if (st.isFile() && !st.isSymbolicLink() && st.size >= 0 && st.size <= MAX_GO_MOD_BYTES) {
+          goModulePath = parseGoModModulePath(readFileSync(goModPath, 'utf8'));
+        }
+      }
+    } catch {
+      goModulePath = '';
+    }
+  }
   if (!SUPPORTED_RUNTIMES.includes(runtime)) throw new Error(`Unsupported runtime "${runtime}" (expected ${SUPPORTED_RUNTIMES.join('|')})`);
   let data = input;
   if (typeof input === 'string') {

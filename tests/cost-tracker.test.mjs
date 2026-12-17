@@ -85,10 +85,10 @@ describe('extractClaudeCost', () => {
 
   test('falls back to usage × pricing (sonnet default)', () => {
     const raw = { usage: { input_tokens: 100_000, cache_creation_input_tokens: 100_000, cache_read_input_tokens: 1_000_000, output_tokens: 10_000 } };
-    // sonnet: 100k*3 + 100k*3.75 (cache write) + 1M*0.3 + 10k*15 per 1M = 0.3 + 0.375 + 0.3 + 0.15
-    assert.equal(extractClaudeCost(raw, pricing), 1.125);
-    // opus fallback model: 100k*5 + 100k*6.25 + 1M*0.5 + 10k*25 = 0.5 + 0.625 + 0.5 + 0.25
-    assert.equal(extractClaudeCost(raw, pricing, 'opus'), 1.875);
+    // sonnet (Dec 2026): 100k*2 + 100k*2.5 (cache write) + 1M*0.1 + 10k*10 per 1M = 0.2 + 0.25 + 0.1 + 0.1
+    assert.equal(extractClaudeCost(raw, pricing), 0.65);
+    // opus fallback model (Dec 2026): 100k*4 + 100k*5 + 1M*0.2 + 10k*20 = 0.4 + 0.5 + 0.2 + 0.2
+    assert.equal(extractClaudeCost(raw, pricing, 'opus'), 1.3);
   });
 
   test('cache writes fall back to input_per_1m when cache_write_per_1m is absent', () => {
@@ -97,9 +97,9 @@ describe('extractClaudeCost', () => {
     };
     const raw = { usage: { input_tokens: 0, cache_creation_input_tokens: 1_000_000, output_tokens: 0 } };
     assert.equal(extractClaudeCost(raw, noWriteRate), 3);
-    assert.equal(extractClaudeCost(raw, pricing), 3.75);
-    assert.equal(pricing.anthropic.sonnet.cache_write_per_1m, 3.75);
-    assert.equal(pricing.anthropic.opus.cache_write_per_1m, 6.25);
+    assert.equal(extractClaudeCost(raw, pricing), 2.5);
+    assert.equal(pricing.anthropic.sonnet.cache_write_per_1m, 2.5);
+    assert.equal(pricing.anthropic.opus.cache_write_per_1m, 5.0);
   });
 
   test('returns 0 for missing / null / invalid input', () => {
@@ -127,15 +127,15 @@ describe('resolveTierConfig', () => {
     assert.deepEqual(resolveTierConfig(tiers, 'S', 'layer1', { deepAudit: true }), {
       enabled: true,
       schedule: 'pull_request',
-      claude: { model: 'opus', maxBudgetUsd: 2.5, maxTurns: 35 },
-      openai: { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' },
+      claude: { model: 'fable', maxBudgetUsd: 3, maxTurns: 35 },
+      openai: { model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' },
     });
   });
 
   test('tier S layer3 uses layer3_audit; layer5 pm mode uses layer5_pm and schedule by mode', () => {
-    assert.deepEqual(resolveTierConfig(tiers, 'S', 'layer3').openai, { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' });
+    assert.deepEqual(resolveTierConfig(tiers, 'S', 'layer3').openai, { model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
     const pm = resolveTierConfig(tiers, 'S', 'layer5', { mode: 'pm' });
-    assert.deepEqual(pm.openai, { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' });
+    assert.deepEqual(pm.openai, { model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' });
     assert.equal(pm.schedule, 'monthly');
     const ux = resolveTierConfig(tiers, 'S', 'layer5', { mode: 'ux' });
     assert.deepEqual(ux.openai, { model: 'gpt-6.2-sol', reasoningEffort: 'high' });
@@ -143,13 +143,13 @@ describe('resolveTierConfig', () => {
     assert.deepEqual(resolveTierConfig(tiers, 'S', 'layer5').schedule, { ux: 'biweekly', pm: 'monthly' });
   });
 
-  test('tier A: layer3 disabled, deepAudit escalates to opus + gpt-6.2-astra (high)', () => {
+  test('tier A: layer3 disabled, deepAudit escalates to opus + gpt-6.3-astra (high)', () => {
     const l3 = resolveTierConfig(tiers, 'A', 'layer3');
     assert.equal(l3.enabled, false);
     assert.equal(l3.schedule, null);
     const deep = resolveTierConfig(tiers, 'A', 'layer1', { deepAudit: true });
     assert.deepEqual(deep.claude, { model: 'opus', maxBudgetUsd: 2, maxTurns: 30 });
-    assert.deepEqual(deep.openai, { model: 'gpt-6.2-astra', reasoningEffort: 'high' });
+    assert.deepEqual(deep.openai, { model: 'gpt-6.3-astra', reasoningEffort: 'high' });
     assert.equal(resolveTierConfig(tiers, 'A', 'layer2').schedule, '3x_weekly');
   });
 

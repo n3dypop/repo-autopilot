@@ -3,7 +3,7 @@
 **repo-autopilot** is a zero-dependency (Node.js 22, pure ESM) engine of reusable GitHub Actions
 workflows. It gives any child repository an AI QA and product team made of two AIs that check each
 other's work: Anthropic **Claude Code** (`claude -p`, headless) and the **OpenAI Responses API**
-(`gpt-6.2-sol` / `gpt-6.2-astra`). Deterministic **mechanical gates** sit in front of every write.
+(`gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.3-astra`). Deterministic **mechanical gates** sit in front of every write.
 
 ---
 
@@ -43,8 +43,8 @@ They call them through the two caller templates in
 - **Claude Code** (`claude -p`) does read-heavy exploration and writes code. It always runs with
   `--permission-mode dontAsk`, `--no-session-persistence`, `--output-format json`, `--max-turns`,
   `--max-budget-usd` and a minimal `--allowedTools` list. Claude never gets `git` write or commit tools.
-- **OpenAI Responses API** (`POST https://api.openai.com/v1/responses`, `gpt-6.2-sol` /
-  `gpt-6.2-astra`, `reasoning: { effort }`, with no sampling parameters) runs the adversarial audit and
+- **OpenAI Responses API** (`POST https://api.openai.com/v1/responses`, `gpt-6.1-terra` / `gpt-6.2-sol` /
+  `gpt-6.3-astra`, `reasoning: { effort }`, with no sampling parameters) runs the adversarial audit and
   ranks targets. Its output must match the strict JSON schemas in [`schemas/`](schemas/).
 - Each AI checks the other's output: Claude explores and OpenAI audits (Layer 1), OpenAI ranks and
   Claude writes tests (Layer 2), Claude fixes and OpenAI re-audits (Layer 4).
@@ -62,23 +62,25 @@ checks and does the commit; the AIs never commit. Examples:
   - **Gate 3:** the touched tests must pass 2 consecutive runs (anti-flaky).
   - **Gate 4:** line coverage on the target files must strictly increase, with zero regressions.
   - **Gate 5 (upper-tier semantic test audit):** `scripts/run-publish-gate.mjs --kind tests` runs
-    `gpt-6.2-astra` (`high`) on the untainted Job 2 runner to reject tautologies, mock-only checks,
-    or weak assertions before a Draft PR can be created.
+    `gpt-6.3-astra` (`high`) on the untainted Job 2 runner to reject tautologies, mock-only checks,
+    or weak assertions before a Draft PR can be created (salvaging Gate-5-verified sibling test files
+    when standalone per-file coverage proof exists).
 - **Layer 3:** deduplicated net-new audit findings pass `run-publish-gate.mjs --kind findings`
-  (`gpt-6.2-astra` `high`) before an Issue is opened, and doc-sync changes pass both the mechanical
+  (`gpt-6.3-astra` `high`) before an Issue is opened, and doc-sync changes pass both the mechanical
   doc-only gate and `run-publish-gate.mjs --kind docs` before a Draft PR is opened.
 - **Layer 4:** typecheck and tests must pass, no `security_critical_paths` may change, and the
-  touched files are hash-bound across the test run. `gpt-6.2-astra` (`publish_gate`) then re-audits
+  touched files are hash-bound across the test run. `gpt-6.3-astra` (`publish_gate`) then re-audits
   the change before a Draft PR is opened; retries after rejection automatically escalate Claude to `opus`.
 - **Layer 5:** `ux-friction` / `pm-ideation` proposals pass `run-publish-gate.mjs --kind proposals`
-  (`gpt-6.2-astra` `high`) before a GitHub Discussion is opened (empty runs are skipped cleanly),
-  and `ai-prototype` changes must pass mechanical flag/test gates plus a `gpt-6.2-astra`
+  (`gpt-6.3-astra` `high`) before a GitHub Discussion is opened (empty runs are skipped cleanly),
+  and `ai-prototype` changes must pass mechanical flag/test gates plus a `gpt-6.3-astra`
   (`publish_gate`) audit before a Draft PR is opened.
-- **Importance-based model routing & non-downgradable publication floor:** Models adapt dynamically
+- **Importance-based model routing, presets & non-downgradable publication floor:** Models adapt dynamically
   by diff/target importance (`detectDiffImportance`), `deep-audit` label, retry feedback, and
-  optional child `engineering.md` overrides (`importance`, `claude_model`, `openai_model`,
-  `openai_reasoning_effort`). Child contracts may escalate drafting models, **never** weaken
-  `publish_gate` below `gpt-6.2-astra` (`high`).
+  optional child `engineering.md` overrides (`model_preset: economy | balanced | quality | frontier`,
+  `importance`, `claude_model`, `openai_model`, `openai_reasoning_effort`). Child contracts may select
+  presets or escalate drafting models, **never** weaken `publish_gate` below Astra (`gpt-6.3-astra` /
+  `gpt-6.2-astra` at `high`).
 
 ### Workspace isolation
 
@@ -317,6 +319,7 @@ visible to the selected repositories.
 | `COST_WEBHOOK_URL` | Optional | Layers 1–5 (cost tracker), `monthly-cost-report.yml` | Credential-free collector ingest URL, for example `COST_WEBHOOK_URL=https://SERVICE_HOST/ingest`. Each run POSTs its cost record to it. The monthly report reads `GET https://SERVICE_HOST/summary?month=YYYY-MM`. Never put a token in the query string. See [`docs/gcp-cost-collector.md`](docs/gcp-cost-collector.md). |
 | `COST_WEBHOOK_TOKEN` | Optional | Layers 1–5 (cost tracker), `monthly-cost-report.yml` | Shared collector token. It is sent only as `Authorization: Bearer <token>`, on both the `/ingest` POST and the `/summary` GET. |
 | `AUTOPILOT_PAT` | Optional | All reusable workflows | Fine-grained, Contents read-only PAT. Needed **only** when `repo-autopilot` is Private (see section 3). |
+| `COST_REPORT_PAT` | Optional | `monthly-cost-report.yml` | Fine-grained, **Actions: Read-only** PAT on tracked child repositories. Enables GCP-free monthly cost aggregation from GitHub Actions job logs when `COST_WEBHOOK_URL` is unset and `AUTOPILOT_TRACKED_REPOS` (or `AUTOPILOT_FLAGSHIP_REPOS`) is configured. |
 
 ```bash
 # Repository-level (run inside the child repo clone; values are read from stdin, not shell history)
@@ -397,15 +400,17 @@ exit early without spending credits.
 
 | Tier | Claude default (model / max budget / max turns) | Claude `deep-audit` / `high_importance` | OpenAI default (model / effort) | OpenAI overrides |
 |---|---|---|---|---|
-| **S** | `sonnet` / $1.5 / 25 turns | `opus` / $2.5 / 35 turns | `gpt-6.2-sol` / `high` | publish_gate: `gpt-6.2-astra` / `high`; deep_audit, layer3_audit, layer5_pm: `gpt-6.2-astra` / `xhigh` |
-| **A** | `sonnet` / $1 / 20 turns | `opus` / $2 / 30 turns | `gpt-6.2-sol` / `high` | publish_gate, deep_audit: `gpt-6.2-astra` / `high`; layer5_pm: `gpt-6.2-astra` / `xhigh` |
-| **B** | `sonnet` / $0.6 / 15 turns | `sonnet` / $1 / 20 turns | `gpt-6.2-sol` / `medium` | publish_gate, deep_audit: `gpt-6.2-astra` / `high` |
+| **S** | `sonnet` / $1.5 / 25 turns | `fable` / $3 / 35 turns (`high_importance`: `opus` / $2.5 / 35 turns) | `gpt-6.2-sol` / `high` | publish_gate: `gpt-6.3-astra` / `high`; deep_audit, layer3_audit, layer5_pm: `gpt-6.3-astra` / `xhigh` |
+| **A** | `sonnet` / $1 / 20 turns | `opus` / $2 / 30 turns | `gpt-6.2-sol` / `high` | publish_gate, deep_audit: `gpt-6.3-astra` / `high`; layer5_pm: `gpt-6.3-astra` / `xhigh` |
+| **B** | `sonnet` / $0.6 / 15 turns | `opus` / $1.2 / 20 turns | `gpt-6.2-sol` / `medium` | publish_gate, deep_audit: `gpt-6.3-astra` / `high` |
 
 OpenAI override precedence (from `resolveTierConfig` in
 [`scripts/lib/cost-tracker.mjs`](scripts/lib/cost-tracker.mjs)): `publish_gate` enforces a
-non-downgradable `gpt-6.2-astra` (`high`) floor before any PR, Issue, or Discussion is published;
-otherwise `deep_audit` takes priority, then layer-specific overrides (`layer3_audit`, `layer5_pm`),
-then `high` importance (`publish_gate`), then the tier default.
+non-downgradable `gpt-6.3-astra` (`high`) floor (with automatic `model_not_found` fallback to
+`gpt-6.2-astra`) before any PR, Issue, or Discussion is published; otherwise `deep_audit` takes
+priority, then layer-specific overrides (`layer3_audit`, `layer5_pm`), then `high` importance
+(`publish_gate`), then the tier default and optional `model_preset` (`economy` | `balanced` |
+`quality` | `frontier`).
 
 ### Pricing used for cost estimates
 
@@ -414,10 +419,14 @@ when provider prices change. Unknown models are counted as $0 and flagged with a
 
 | Provider | Model key | Model ID | Input | Cached input | Output | Cache write |
 |---|---|---|---|---|---|---|
+| OpenAI | `gpt-6.1-terra` | `gpt-6.1-terra` | $1.00 | $0.05 | $5.00 | — |
 | OpenAI | `gpt-6.2-sol` | `gpt-6.2-sol` | $2.00 | $0.10 | $10.00 | — |
 | OpenAI | `gpt-6.2-astra` | `gpt-6.2-astra` | $8.00 | $0.40 | $40.00 | — |
-| Anthropic | `sonnet` | `claude-sonnet-5-5` | $3.00 | $0.30 | $15.00 | $3.75 |
-| Anthropic | `opus` | `claude-opus-5-5` | $5.00 | $0.50 | $25.00 | $6.25 |
+| OpenAI | `gpt-6.3-astra` | `gpt-6.3-astra` | $8.00 | $0.40 | $40.00 | — |
+| Anthropic | `haiku` | `claude-haiku-5-5` | $0.10 | $0.01 | $0.50 | $0.13 |
+| Anthropic | `sonnet` | `claude-sonnet-5-5` | $2.00 | $0.10 | $10.00 | $2.50 |
+| Anthropic | `opus` | `claude-opus-5-5` | $4.00 | $0.20 | $20.00 | $5.00 |
+| Anthropic | `fable` | `claude-fable-5-2` | $8.00 | $0.20 | $40.00 | $10.00 |
 
 Claude cost comes from `total_cost_usd` in the `claude -p --output-format json` result. The pricing
 table is the fallback when that field is missing.

@@ -555,7 +555,7 @@ describe('REQ-033: onboard-repo stack detection, branch guards & Git Data API mi
 
     assert.deepEqual(parseRepoTargets('acme/one', 'acme/two, acme/one'), ['acme/one', 'acme/two']);
     const min = computeRepoCronMinute('acme/service-a');
-    assert.ok(Number.isInteger(min) && min >= 0 && min <= 55 && min % 5 === 0);
+    assert.ok(Number.isInteger(min) && min >= 0 && min <= 59);
     const stag = buildTierSchedules('A', { staggerMinute: 25 });
     assert.equal(stag.layer2, '25 18 * * 1,3,5');
     assert.deepEqual(stag.crons, ['25 18 * * 1,3,5', '25 20 1 * *', '25 21 1 * *']);

@@ -67,6 +67,8 @@ on:
         required: false
       AUTOPILOT_PAT:
         required: false
+      COST_REPORT_PAT:
+        required: false
 
 permissions:
   contents: read
@@ -95,10 +97,13 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/repo-autopilot
           git init -q /tmp/repo-autopilot
-          git -C /tmp/repo-autopilot remote add origin "https://github.com/${ENGINE_REPO}.git"
+          git -C /tmp/repo-autopilot remote add origin "${GITHUB_SERVER_URL}/${ENGINE_REPO}.git"
           AUTH_B64="$(printf 'x-access-token:%s' "$AUTH_TOKEN" | base64 -w0)"
           echo "::add-mask::${AUTH_B64}"
-          git -C /tmp/repo-autopilot -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --depth 1 origin "$ENGINE_REF"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git -C /tmp/repo-autopilot fetch --depth 1 origin "$ENGINE_REF"
           git -C /tmp/repo-autopilot checkout -q --detach FETCH_HEAD
           echo "repo-autopilot engine: ${ENGINE_REPO}@$(git -C /tmp/repo-autopilot rev-parse HEAD)"
           rm -rf /tmp/ai-work
@@ -107,15 +112,20 @@ jobs:
       - name: Build report & upsert Issue
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_ACTIONS_READ_TOKEN: ${{ secrets.COST_REPORT_PAT }}
           COST_WEBHOOK_URL: ${{ secrets.COST_WEBHOOK_URL }}
           COST_WEBHOOK_TOKEN: ${{ secrets.COST_WEBHOOK_TOKEN }}
           REPORT_MONTH: ${{ inputs.month || '' }}
           ANTHROPIC_BUDGET_USD: ${{ inputs.anthropic_budget_usd || vars.MONTHLY_ANTHROPIC_BUDGET_USD || '50' }}
           OPENAI_BUDGET_USD: ${{ inputs.openai_budget_usd || vars.MONTHLY_OPENAI_BUDGET_USD || '50' }}
           FLAGSHIP_REPOS: ${{ inputs.flagship_repos || vars.AUTOPILOT_FLAGSHIP_REPOS || '' }}
+          TRACKED_REPOS: ${{ vars.AUTOPILOT_TRACKED_REPOS || inputs.flagship_repos || vars.AUTOPILOT_FLAGSHIP_REPOS || '' }}
         run: |
           set -euo pipefail
           ARGS=(--repo "$GITHUB_REPOSITORY" --anthropic-budget-usd "$ANTHROPIC_BUDGET_USD" --openai-budget-usd "$OPENAI_BUDGET_USD")
           if [ -n "$REPORT_MONTH" ]; then ARGS+=(--month "$REPORT_MONTH"); fi
           if [ -n "$FLAGSHIP_REPOS" ]; then ARGS+=(--flagship-repos "$FLAGSHIP_REPOS"); fi
+          if [ -z "${COST_WEBHOOK_URL:-}" ] && [ -n "${GITHUB_ACTIONS_READ_TOKEN:-}" ] && [ -n "${TRACKED_REPOS:-}" ]; then
+            ARGS+=(--discover-github --tracked-repos "$TRACKED_REPOS")
+          fi
           node /tmp/repo-autopilot/scripts/run-monthly-cost-report.mjs "${ARGS[@]}"

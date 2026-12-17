@@ -208,7 +208,7 @@ describe('REQ-017: layer1 Claude CLI pin, read-only git deny rules, early-failur
   test('pins @anthropic-ai/claude-code and denies git diff/log write flags and /tmp engine access', async () => {
     const yml = await read('.github/workflows/layer1-pr-review.yml');
     assert.deepEqual(validateWorkflowYaml(yml, 'layer1-pr-review.yml'), []);
-    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.346'/);
     assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     assert.doesNotMatch(yml, /npm install -g @anthropic-ai\/claude-code\s*$/m, 'unpinned Claude Code install');
     const deny = yml.match(/--disallowedTools "([^"]*)"/)?.[1] ?? '';
@@ -292,7 +292,7 @@ describe('runLayer1Audit', () => {
     assert.deepEqual(calls.find((c) => c.url.endsWith('/v1/responses')).body.reasoning, { effort: 'medium' });
   });
 
-  test('deep-audit on Tier S escalates to opus / gpt-6.2-astra / xhigh', async () => {
+  test('deep-audit on Tier S escalates to fable / gpt-6.3-astra / xhigh', async () => {
     let captured;
     const callResponsesApiImpl = async (opts) => {
       captured = opts;
@@ -303,13 +303,13 @@ describe('runLayer1Audit', () => {
       tier: 'S', deepAudit: true, diffText: SAMPLE_DIFF, claudeRaw: CLAUDE_RAW, claudeMd: null, ...live,
       env: { OPENAI_API_KEY: 'k' }, callResponsesApiImpl, logger: silent,
     });
-    assert.equal(deep.tierConfig.claude.model, 'opus');
-    assert.equal(deep.tierConfig.claude.maxBudgetUsd, 2.5);
-    assert.equal(captured.model, 'gpt-6.2-astra');
+    assert.equal(deep.tierConfig.claude.model, 'fable');
+    assert.equal(deep.tierConfig.claude.maxBudgetUsd, 3);
+    assert.equal(captured.model, 'gpt-6.3-astra');
     assert.equal(captured.reasoningEffort, 'xhigh');
     assert.equal(captured.schemaName, 'layer1_openai_audit');
     assert.equal(captured.schema.additionalProperties, false);
-    assert.match(deep.comment, /Tier S · deep-audit · Claude: opus · OpenAI: gpt-6\.2-astra \(xhigh\)/);
+    assert.match(deep.comment, /Tier S · deep-audit · Claude: fable · OpenAI: gpt-6\.3-astra \(xhigh\)/);
     assert.equal(deep.source, 'openai');
 
     const normal = await runLayer1Audit({

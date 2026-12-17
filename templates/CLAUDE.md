@@ -26,10 +26,11 @@ language: TypeScript     # e.g. TypeScript, JavaScript, Python, Go
 framework: TODO          # e.g. Next.js 15, FastAPI, Gin
 package_manager: npm     # npm | pnpm | yarn | uv | pip | poetry | go
 node_version: 22         # or python_version / go_version
-# Optional importance & drafting model overrides (publish_gate always stays >= gpt-6.2-astra at high):
+# Optional model preset, importance & drafting overrides (publish_gate always stays >= gpt-6.3-astra at high):
+# model_preset: balanced # economy | balanced | quality | frontier
 # importance: auto       # auto | standard | high | critical (or importance_layer1 .. importance_layer5)
-# claude_model: sonnet   # sonnet | opus | claude-sonnet-5-5 | claude-opus-5-5 (or claude_model_layer1 .. layer5)
-# openai_model: gpt-6.2-sol          # gpt-6.2-sol | gpt-6.2-astra
+# claude_model: sonnet   # haiku | sonnet | opus | fable (or claude_model_layer1 .. claude_model_layer5)
+# openai_model: gpt-6.2-sol          # gpt-6.1-terra | gpt-6.2-sol | gpt-6.2-astra | gpt-6.3-astra
 # openai_reasoning_effort: high      # medium | high | xhigh
 ```
 

@@ -215,7 +215,7 @@ describe('Layer 5 schema & workflow', () => {
     assert.match(publishPart, /run-layer5-product\.mjs --phase run \\\n\s+--mode prototype/);
     assert.match(publishPart, /- name: Record AI cost\n\s+if: always\(\)/);
     assert.match(protoPart, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
-    assert.match(protoPart, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(protoPart, /CLAUDE_CODE_VERSION: '2\.1\.346'/);
     assert.match(ideationPart, /inputs\.mode != 'prototype'/);
     assert.match(protoPart, /github\.event\.label\.name == 'ai-prototype'/);
     assert.match(protoPart, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
@@ -370,9 +370,9 @@ describe('GitHub Discussions (GraphQL)', () => {
 });
 
 describe('runLayer5Product ideation modes', () => {
-  test('Tier S pm-ideation resolves gpt-6.2-astra (xhigh); ux-friction uses gpt-6.2-sol (high)', async () => {
+  test('Tier S pm-ideation resolves gpt-6.3-astra (xhigh); ux-friction uses gpt-6.2-sol (high)', async () => {
     const pm = await runLayer5Product({ mode: 'pm-ideation', tier: 'S', productMdText: PRODUCT_MD, claudeReport: 'report', dryRun: true, env: {}, logger: quiet });
-    assert.equal(pm.model, 'gpt-6.2-astra');
+    assert.equal(pm.model, 'gpt-6.3-astra');
     assert.equal(pm.reasoningEffort, 'xhigh');
     assert.equal(pm.source, 'synthetic');
     assert.equal(pm.discussion.action, 'dry-run');
@@ -389,7 +389,7 @@ describe('runLayer5Product ideation modes', () => {
       callResponsesApiImpl: async (o) => { apiCalls.push(o); return { parsed: ideationOutput('pm-ideation', [proposal(), proposal({ id: 'P2', title: 'Bad', touches_non_goal: true })]), usage: { input_tokens: 10, cached_tokens: 0, output_tokens: 5 }, model: o.model }; },
       fetchImpl: impl, logger: quiet,
     });
-    assert.equal(apiCalls[0].model, 'gpt-6.2-astra');
+    assert.equal(apiCalls[0].model, 'gpt-6.3-astra');
     assert.equal(apiCalls[0].reasoningEffort, 'xhigh');
     assert.equal(apiCalls[0].schemaName, 'layer5_product_proposals');
     assert.ok(!('temperature' in apiCalls[0]) && !('top_p' in apiCalls[0]));
@@ -720,11 +720,11 @@ const NOW = new Date(Date.UTC(2026, 10, 27));
 const gqlReply = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify({ data }) });
 
 describe('Phase 8: tiers, ledger, ranking', () => {
-  test('Tier A pm-ideation uses gpt-6.2-astra (xhigh); ux-friction stays gpt-6.2-sol (high)', async () => {
+  test('Tier A pm-ideation uses gpt-6.3-astra (xhigh); ux-friction stays gpt-6.2-sol (high)', async () => {
     const tiers = await readJson('config/tiers.json');
     const pm = resolveTierConfig(tiers, 'A', 'layer5', { mode: 'pm-ideation' });
     const ux = resolveTierConfig(tiers, 'A', 'layer5', { mode: 'ux-friction' });
-    assert.equal(pm.openai.model, 'gpt-6.2-astra');
+    assert.equal(pm.openai.model, 'gpt-6.3-astra');
     assert.equal(pm.openai.reasoningEffort, 'xhigh');
     assert.equal(ux.openai.model, 'gpt-6.2-sol');
     assert.equal(ux.openai.reasoningEffort, 'high');

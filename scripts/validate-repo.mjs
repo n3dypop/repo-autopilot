@@ -8,8 +8,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const REQUIRED_TIERS = ['S', 'A', 'B'];
 export const REQUIRED_LAYERS = ['layer1', 'layer2', 'layer3', 'layer4', 'layer5'];
 export const VALID_REASONING_EFFORTS = ['medium', 'high', 'xhigh'];
-export const REQUIRED_OPENAI_MODELS = ['gpt-6.2-sol', 'gpt-6.2-astra'];
-export const REQUIRED_ANTHROPIC_MODELS = ['sonnet', 'opus'];
+export const REQUIRED_OPENAI_MODELS = ['gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'];
+export const REQUIRED_ANTHROPIC_MODELS = ['haiku', 'sonnet', 'opus', 'fable'];
+export const DEFAULT_PRICING_STALE_DAYS = 180;
 export const FORK_GUARD = 'github.event.pull_request.head.repo.full_name == github.repository';
 const FORBIDDEN_SAMPLING_KEYS = ['temperature', 'top_p'];
 const DEP_KEYS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies', 'bundledDependencies'];
@@ -664,18 +665,64 @@ export function validatePackageJson(pkg) {
   return errors;
 }
 
-export function validatePricing(pricing) {
+export function checkPricingFreshness(pricing, { now = new Date(), maxAgeDays = DEFAULT_PRICING_STALE_DAYS } = {}) {
+  const raw = typeof pricing?.updated_at === 'string' ? pricing.updated_at.trim() : '';
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return { validDate: false, stale: false, ageDays: null };
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    return { validDate: false, stale: false, ageDays: null };
+  }
+  const ref = now instanceof Date ? now : new Date(now);
+  const ageDays = Math.floor((ref.getTime() - dt.getTime()) / 86_400_000);
+  return { validDate: true, stale: Number.isFinite(maxAgeDays) && ageDays > maxAgeDays, ageDays };
+}
+
+export function validatePricing(pricing, options = {}) {
   const errors = [];
   if (!isPlainObject(pricing)) return ['config/pricing.json: must be a JSON object'];
   if (pricing.currency !== 'USD') errors.push('config/pricing.json: "currency" must be "USD"');
-  if (typeof pricing.updated_at !== 'string' || !pricing.updated_at) errors.push('config/pricing.json: "updated_at" is required');
+  if (typeof pricing.updated_at !== 'string' || !pricing.updated_at) {
+    errors.push('config/pricing.json: "updated_at" is required');
+  } else {
+    const freshness = checkPricingFreshness(pricing, {
+      now: options.now ?? new Date(),
+      maxAgeDays: options.maxAgeDays ?? Infinity,
+    });
+    if (!freshness.validDate) {
+      errors.push('config/pricing.json: "updated_at" must be a valid YYYY-MM-DD calendar date');
+    } else if (Number.isFinite(options.maxAgeDays) && freshness.stale) {
+      errors.push(`config/pricing.json: "updated_at" (${pricing.updated_at}) is ${freshness.ageDays} days old (exceeds ${options.maxAgeDays} days)`);
+    }
+  }
+  const checkRateObj = (obj, prefix) => {
+    for (const rate of ['input_per_1m', 'cached_input_per_1m', 'output_per_1m']) {
+      if (typeof obj[rate] !== 'number' || !Number.isFinite(obj[rate]) || obj[rate] < 0) {
+        errors.push(`config/pricing.json: ${prefix}.${rate} must be a non-negative number`);
+      }
+    }
+    if (obj.cache_write_per_1m !== undefined) {
+      if (typeof obj.cache_write_per_1m !== 'number' || !Number.isFinite(obj.cache_write_per_1m) || obj.cache_write_per_1m < 0) {
+        errors.push(`config/pricing.json: ${prefix}.cache_write_per_1m must be a non-negative number`);
+      }
+    }
+  };
   const check = (provider, names) => {
     for (const name of names) {
       const entry = pricing[provider]?.[name];
       if (!isPlainObject(entry)) { errors.push(`config/pricing.json: missing ${provider}.${name}`); continue; }
-      for (const rate of ['input_per_1m', 'cached_input_per_1m', 'output_per_1m']) {
-        if (typeof entry[rate] !== 'number' || !Number.isFinite(entry[rate]) || entry[rate] < 0) {
-          errors.push(`config/pricing.json: ${provider}.${name}.${rate} must be a non-negative number`);
+      checkRateObj(entry, `${provider}.${name}`);
+      const hasThreshold = entry.long_context_threshold_tokens !== undefined;
+      const hasLongObj = entry.long_context !== undefined;
+      if (hasThreshold || hasLongObj) {
+        if (typeof entry.long_context_threshold_tokens !== 'number' || !Number.isFinite(entry.long_context_threshold_tokens) || entry.long_context_threshold_tokens <= 0) {
+          errors.push(`config/pricing.json: ${provider}.${name}.long_context_threshold_tokens must be a positive number`);
+        }
+        if (!isPlainObject(entry.long_context)) {
+          errors.push(`config/pricing.json: ${provider}.${name}.long_context must be an object`);
+        } else {
+          checkRateObj(entry.long_context, `${provider}.${name}.long_context`);
         }
       }
     }
@@ -685,12 +732,17 @@ export function validatePricing(pricing) {
   return errors;
 }
 
-export function validateTiers(tiers, pricing = {}) {
+export function validateTiers(tiers, pricing = {}, options = {}) {
   const errors = [];
   const F = 'config/tiers.json';
   if (!isPlainObject(tiers)) return [`${F}: must be a JSON object`];
   const openaiModels = Object.keys(pricing?.openai ?? {}).length ? Object.keys(pricing.openai) : REQUIRED_OPENAI_MODELS;
   const claudeModels = Object.keys(pricing?.anthropic ?? {}).length ? Object.keys(pricing.anthropic) : REQUIRED_ANTHROPIC_MODELS;
+  const hasAnySubProfiles = REQUIRED_TIERS.some((id) =>
+    (isPlainObject(tiers[id]?.claude) && Object.keys(tiers[id].claude).some((k) => !['model', 'max_budget_usd', 'max_turns'].includes(k))) ||
+    (isPlainObject(tiers[id]?.openai) && Object.keys(tiers[id].openai).some((k) => !['model', 'reasoning_effort'].includes(k))),
+  );
+  const enforcePresetProfiles = Boolean(options.requirePresetProfiles) || hasAnySubProfiles;
 
   const checkClaude = (c, p) => {
     if (!isPlainObject(c)) return errors.push(`${F}: ${p} must be an object`);
@@ -714,11 +766,30 @@ export function validateTiers(tiers, pricing = {}) {
     }
     checkClaude(t.claude, `${id}.claude`);
     if (isPlainObject(t.claude)) {
-      for (const [k, v] of Object.entries(t.claude)) if (isPlainObject(v)) checkClaude(v, `${id}.claude.${k}`);
+      for (const [k, v] of Object.entries(t.claude)) {
+        if (['model', 'max_budget_usd', 'max_turns'].includes(k)) continue;
+        checkClaude(v, `${id}.claude.${k}`);
+      }
+    }
+    if (enforcePresetProfiles) {
+      if (id === 'S' && t.claude?.deep_audit?.model !== 'fable') {
+        errors.push(`${F}: S.claude.deep_audit must configure model "fable"`);
+      }
+      if ((id === 'A' || id === 'B') && t.claude?.frontier?.model !== 'fable') {
+        errors.push(`${F}: ${id}.claude.frontier must configure model "fable"`);
+      }
     }
     checkOpenai(t.openai, `${id}.openai`);
     if (isPlainObject(t.openai)) {
-      for (const [k, v] of Object.entries(t.openai)) if (isPlainObject(v)) checkOpenai(v, `${id}.openai.${k}`);
+      for (const [k, v] of Object.entries(t.openai)) {
+        if (['model', 'reasoning_effort'].includes(k)) continue;
+        checkOpenai(v, `${id}.openai.${k}`);
+      }
+    }
+    if (enforcePresetProfiles) {
+      if (!['gpt-6.3-astra', 'gpt-6.2-astra'].includes(t.openai?.publish_gate?.model) || !['high', 'xhigh'].includes(t.openai?.publish_gate?.reasoning_effort)) {
+        errors.push(`${F}: ${id}.openai.publish_gate must enforce an Astra model at high or xhigh reasoning_effort`);
+      }
     }
   }
   for (const p of findForbiddenKeys(tiers, 'tiers', [])) errors.push(`${F}: forbidden sampling parameter at ${p}`);
@@ -836,7 +907,7 @@ export async function validateRepo(rootDir) {
   const pricing = await readJson(path.join(rootDir, 'config', 'pricing.json'), errors, 'config/pricing.json');
   if (pricing !== undefined) errors.push(...validatePricing(pricing));
   const tiers = await readJson(path.join(rootDir, 'config', 'tiers.json'), errors, 'config/tiers.json');
-  if (tiers !== undefined) errors.push(...validateTiers(tiers, pricing));
+  if (tiers !== undefined) errors.push(...validateTiers(tiers, pricing, { requirePresetProfiles: isRealRoot }));
 
   const schemaDir = path.join(rootDir, 'schemas');
   for (const name of (await listDir(schemaDir)) ?? []) {

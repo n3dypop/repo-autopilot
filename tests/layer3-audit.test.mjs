@@ -126,7 +126,7 @@ describe('REQ-017: layer3 Claude CLI pin', () => {
   test('installs a pinned @anthropic-ai/claude-code version', async () => {
     const yml = await read('.github/workflows/layer3-weekly-audit.yml');
     assert.deepEqual(validateWorkflowYaml(yml, 'layer3-weekly-audit.yml'), []);
-    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.346'/);
     assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     assert.doesNotMatch(yml, /npm install -g @anthropic-ai\/claude-code\s*$/m);
   });
@@ -213,14 +213,14 @@ describe('REQ-020: offline dry-run, context expansion, authenticated dedup', () 
 });
 
 describe('tier resolution & schedule', () => {
-  test('Tier S uses gpt-6.2-astra/xhigh; Tier B gpt-6.2-sol/medium', async () => {
+  test('Tier S uses gpt-6.3-astra/xhigh; Tier B gpt-6.2-sol/medium', async () => {
     const calls = [];
     const fake = async (o) => { calls.push(o); return { parsed: AUDIT, usage: { input_tokens: 1, cached_tokens: 0, output_tokens: 1 }, model: o.model }; };
     const fetchImpl = async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ number: 1, html_url: 'https://example.test/1' }) });
     const live = { mockOpenIssues: [], env: { OPENAI_API_KEY: 'k', GH_TOKEN: 't' }, fetchImpl, callResponsesApiImpl: fake };
     await runLayer3Audit(baseOpts({ tier: 'S', ...live }));
     await runLayer3Audit(baseOpts({ tier: 'B', eventName: 'workflow_dispatch', ...live }));
-    assert.equal(calls[0].model, 'gpt-6.2-astra');
+    assert.equal(calls[0].model, 'gpt-6.3-astra');
     assert.equal(calls[0].reasoningEffort, 'xhigh');
     assert.equal(calls[0].schemaName, 'layer3_weekly_audit');
     assert.equal(calls[1].model, 'gpt-6.2-sol');

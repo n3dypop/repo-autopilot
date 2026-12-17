@@ -19,6 +19,7 @@ import { DEFAULT_CONFIG_BRANCH, assertSafeRefName } from './fetch-autopilot-conf
 import {
   parseGitHubRepoSlug,
   ensureConfigBranchRuleset,
+  listRepoVisibleSecrets,
   onboardRepo,
 } from './onboard-repo.mjs';
 
@@ -99,15 +100,12 @@ export function parseRepoTargets(repo, repos) {
 }
 
 export async function checkRequiredSecrets(repo, { privateEngine = false, execImpl = defaultExec } = {}) {
-  const cleanRepo = parseGitHubRepoSlug(repo);
-  const raw = await execImpl('gh', ['secret', 'list', '--repo', cleanRepo]);
-  const configured = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim().split(/\s+/)[0])
-    .filter(Boolean);
-  const required = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', ...(privateEngine ? ['AUTOPILOT_PAT'] : [])];
-  const missing = required.filter((k) => !configured.includes(k));
-  return { configured, missing };
+  const { configuredSecrets, missingSecrets } = await listRepoVisibleSecrets(repo, {
+    privateEngine,
+    tolerateRepoListFailure: false,
+    execImpl,
+  });
+  return { configured: configuredSecrets, missing: missingSecrets };
 }
 
 export async function mergeOnboardingPr(repo, {
@@ -284,6 +282,7 @@ export async function rolloutSingleRepo(options = {}) {
     stagger = true,
     protectConfig = true,
     verifyLayer = 'auto',
+    forceVerify = false,
     maxTargets = 1,
     focus = '',
     waitChecks = true,
@@ -371,17 +370,21 @@ export async function rolloutSingleRepo(options = {}) {
 
   // Stage 3: Gate schedule activation on 1 green manual `workflow_dispatch` run
   if (phase === 'verify' || phase === 'full') {
-    report.verify = await runManualVerifyGate(repo, {
-      tier,
-      verifyLayer,
-      maxTargets,
-      focus,
-      hasExistingTests,
-      privateEngine: Boolean(privateEngine),
-      execImpl,
-      sleepImpl,
-      dryRun,
-    });
+    if (phase === 'full' && !forceVerify && report.setup?.eventsActive === true && report.setup?.schedulesActive === true) {
+      report.verify = { skippedAlreadyActive: true };
+    } else {
+      report.verify = await runManualVerifyGate(repo, {
+        tier,
+        verifyLayer,
+        maxTargets,
+        focus,
+        hasExistingTests,
+        privateEngine: Boolean(privateEngine),
+        execImpl,
+        sleepImpl,
+        dryRun,
+      });
+    }
     if (phase === 'verify') {
       logger.log?.(`rollout-repo [${repo}]: ${JSON.stringify(report)}`);
       return report;
@@ -452,6 +455,7 @@ Options:
   --tier <S|A|B>                   Repository tier (default: A)
   --runtime <node|python|go>       Override auto-detected runtime
   --verify-layer <layer>           auto | nightly-tests | ux-friction | pm-ideation | weekly-audit (default: auto)
+  --force-verify                   Re-run the manual verify dispatch even if schedules are already active
   --max-targets <1..10>            Max targets for nightly-tests smoke run (default: 1)
   --focus <text>                   Optional focus theme when --verify-layer is ux-friction / pm-ideation
   --config-branch <name>           Remote contract branch (default: autopilot-config)
@@ -478,6 +482,7 @@ export async function main(argv = process.argv.slice(2), logger = console, deps 
       tier: { type: 'string', default: 'A' },
       runtime: { type: 'string', default: '' },
       'verify-layer': { type: 'string', default: 'auto' },
+      'force-verify': { type: 'boolean', default: false },
       'max-targets': { type: 'string', default: '1' },
       focus: { type: 'string', default: '' },
       'config-branch': { type: 'string', default: DEFAULT_CONFIG_BRANCH },
@@ -520,6 +525,7 @@ export async function main(argv = process.argv.slice(2), logger = console, deps 
       stagger: !values['no-stagger'],
       protectConfig: !values['no-ruleset'],
       verifyLayer: values['verify-layer'],
+      forceVerify: values['force-verify'],
       maxTargets,
       focus: values.focus,
       waitChecks: !values['no-wait-checks'],

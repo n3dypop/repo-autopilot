@@ -291,7 +291,7 @@ jobs:
       - name: Install Claude Code CLI
         if: steps.cfg.outputs.run == 'true'
         env:
-          CLAUDE_CODE_VERSION: '2.1.330'
+          CLAUDE_CODE_VERSION: '2.1.346'
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude writes a minimal fix (no git access)
@@ -313,6 +313,11 @@ jobs:
           case ",$CLAUDE_ALLOWED_TOOLS," in
             *"Bash(git"*|*"/git "*) echo "::error::git must never be granted to Claude in Layer 4"; exit 1 ;;
           esac
+          FALLBACK_ARGS=()
+          case "${CLAUDE_MODEL:-}" in
+            fable|claude-fable*) FALLBACK_ARGS=(--fallback-model opus) ;;
+            opus|claude-opus*) FALLBACK_ARGS=(--fallback-model sonnet) ;;
+          esac
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
           # No extra directories: Claude must not read or tamper with the gate inputs in /tmp/ai-work.
           # --disallowedTools also denies bare Read/Edit/Write on /tmp (/tmp/repo-autopilot, /tmp/ai-work).
@@ -323,6 +328,7 @@ jobs:
             --no-session-persistence \
             --output-format json \
             --model "$CLAUDE_MODEL" \
+            "${FALLBACK_ARGS[@]}" \
             --max-turns "$CLAUDE_MAX_TURNS" \
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write,Bash" \

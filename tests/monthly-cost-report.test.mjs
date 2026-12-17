@@ -161,7 +161,7 @@ describe('MTD aggregation & utilization menu', () => {
     assert.match(title, /AI Cost Report 2026-11 — \$92\.00 credit remaining/);
     assert.match(body, /max_targets=5/);
     assert.match(body, /\$1\.50–\$3\.00\/run/);
-    assert.match(body, /gpt-6\.2-astra/);
+    assert.match(body, /gpt-6\.3-astra/);
     assert.match(body, /xhigh/);
     assert.match(body, /ai-prototype/);
     assert.match(body, /deep-audit/);

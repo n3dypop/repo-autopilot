@@ -29,7 +29,7 @@ At the start of every task, read in this order:
 
 ### High-Risk Constraints to Double-Check Before Completing Work
 - **Workspace Isolation:** Workflow steps in `.github/workflows/*.yml` must clone `repo-autopilot` ONLY to `/tmp/repo-autopilot` and write scratch files ONLY to `/tmp/ai-work`—never inside `$GITHUB_WORKSPACE`.
-- **OpenAI Responses API:** Always target `POST https://api.openai.com/v1/responses` with `gpt-6.2-sol` or `gpt-6.2-astra` and `reasoning: { effort }`. **Never** include `temperature` or `top_p`. Parse both `data.output_text` and `data.output` message content items.
+- **OpenAI Responses API:** Always target `POST https://api.openai.com/v1/responses` with `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`, or `gpt-6.3-astra` and `reasoning: { effort }`. **Never** include `temperature` or `top_p`. Parse both `data.output_text` and `data.output` message content items.
 - **Strict JSON Schemas:** Every `object` node (including nested objects and array item objects) in `schemas/*.schema.json` MUST define `"additionalProperties": false` and list **all** keys in `"required"`. Use nullable union types (e.g. `["string", "null"]`) instead of omitting optional properties from `required`.
 - **`claude -p` Headless Safety:** Always include `--permission-mode dontAsk`, `--no-session-persistence`, `--output-format json`, `--max-turns`, `--max-budget-usd`, and minimal `--allowedTools` (never pass `git` write/commit tools to AI in Layer 2/4/5).
 - **GitHub Actions Security:** Never use `pull_request_target`. Include `github.event.pull_request.head.repo.full_name == github.repository` on all PR jobs, `concurrency` (`cancel-in-progress: true`), `timeout-minutes`, and minimal `permissions`.

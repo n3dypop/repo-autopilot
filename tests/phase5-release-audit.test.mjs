@@ -130,7 +130,7 @@ describe('REQ-017: two-job privilege separation', () => {
       const installs = yml.match(/npm install -g [^\n]*claude-code[^\n]*/g) ?? [];
       assert.ok(installs.length >= 1, `${file}: no Claude Code install`);
       for (const line of installs) assert.match(line, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/, `${file}: unpinned install: ${line}`);
-      assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/, file);
+      assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.346'/, file);
     }
   });
 

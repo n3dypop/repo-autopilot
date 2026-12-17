@@ -663,7 +663,7 @@ export async function publishWeeklyAuditIssue(options = {}) {
     if (gateRes?.source === 'error') {
       throw new Error(gateRes.reasons?.[0] || 'Upper-tier findings publication gate failed');
     }
-    gateModel = gateRes?.model ?? 'gpt-6.2-astra';
+    gateModel = gateRes?.model ?? 'gpt-6.3-astra';
     const keptSet = new Set(gateRes.keptIds ?? []);
     fresh = dedupedFresh.filter((f) => keptSet.has(f.fingerprint));
     gateRejected = dedupedFresh.filter((f) => !keptSet.has(f.fingerprint));

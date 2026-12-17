@@ -5,7 +5,8 @@
 // - Diff sanitizer: strips lockfiles / build artifacts and caps payloads at 60 KB (UTF-8 safe)
 
 export const DEFAULT_ENDPOINT = 'https://api.openai.com/v1/responses';
-export const ALLOWED_MODELS = Object.freeze(['gpt-6.2-sol', 'gpt-6.2-astra']);
+export const ALLOWED_MODELS = Object.freeze(['gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra']);
+export const MODEL_FALLBACKS = Object.freeze({ 'gpt-6.3-astra': 'gpt-6.2-astra' });
 export const VALID_REASONING_EFFORTS = Object.freeze(['medium', 'high', 'xhigh']);
 export const FORBIDDEN_SAMPLING_KEYS = Object.freeze(['temperature', 'top_p']);
 export const DEFAULT_MAX_DIFF_BYTES = 61440;
@@ -17,14 +18,14 @@ export const MIN_SECTION_BUDGET_BYTES = 256;
 export const DEFAULT_TIMEOUT_MS = 180_000;
 /** Total deadline across all attempts and backoff sleeps for standard calls (5 minutes). */
 export const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
-/** Per-attempt HTTP timeout for deep-reasoning calls (`gpt-6.2-astra` or `reasoningEffort: "xhigh"`, 8 minutes). */
+/** Per-attempt HTTP timeout for deep-reasoning calls (`*-astra` or `reasoningEffort: "xhigh"`, 8 minutes). */
 export const DEEP_TIMEOUT_MS = 480_000;
 /** Total deadline across attempts and backoff sleeps for deep-reasoning calls (12 minutes). */
 export const DEEP_TOTAL_TIMEOUT_MS = 720_000;
 
 /** Resolve default per-attempt and total deadlines based on model and reasoning effort. */
 export function resolveDefaultTimeouts({ model = null, reasoningEffort = null } = {}) {
-  if (model === 'gpt-6.2-astra' || reasoningEffort === 'xhigh') {
+  if ((typeof model === 'string' && model.endsWith('-astra')) || reasoningEffort === 'xhigh') {
     return { timeoutMs: DEEP_TIMEOUT_MS, totalTimeoutMs: DEEP_TOTAL_TIMEOUT_MS };
   }
   return { timeoutMs: DEFAULT_TIMEOUT_MS, totalTimeoutMs: DEFAULT_TOTAL_TIMEOUT_MS };
@@ -525,6 +526,21 @@ export function parseRetryAfter(value, now = Date.now()) {
 
 const isRetryableStatus = (status) => status === 429 || (status >= 500 && status <= 599);
 
+/**
+ * True ONLY for HTTP 400 / 404 JSON responses whose parsed `error.code` is strictly `"model_not_found"`,
+ * never HTTP 403 (AGENTS.md §3 `403 PERMISSION_DENIED` stop rule) and never generic schema/param 400s.
+ */
+export function isModelNotFoundError(status, rawBody) {
+  if (status !== 400 && status !== 404) return false;
+  if (typeof rawBody !== 'string' || !rawBody.trim()) return false;
+  try {
+    const parsed = JSON.parse(rawBody);
+    return parsed?.error?.code === 'model_not_found';
+  } catch {
+    return false;
+  }
+}
+
 function assertNoSamplingParams(obj, where) {
   if (obj && typeof obj === 'object') {
     for (const key of FORBIDDEN_SAMPLING_KEYS) {
@@ -586,18 +602,23 @@ export async function callResponsesApi(options = {}) {
   if (maxOutputTokens !== null && !(Number.isInteger(maxOutputTokens) && maxOutputTokens > 0)) {
     throw new TypeError('maxOutputTokens must be a positive integer or null');
   }
-  const body = {
-    ...(maxOutputTokens !== null && !('max_output_tokens' in (extraBody ?? {})) ? { max_output_tokens: maxOutputTokens } : {}),
-    ...(!('store' in (extraBody ?? {})) ? { store: false } : {}),
-    ...(extraBody ?? {}),
-    model,
-    reasoning: { effort: reasoningEffort },
-    ...(instructions !== undefined && instructions !== null ? { instructions } : {}),
-    input,
-    text: { format: { type: 'json_schema', name: schemaName, strict: true, schema } },
+  let activeModel = model;
+  let fallbackUsed = false;
+  const buildPayload = (targetModel) => {
+    const body = {
+      ...(maxOutputTokens !== null && !('max_output_tokens' in (extraBody ?? {})) ? { max_output_tokens: maxOutputTokens } : {}),
+      ...(!('store' in (extraBody ?? {})) ? { store: false } : {}),
+      ...(extraBody ?? {}),
+      model: targetModel,
+      reasoning: { effort: reasoningEffort },
+      ...(instructions !== undefined && instructions !== null ? { instructions } : {}),
+      input,
+      text: { format: { type: 'json_schema', name: schemaName, strict: true, schema } },
+    };
+    for (const key of FORBIDDEN_SAMPLING_KEYS) delete body[key];
+    return JSON.stringify(body);
   };
-  for (const key of FORBIDDEN_SAMPLING_KEYS) delete body[key];
-  const payload = JSON.stringify(body);
+  let payload = buildPayload(activeModel);
 
   // Total deadline across every attempt and backoff so retries never outlive the workflow job.
   const deadline = now() + totalTimeoutMs;
@@ -636,6 +657,17 @@ export async function callResponsesApi(options = {}) {
 
     const rawBody = await res.text().catch(() => '');
     if (!res.ok) {
+      const fallbackModel = !fallbackUsed ? MODEL_FALLBACKS[activeModel] : null;
+      if (fallbackModel && isModelNotFoundError(res.status, rawBody)) {
+        const previousModel = activeModel;
+        fallbackUsed = true;
+        activeModel = fallbackModel;
+        payload = buildPayload(activeModel);
+        options.onFallback?.({ from: previousModel, to: activeModel, status: res.status });
+        console.error(`::notice::OpenAI model ${previousModel} unavailable (HTTP ${res.status} model_not_found); falling back to ${activeModel}.`);
+        attempt--;
+        continue;
+      }
       const retryable = isRetryableStatus(res.status);
       lastError = new OpenAIApiError(
         `OpenAI API returned HTTP ${res.status}: ${rawBody.slice(0, 500)}`,
@@ -658,7 +690,7 @@ export async function callResponsesApi(options = {}) {
     // HTTP 200 JSON is billed: capture usage before anything that can throw so callers can
     // still record refusal / parse-failure tokens (`err.usage`, `err.model`).
     const usage = extractUsage(data);
-    const billedModel = data?.model ?? model;
+    const billedModel = data?.model ?? activeModel;
     const attachUsage = (err) => {
       if (err && typeof err === 'object') {
         err.usage = usage;

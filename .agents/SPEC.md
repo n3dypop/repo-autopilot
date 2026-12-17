@@ -115,8 +115,9 @@ Each adopting project adds only:
 ### ④ OpenAI Responses API Rules
 - Endpoint: `POST https://api.openai.com/v1/responses`
 - Models:
+  - Economy: `gpt-6.1-terra`
   - Standard: `gpt-6.2-sol`
-  - Deep audit / PM ideation: `gpt-6.2-astra`
+  - Deep audit / PM ideation / `publish_gate`: `gpt-6.3-astra` (fallback: `gpt-6.2-astra`)
 - Reasoning: `reasoning: { effort: "medium" | "high" | "xhigh" }`. **Never send `temperature` or `top_p`.**
 - Structured Outputs: `text: { format: { type: "json_schema", name: "...", strict: true, schema: ... } }`.
   - Every `object` in `schemas/*.schema.json` must have `"additionalProperties": false` and list all properties in `"required"`.
@@ -138,9 +139,9 @@ Child repositories pass only `repo_tier` (`S` | `A` | `B`), resolved against `co
 
 | Tier | Target Repos | Enabled Layers | Claude Max Budget / Run | OpenAI Model & Reasoning Effort |
 |---|---|---|---|---|
-| **S** | Flagship / monetized repos | Layers 1–5 (all) | `$1.50` (`deep-audit`: `$2.50` / `opus`) | `gpt-6.2-sol` (`high`); Audit & PM: `gpt-6.2-astra` (`xhigh`) |
-| **A** | Active development / experimental | Layers 1, 2 (3x/wk), 4, 5 (monthly) | `$1.00` (`sonnet`) | `gpt-6.2-sol` (`high`) |
-| **B** | Maintenance repos | Layers 1, 3 (1x/mo) | `$0.60` (`sonnet`) | `gpt-6.2-sol` (`medium`) |
+| **S** | Flagship / monetized repos | Layers 1–5 (all) | `$1.50` (`deep-audit`: `$3.00` / `fable`; `high`: `$2.50` / `opus`) | `gpt-6.2-sol` (`high`); Audit & PM: `gpt-6.3-astra` (`xhigh`) |
+| **A** | Active development / experimental | Layers 1, 2 (3x/wk), 4, 5 (monthly) | `$1.00` (`sonnet`; `high`/`deep-audit`: `$2.00` / `opus`) | `gpt-6.2-sol` (`high`); PM: `gpt-6.3-astra` (`xhigh`) |
+| **B** | Maintenance repos | Layers 1, 3 (1x/mo) | `$0.60` (`sonnet`; `high`/`deep-audit`: `$1.20` / `opus`) | `gpt-6.2-sol` (`medium`) |
 
 ### Cost Tracker (`scripts/lib/cost-tracker.mjs`)
 - Runs at workflow completion (`if: always()`).

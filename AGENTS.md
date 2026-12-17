@@ -90,7 +90,7 @@ Deviating from any constraint below is an automatic audit failure:
 
 ### ④ OpenAI Responses API Contract
 - Endpoint: `POST https://api.openai.com/v1/responses`
-- Models: `gpt-6.2-sol` (standard) and `gpt-6.2-astra` (deep audit & PM ideation).
+- Models: `gpt-6.1-terra` (economy), `gpt-6.2-sol` (standard), and `gpt-6.3-astra` (deep audit, PM ideation & `publish_gate`, with automatic `model_not_found` fallback to `gpt-6.2-astra`).
 - Reasoning: pass `reasoning: { effort: "medium" | "high" | "xhigh" }` per tier. **NEVER send `temperature` or `top_p`.**
 - Output format: Structured Outputs (`text.format.type: "json_schema"`, `strict: true`) mandatory.
   - Every `object` in `schemas/*.schema.json` MUST specify `"additionalProperties": false` and list **every** property key in `"required"`.

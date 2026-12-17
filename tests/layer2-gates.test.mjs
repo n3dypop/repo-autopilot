@@ -133,7 +133,7 @@ describe('layer2 schema, prompts and workflow', () => {
     assert.match(publishPart, /--claude-json \/tmp\/ai-work\/bundle\/claude-raw\.json/);
     assert.match(publishPart, /--openai-usage-json \/tmp\/ai-work\/bundle\/openai-usage\.json/);
     assert.doesNotMatch(genPart, /--mode coverage-gain/);
-    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.346'/);
     assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     assert.match(yml, /ENGINE_REPO: \$\{\{ job\.workflow_repository \|\| format\('\{0\}\/repo-autopilot', github\.repository_owner\) \}\}/);
     assert.match(yml, /ENGINE_REF: \$\{\{ inputs\.autopilot_ref \|\| job\.workflow_sha \|\| 'main' \}\}/);

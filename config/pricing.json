@@ -1,9 +1,14 @@
 {
   "currency": "USD",
   "unit": "per_1m_tokens",
-  "source": "OpenAI Standard short-context pricing & Anthropic API pricing",
-  "updated_at": "2026-12-04",
+  "source": "OpenAI Standard short-context pricing & Anthropic API pricing (Dec 2026)",
+  "updated_at": "2026-12-17",
   "openai": {
+    "gpt-6.1-terra": {
+      "input_per_1m": 1.0,
+      "cached_input_per_1m": 0.05,
+      "output_per_1m": 5.0
+    },
     "gpt-6.2-sol": {
       "input_per_1m": 2.0,
       "cached_input_per_1m": 0.1,
@@ -13,22 +18,48 @@
       "input_per_1m": 8.0,
       "cached_input_per_1m": 0.4,
       "output_per_1m": 40.0
+    },
+    "gpt-6.3-astra": {
+      "input_per_1m": 8.0,
+      "cached_input_per_1m": 0.4,
+      "output_per_1m": 40.0
     }
   },
   "anthropic": {
+    "haiku": {
+      "model_id": "claude-haiku-5-5",
+      "input_per_1m": 0.1,
+      "cached_input_per_1m": 0.01,
+      "cache_write_per_1m": 0.125,
+      "output_per_1m": 0.5,
+      "long_context_threshold_tokens": 100000,
+      "long_context": {
+        "input_per_1m": 0.5,
+        "cached_input_per_1m": 0.05,
+        "cache_write_per_1m": 0.625,
+        "output_per_1m": 2.5
+      }
+    },
     "sonnet": {
       "model_id": "claude-sonnet-5-5",
-      "input_per_1m": 3.0,
-      "cached_input_per_1m": 0.3,
-      "cache_write_per_1m": 3.75,
-      "output_per_1m": 15.0
+      "input_per_1m": 2.0,
+      "cached_input_per_1m": 0.1,
+      "cache_write_per_1m": 2.5,
+      "output_per_1m": 10.0
     },
     "opus": {
       "model_id": "claude-opus-5-5",
-      "input_per_1m": 5.0,
-      "cached_input_per_1m": 0.5,
-      "cache_write_per_1m": 6.25,
-      "output_per_1m": 25.0
+      "input_per_1m": 4.0,
+      "cached_input_per_1m": 0.2,
+      "cache_write_per_1m": 5.0,
+      "output_per_1m": 20.0
+    },
+    "fable": {
+      "model_id": "claude-fable-5-2",
+      "input_per_1m": 8.0,
+      "cached_input_per_1m": 0.2,
+      "cache_write_per_1m": 10.0,
+      "output_per_1m": 40.0
     }
   }
 }

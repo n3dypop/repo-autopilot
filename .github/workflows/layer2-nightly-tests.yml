@@ -518,7 +518,7 @@ jobs:
       - name: Install Claude Code CLI
         if: steps.guard.outputs.run == 'true' && steps.select.outputs.target_count != '0'
         env:
-          CLAUDE_CODE_VERSION: '2.1.330'
+          CLAUDE_CODE_VERSION: '2.1.346'
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       - name: Claude writes tests (no git access)
@@ -540,6 +540,11 @@ jobs:
           case ",$CLAUDE_ALLOWED_TOOLS," in
             *"Bash(git"*) echo "::error::git must never be granted to Claude in Layer 2"; exit 1 ;;
           esac
+          FALLBACK_ARGS=()
+          case "${CLAUDE_MODEL:-}" in
+            fable|claude-fable*) FALLBACK_ARGS=(--fallback-model opus) ;;
+            opus|claude-opus*) FALLBACK_ARGS=(--fallback-model sonnet) ;;
+          esac
           # --setting-sources user: never load the repo's .claude/settings*.json or project hooks.
           # No extra directories: Claude must not read or tamper with the gate inputs in /tmp/ai-work.
           # Child commands are allowed only via the secret-scrubbing run-child-cmd.mjs wrapper.
@@ -549,6 +554,7 @@ jobs:
             --no-session-persistence \
             --output-format json \
             --model "$CLAUDE_MODEL" \
+            "${FALLBACK_ARGS[@]}" \
             --max-turns "$CLAUDE_MAX_TURNS" \
             --max-budget-usd "$CLAUDE_MAX_BUDGET_USD" \
             --tools "Read,Grep,Glob,Edit,Write,Bash" \
@@ -687,9 +693,12 @@ jobs:
           "${CHILD_ENV[@]}" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "${ENGINE_NODE:-node}" --input-type=module -e '
             import { execFileSync } from "node:child_process";
             import { readFileSync } from "node:fs";
-            import { checkCoverageGainGate } from "/tmp/repo-autopilot/scripts/check-coverage-gain.mjs";
+            import { assertNoSymlinkInAbsolutePath, checkCoverageGainGate } from "/tmp/repo-autopilot/scripts/check-coverage-gain.mjs";
             const e = process.env;
             const ws = e.GITHUB_WORKSPACE || process.cwd();
+            for (const p of ["/tmp/ai-work/coverage-before.json", "/tmp/ai-work/coverage-after.json", "/tmp/ai-work/targets.json", "/tmp/ai-work/gate1-manifest.json"]) {
+              await assertNoSymlinkInAbsolutePath(p, { expectFileLeaf: true });
+            }
             const porcelainText = execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain", "-uall"], { cwd: ws, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
             const res = checkCoverageGainGate({
               porcelainText,
@@ -705,6 +714,26 @@ jobs:
               process.exit(1);
             }
           ' || discard "Gate 4 (pre-export net coverage gain)"
+          # When 2..4 standalone test files pass Gates 1-4, capture per-file coverage proof under CHILD_ENV
+          # so Job 2 can salvage Gate-5-verified sibling test files without executing child code on Job 2.
+          "${CHILD_ENV[@]}" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "${ENGINE_NODE:-node}" --input-type=module -e '
+            import { capturePerFileCoverageProofs } from "/tmp/repo-autopilot/scripts/check-coverage-gain.mjs";
+            const e = process.env;
+            await capturePerFileCoverageProofs({
+              workspaceRoot: e.GITHUB_WORKSPACE || process.cwd(),
+              testFileRegex: e.TEST_FILE_REGEX,
+              manifestPath: "/tmp/ai-work/gate1-manifest.json",
+              beforePath: "/tmp/ai-work/coverage-before.json",
+              targetsPath: "/tmp/ai-work/targets.json",
+              runtime: e.RUNTIME || "node",
+              typecheckCmd: e.TYPECHECK_CMD || "",
+              testSingleCmd: e.TEST_SINGLE_CMD || "",
+              testCmd: e.TEST_CMD || "",
+              coverageCmd: e.COVERAGE_CMD || "",
+              coverageFile: e.COVERAGE_FILE || "",
+              outDir: "/tmp/ai-work/bundle/per-file",
+            });
+          ' || discard "Gate 4 (per-file proof workspace restore failed)"
           echo "passed=true" >> "$GITHUB_OUTPUT"
 
       - name: Discard changes after an unexpected gate error
@@ -729,9 +758,13 @@ jobs:
           CLAUDE_MODEL: ${{ steps.select.outputs.claude_model || steps.guard.outputs.claude_model }}
         run: |
           set -euo pipefail
+          if [ -L /tmp/ai-work ] || [ -L /tmp/ai-work/bundle ] || [ -L /tmp/ai-work/touched-tests.txt ]; then
+            echo "::error::Refusing symlink under /tmp/ai-work during bundle export."
+            exit 1
+          fi
           mkdir -p /tmp/ai-work/bundle
           : > /tmp/ai-work/bundle/candidate.patch
-          if [ "${GATES_PASSED:-}" = "true" ] && [ -s /tmp/ai-work/touched-tests.txt ]; then
+          if [ "${GATES_PASSED:-}" = "true" ] && [ -f /tmp/ai-work/touched-tests.txt ] && [ -s /tmp/ai-work/touched-tests.txt ]; then
             mapfile -t FILES < /tmp/ai-work/touched-tests.txt
             cp .git/index /tmp/ai-work/tmp.index
             GIT_INDEX_FILE=/tmp/ai-work/tmp.index git add -- "${FILES[@]}"
@@ -739,7 +772,11 @@ jobs:
             rm -f /tmp/ai-work/tmp.index
           fi
           for f in coverage-before.json coverage-after.json targets.json gate1-manifest.json claude-raw.json openai-usage.json; do
-            if [ -f "/tmp/ai-work/${f}" ]; then cp -- "/tmp/ai-work/${f}" "/tmp/ai-work/bundle/${f}"; fi
+            if [ -L "/tmp/ai-work/${f}" ]; then
+              echo "::error::Refusing symlinked /tmp/ai-work/${f} during bundle export."
+              exit 1
+            fi
+            if [ -f "/tmp/ai-work/${f}" ]; then cp -P -- "/tmp/ai-work/${f}" "/tmp/ai-work/bundle/${f}"; fi
           done
           export GATES_PASSED GUARD_RUN TARGET_COUNT CLAUDE_MODEL
           "${ENGINE_NODE:-node}" -e "
@@ -896,6 +933,17 @@ jobs:
               --pr-body /tmp/ai-work/layer2-pr-body.md \
               --openai-usage-out /tmp/ai-work/openai-gate-usage.json \
               --out /tmp/ai-work/publish-gate.json; then
+              echo "passed=true" >> "$GITHUB_OUTPUT"
+            elif node /tmp/repo-autopilot/scripts/run-publish-gate.mjs \
+              --salvage-layer2 \
+              --workspace "$GITHUB_WORKSPACE" \
+              --bundle-dir "$B" \
+              --gate-json /tmp/ai-work/publish-gate.json \
+              --test-file-regex "$TEST_FILE_REGEX" \
+              --runtime "$RUNTIME" \
+              --pr-body /tmp/ai-work/layer2-pr-body.md \
+              --files-out /tmp/ai-work/touched-tests.txt; then
+              echo "::notice::Layer 2 Gate 5 filtered unverified sibling test file(s) and salvaged the verified test subset."
               echo "passed=true" >> "$GITHUB_OUTPUT"
             else
               echo "::warning::Layer 2 Gate 5 (upper-tier semantic test audit) rejected the candidate tests; no PR will be created."

@@ -13,8 +13,9 @@ import { readFile, appendFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { roundUsd, redactUrls, redactSecret, stripCredentialQuery, VALID_LAYERS } from './lib/cost-tracker.mjs';
+import { COST_STEP_LOG_START_MARKER, roundUsd, redactUrls, redactSecret, stripCredentialQuery, VALID_LAYERS, loadPricing, DEFAULT_PRICING_PATH } from './lib/cost-tracker.mjs';
 import { buildMarkedComment, DEFAULT_API_BASE_URL } from './lib/github-comment.mjs';
+import { checkPricingFreshness } from './validate-repo.mjs';
 
 export const REPORT_LABEL = 'ai-cost-report';
 export const DEFAULT_BUDGET_USD = 50;
@@ -130,6 +131,527 @@ function readTotals(node) {
 }
 
 /**
+ * Deduplicate raw cost records carrying a run identity `(repository, run_id, run_attempt, layer[, provider])`.
+ * Matches Firestore `doc(id).set(doc)` upsert semantics (latest record wins) while leaving ad-hoc records
+ * without `run_id` / `runId` untouched.
+ */
+export function deduplicateRawCostRecords(rawRecords = []) {
+  const out = [];
+  const indexByKey = new Map();
+  let duplicatesRemoved = 0;
+  for (const rec of Array.isArray(rawRecords) ? rawRecords : []) {
+    if (!isPlainObject(rec)) {
+      out.push(rec);
+      continue;
+    }
+    const rawRunId = rec.run_id ?? rec.runId ?? null;
+    const runId = rawRunId !== null && rawRunId !== undefined ? String(rawRunId).trim() : '';
+    if (!runId) {
+      out.push(rec);
+      continue;
+    }
+    const repo = typeof rec.repository === 'string' && rec.repository.trim() ? rec.repository.trim().toLowerCase() : '(unknown)';
+    const attempt = String(rec.run_attempt ?? rec.runAttempt ?? '1').trim() || '1';
+    const rawLayer = typeof rec.layer === 'string' && rec.layer.trim() ? rec.layer.trim().toLowerCase() : 'other';
+    const providerTag = typeof rec.provider === 'string' && rec.provider.trim() ? `::${rec.provider.trim().toLowerCase()}` : '';
+    const key = `${repo}::${runId}::${attempt}::${rawLayer}${providerTag}`;
+    if (indexByKey.has(key)) {
+      out[indexByKey.get(key)] = rec;
+      duplicatesRemoved++;
+    } else {
+      indexByKey.set(key, out.length);
+      out.push(rec);
+    }
+  }
+  return { records: out, duplicatesRemoved };
+}
+
+/** Extract any unpriced model names recorded on raw cost records (`unpriced_models` or `openai[].priced === false`). */
+export function extractUnpricedModels(rawRecords = []) {
+  const names = new Set();
+  for (const rec of Array.isArray(rawRecords) ? rawRecords : []) {
+    if (!isPlainObject(rec)) continue;
+    if (Array.isArray(rec.unpriced_models)) {
+      for (const m of rec.unpriced_models) if (typeof m === 'string' && m.trim()) names.add(m.trim());
+    }
+    if (Array.isArray(rec.openai)) {
+      for (const item of rec.openai) {
+        if (isPlainObject(item) && item.priced === false && typeof item.model === 'string' && item.model.trim()) {
+          names.add(item.model.trim());
+        }
+      }
+    }
+  }
+  return [...names].sort();
+}
+
+const isValidUsd = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10_000;
+
+function extractAuthoritativeCostStepSection(rawLog) {
+  const src = String(rawLog ?? '');
+  if (!src) return '';
+  const hasAnyStepGroups = /^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?##\[group\]/m.test(src);
+  let bestStart = -1;
+
+  // 1. Real GitHub Actions `##[group]Run ...` step header for the workflow `Record AI cost` command:
+  //    must start with the workflow's `if [ -f /tmp/repo-autopilot/scripts/lib/cost-tracker.mjs ]` (or direct node
+  //    invocation of `/tmp/repo-autopilot/scripts/lib/cost-tracker.mjs`), never an arbitrary child command or Post step.
+  const groupRe = /^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?##\[group\]Run ([^\r\n]*)([\s\S]*?)^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?##\[endgroup\][ \t]*\r?$/gm;
+  for (const m of src.matchAll(groupRe)) {
+    const firstCmdLine = m[1].trim();
+    const fullHeader = m[0];
+    const isWorkflowCostStep =
+      /^(?:if\s+\[\s+-f\s+["']?\/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs["']?\s*\];\s*then|(?:node|"\$\{ENGINE_NODE:-node\}")\s+["']?\/tmp\/repo-autopilot\/scripts\/lib\/cost-tracker\.mjs["']?\b)/.test(firstCmdLine) &&
+      /--layer\b/.test(fullHeader);
+    if (!/##\[group\]/.test(m[2]) && isWorkflowCostStep) {
+      const afterEndgroup = m.index + fullHeader.length;
+      if (afterEndgroup > bestStart) bestStart = afterEndgroup;
+    }
+  }
+
+  // 2. Explicit `##[group]Record AI cost` step boundary (used by step-grouped logs/fixtures).
+  const namedGroupRe = /^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?##\[group\]Record AI cost[ \t]*\r?$/gm;
+  for (const m of src.matchAll(namedGroupRe)) {
+    const afterLine = m.index + m[0].length;
+    if (afterLine > bestStart) bestStart = afterLine;
+  }
+
+  // 3. Bare `cost-tracker-step-begin: v1` marker is accepted ONLY in step-headerless single-step log excerpts
+  //    (when `##[group]` headers exist, a subsequent step cannot forge `cost-tracker-step-begin: v1` to supersede step 1/2).
+  if (!hasAnyStepGroups && bestStart < 0) {
+    const markerRe = /^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?cost-tracker-step-begin: v1[ \t]*\r?$/gm;
+    for (const m of src.matchAll(markerRe)) {
+      const afterLine = m.index + m[0].length;
+      if (afterLine > bestStart) bestStart = afterLine;
+    }
+  }
+
+  if (bestStart < 0) return '';
+  const tail = src.slice(bestStart);
+  // Terminate at the start of any subsequent GitHub Actions step (`##[group]`) so later steps cannot overwrite records.
+  const nextStepMatch = tail.match(/^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?##\[group\]/m);
+  return nextStepMatch ? tail.slice(0, nextStepMatch.index) : tail;
+}
+
+function buildAllowlistedLogRecord(rec, fallbackMeta = {}) {
+  const cUsd = roundUsd(isPlainObject(rec.claude) ? Number(rec.claude.usd ?? 0) : Number(rec.anthropic_usd ?? rec.claude_usd ?? 0));
+  const oUsd = roundUsd(Number(rec.openai_usd ?? 0));
+  const claudeModel = isPlainObject(rec.claude) && typeof rec.claude.model === 'string' && rec.claude.model.trim()
+    ? rec.claude.model.trim().slice(0, 120)
+    : null;
+  const unpricedModels = Array.isArray(rec.unpriced_models)
+    ? [...new Set(rec.unpriced_models.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim().slice(0, 120)))].slice(0, 20)
+    : [];
+  return {
+    schema_version: 1,
+    repository: fallbackMeta.repository || '(unknown)',
+    run_id: fallbackMeta.runId ?? null,
+    run_attempt: String(fallbackMeta.runAttempt ?? '1'),
+    timestamp: fallbackMeta.timestamp || null,
+    layer: String(rec.layer).trim().toLowerCase(),
+    tier: typeof rec.tier === 'string' && rec.tier.trim() ? rec.tier.trim().slice(0, 16) : null,
+    claude: { model: claudeModel, usd: cUsd },
+    openai_usd: oUsd,
+    total_usd: roundUsd(cUsd + oUsd),
+    ...(unpricedModels.length > 0 ? { unpriced_models: unpricedModels } : {}),
+    ...(rec.pricing_uncertain === true ? { pricing_uncertain: true } : {}),
+  };
+}
+
+/**
+ * Parse embedded cost records from `$GITHUB_STEP_SUMMARY` Markdown or GitHub Actions job logs.
+ * Supports:
+ *  1. `<!-- autopilot-cost-record {...} -->` (step summaries only; disabled when `allowHtmlComments === false`)
+ *  2. `cost-tracker-record: {...}`
+ *  3. Legacy `cost-tracker: layer=<L> tier=<T> claude=$<C> openai=$<O> total=$<S>` stdout lines
+ *
+ * When `authoritativeMeta === true` (raw job logs):
+ *  - Requires an explicit cost-recording step boundary (`${COST_STEP_LOG_START_MARKER}` or `##[group]Run ... cost-tracker.mjs ... ##[endgroup]`).
+ *  - Matches only line-anchored `cost-tracker-record:` / `cost-tracker:` emissions in chronological order (taking the final emission).
+ *  - Builds a strict allowlisted normalized record using authoritative `(repository, run_id, run_attempt, timestamp)` metadata,
+ *    dropping untrusted `month`, `provider`, `usd`, or extra payload fields.
+ */
+export function parseEmbeddedCostRecordsFromText(text, fallbackMeta = {}, options = {}) {
+  const { authoritativeMeta = false, allowHtmlComments = !authoritativeMeta } = options;
+  const rawSrc = String(text ?? '');
+  if (!rawSrc) return [];
+
+  const isSchemaValidRecord = (rec) => {
+    if (!isPlainObject(rec)) return false;
+    if (rec.schema_version !== undefined && rec.schema_version !== 1) return false;
+    if (typeof rec.layer !== 'string' || !VALID_LAYERS.includes(rec.layer.trim().toLowerCase())) return false;
+    const rawClaudeUsd = isPlainObject(rec.claude) ? rec.claude.usd : (rec.anthropic_usd ?? rec.claude_usd);
+    const rawOpenAiUsd = rec.openai_usd;
+    return isValidUsd(rawClaudeUsd) && isValidUsd(rawOpenAiUsd);
+  };
+
+  if (authoritativeMeta) {
+    const stepSection = extractAuthoritativeCostStepSection(rawSrc);
+    if (!stepSection) return [];
+    let lastAccepted = null;
+    for (const rawLine of stepSection.split(/\r?\n/)) {
+      const stripped = rawLine.replace(/^(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?/, '');
+      const jsonMatch = stripped.match(/^cost-tracker-record:\s*(\{.*\})\s*$/);
+      if (jsonMatch) {
+        try {
+          const parsed = JSON.parse(jsonMatch[1]);
+          if (isSchemaValidRecord(parsed)) lastAccepted = buildAllowlistedLogRecord(parsed, fallbackMeta);
+        } catch { /* ignore malformed line */ }
+        continue;
+      }
+      const legacyMatch = stripped.match(/^cost-tracker:\s+layer=([A-Za-z0-9_-]+)\s+tier=([A-Za-z0-9_?-]+)\s+claude=\$([0-9.]+)\s+openai=\$([0-9.]+)\s+total=\$([0-9.]+)\s*$/);
+      if (legacyMatch) {
+        const rec = {
+          schema_version: 1,
+          layer: legacyMatch[1],
+          tier: legacyMatch[2],
+          claude: { usd: Number(legacyMatch[3]) },
+          openai_usd: Number(legacyMatch[4]),
+          total_usd: Number(legacyMatch[5]),
+        };
+        if (isSchemaValidRecord(rec)) lastAccepted = buildAllowlistedLogRecord(rec, fallbackMeta);
+      }
+    }
+    return lastAccepted ? [lastAccepted] : [];
+  }
+
+  const applySummaryMeta = (rec) => ({
+    ...rec,
+    repository: rec.repository || fallbackMeta.repository || '(unknown)',
+    run_id: rec.run_id ?? rec.runId ?? fallbackMeta.runId ?? null,
+    run_attempt: rec.run_attempt ?? rec.runAttempt ?? fallbackMeta.runAttempt ?? '1',
+    timestamp: rec.timestamp || fallbackMeta.timestamp || null,
+  });
+
+  const found = [];
+  if (allowHtmlComments) {
+    for (const m of rawSrc.matchAll(/<!--\s*autopilot-cost-record\s+([\s\S]*?)\s*-->/g)) {
+      try {
+        const parsed = JSON.parse(m[1]);
+        if (isPlainObject(parsed)) found.push(applySummaryMeta(parsed));
+      } catch { /* ignore malformed comment */ }
+    }
+  }
+  for (const m of rawSrc.matchAll(/(?:^|\r?\n)(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?cost-tracker-record:\s*(\{[^\r\n]*\})/g)) {
+    try {
+      const parsed = JSON.parse(m[1]);
+      if (isPlainObject(parsed)) found.push(applySummaryMeta(parsed));
+    } catch { /* ignore malformed line */ }
+  }
+  if (found.length > 0) return found;
+
+  const legacyMatches = [];
+  for (const m of rawSrc.matchAll(/(?:^|\r?\n)(?:\uFEFF)?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?cost-tracker:\s+layer=([A-Za-z0-9_-]+)\s+tier=([A-Za-z0-9_?-]+)\s+claude=\$([0-9.]+)\s+openai=\$([0-9.]+)\s+total=\$([0-9.]+)/g)) {
+    legacyMatches.push(applySummaryMeta({
+      schema_version: 1,
+      layer: m[1],
+      tier: m[2],
+      claude: { usd: Number(m[3]) || 0 },
+      openai_usd: Number(m[4]) || 0,
+      total_usd: Number(m[5]) || 0,
+    }));
+  }
+  return legacyMatches;
+}
+
+const AI_WORKFLOW_FILES = Object.freeze(['ai-qa-events.yml', 'ai-qa-schedules.yml']);
+
+/**
+ * GCP-free fallback: collect month-to-date cost records directly from GitHub Actions workflow runs & job logs.
+ * - Paginates workflow runs and per-attempt jobs (`1..run_attempt`) so busy repos and retried runs are complete.
+ * - Tracks `complete`: ANY HTTP failure (except 404 on an absent workflow file), malformed JSON, or page-cap
+ *   truncation marks `complete: false` so `spendKnown` stays `false` and surplus recommendations are withheld.
+ * - Obeys AGENTS.md §3 `403 PERMISSION_DENIED` stop rule: halts immediately on returned or thrown 403.
+ */
+export async function collectGitHubActionsCosts({
+  repos = [],
+  month,
+  token = '',
+  apiBaseUrl = DEFAULT_API_BASE_URL,
+  fetchImpl = globalThis.fetch,
+  maxPagesPerQuery = 10,
+} = {}) {
+  assertMonth(month);
+  const warnings = [];
+  const records = [];
+  const targetRepos = parseRepoList(repos).filter((r) => r.includes('/'));
+  if (!token || targetRepos.length === 0) {
+    return { attempted: false, ok: false, complete: false, stoppedOn403: false, records: [], warnings };
+  }
+  const [, y, m] = month.match(MONTH_RE);
+  const lastDay = new Date(Date.UTC(Number(y), Number(m), 0)).getUTCDate();
+  // Include a 31-day lookback window before month start because GitHub permits re-running workflow runs up to
+  // 30 days after initial creation; each attempt is then attributed to the month of its own cost-step timestamp.
+  const lookbackStart = new Date(Date.UTC(Number(y), Number(m) - 1, 1 - 31)).toISOString().slice(0, 10);
+  const createdRange = `${lookbackStart}..${month}-${String(lastDay).padStart(2, '0')}`;
+  const baseApi = String(apiBaseUrl).replace(/\/+$/, '');
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'repo-autopilot',
+    Authorization: `Bearer ${token}`,
+  };
+  const sanitizeErr = (err) => redactUrls(redactSecret(String(err?.message ?? err), token)).slice(0, 240);
+  const is403Err = (err) =>
+    err?.status === 403 ||
+    err?.statusCode === 403 ||
+    err?.response?.status === 403 ||
+    err?.cause?.status === 403 ||
+    /\b403\b|PERMISSION_DENIED/i.test(String(err?.message ?? ''));
+  let complete = true;
+
+  const safeFetch = async (url, label, { allow404 = false, asJson = true } = {}) => {
+    let res;
+    try {
+      res = await fetchImpl(url, { method: 'GET', headers });
+    } catch (err) {
+      if (is403Err(err)) return { stop403: true, data: null };
+      complete = false;
+      warnings.push(`GitHub Actions cost scan request failed (${label}): ${sanitizeErr(err)}`);
+      return { stop403: false, notFound: false, ok: false, data: null, res: null };
+    }
+    if (res.status === 403) return { stop403: true, data: null };
+    if (allow404 && res.status === 404) return { stop403: false, notFound: true, ok: false, data: null, res };
+    if (!res.ok) {
+      complete = false;
+      warnings.push(`GitHub Actions cost scan HTTP ${res.status} (${label})`);
+      return { stop403: false, notFound: false, ok: false, data: null, res };
+    }
+    let raw;
+    try {
+      raw = await res.text();
+    } catch (err) {
+      if (is403Err(err)) return { stop403: true, data: null };
+      complete = false;
+      warnings.push(`GitHub Actions cost scan unreadable body (${label}): ${sanitizeErr(err)}`);
+      return { stop403: false, notFound: false, ok: false, data: null, res };
+    }
+    if (!asJson) return { stop403: false, notFound: false, ok: true, data: raw, res };
+    try {
+      return { stop403: false, notFound: false, ok: true, data: raw ? JSON.parse(raw) : {}, res };
+    } catch {
+      complete = false;
+      warnings.push(`GitHub Actions cost scan received malformed JSON (${label})`);
+      return { stop403: false, notFound: false, ok: false, data: null, res };
+    }
+  };
+
+  const fetchPagedList = async (buildPageUrl, listKey, label, { allow404FirstPage = false } = {}) => {
+    const items = [];
+    const seenIds = new Set();
+    let usesDistinctIds = false;
+    for (let page = 1; page <= maxPagesPerQuery; page++) {
+      const r = await safeFetch(buildPageUrl(page), `${label} page ${page}`, { allow404: allow404FirstPage && page === 1 });
+      if (r.stop403) return { stop403: true, notFound: false, items };
+      if (r.notFound) return { stop403: false, notFound: true, items: [] };
+      if (!r.ok) return { stop403: false, notFound: false, items };
+      const batch = Array.isArray(r.data?.[listKey]) ? r.data[listKey] : null;
+      if (!batch) {
+        complete = false;
+        warnings.push(`GitHub Actions cost scan missing ${listKey} array (${label})`);
+        return { stop403: false, notFound: false, items };
+      }
+      const totalCount = Number(r.data?.total_count);
+      const hasTotal = Number.isInteger(totalCount) && totalCount >= 0;
+      const effectiveCount = () => (usesDistinctIds ? seenIds.size : items.length);
+      if (!batch.length) {
+        if (hasTotal && effectiveCount() < totalCount) {
+          complete = false;
+          warnings.push(`GitHub Actions cost scan short result (${effectiveCount()}/${totalCount}) (${label})`);
+        }
+        return { stop403: false, notFound: false, items };
+      }
+      let newDistinct = 0;
+      for (const it of batch) {
+        if (it && (typeof it.id === 'number' || typeof it.id === 'string')) {
+          usesDistinctIds = true;
+          const idKey = String(it.id);
+          if (seenIds.has(idKey)) continue;
+          seenIds.add(idKey);
+          newDistinct++;
+          items.push(it);
+        } else {
+          newDistinct++;
+          items.push(it);
+        }
+      }
+      const hasLinkNext = /rel="next"/.test(String(r.res?.headers?.get?.('link') ?? ''));
+      if (newDistinct === 0 && (hasLinkNext || (hasTotal && effectiveCount() < totalCount))) {
+        complete = false;
+        warnings.push(`GitHub Actions cost scan received duplicate page items (${effectiveCount()}/${totalCount}) (${label})`);
+        return { stop403: false, notFound: false, items };
+      }
+      const moreByTotal = hasTotal && effectiveCount() < totalCount;
+      const moreByFullPage = !hasTotal && batch.length === 100;
+      if (!hasLinkNext && !moreByTotal && !moreByFullPage) return { stop403: false, notFound: false, items };
+      if (page === maxPagesPerQuery) {
+        complete = false;
+        warnings.push(`GitHub Actions cost scan truncated after ${maxPagesPerQuery} pages (${label}); telemetry is incomplete`);
+      }
+    }
+    return { stop403: false, notFound: false, items };
+  };
+
+  for (const slug of targetRepos) {
+    const [owner, repo] = slug.split('/');
+    const repoRunsMap = new Map();
+    let accessibleWorkflowEndpoints = 0;
+
+    // Query exact workflow file identities only (`ai-qa-events.yml`, `ai-qa-schedules.yml`) — never trust
+    // arbitrary workflow display names across `/actions/runs`.
+    for (const wf of AI_WORKFLOW_FILES) {
+      const wfRes = await fetchPagedList(
+        (page) => `${baseApi}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(wf)}/runs?created=${encodeURIComponent(createdRange)}&per_page=100&page=${page}`,
+        'workflow_runs',
+        `${slug} ${wf} runs`,
+        { allow404FirstPage: true },
+      );
+      if (wfRes.stop403) {
+        warnings.push(`GitHub Actions cost scan stopped on HTTP 403 PERMISSION_DENIED (${slug}); ensure COST_REPORT_PAT grants Actions: Read-only`);
+        return { attempted: true, ok: false, complete: false, stoppedOn403: true, records, warnings };
+      }
+      if (!wfRes.notFound) {
+        accessibleWorkflowEndpoints++;
+        for (const run of wfRes.items) {
+          if (!run?.id || run?.status !== 'completed') continue;
+          if (typeof run.path === 'string' && run.path && !/\/ai-qa-(?:events|schedules)\.yml$/i.test(run.path)) continue;
+          repoRunsMap.set(String(run.id), run);
+        }
+      }
+    }
+    if (accessibleWorkflowEndpoints === 0) {
+      complete = false;
+      warnings.push(`GitHub Actions cost scan could not access ai-qa-events.yml or ai-qa-schedules.yml on ${slug} (404 / insufficient COST_REPORT_PAT repository scope)`);
+      continue;
+    }
+
+    for (const run of repoRunsMap.values()) {
+      const rawMaxAttempt = Math.max(1, Number(run.run_attempt) || 1);
+      if (rawMaxAttempt > 50) {
+        complete = false;
+        warnings.push(`GitHub Actions cost scan capped run ${run.id} at 50 attempts (reported ${rawMaxAttempt})`);
+      }
+      const maxAttempt = Math.min(50, rawMaxAttempt);
+      const seenJobIds = new Set();
+      for (let attempt = 1; attempt <= maxAttempt; attempt++) {
+        let jobsList = await fetchPagedList(
+          (page) => `${baseApi}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100&page=${page}`,
+          'jobs',
+          `${slug} run ${run.id} attempt ${attempt} jobs`,
+          { allow404FirstPage: attempt === 1 && maxAttempt === 1 },
+        );
+        if (jobsList.stop403) {
+          warnings.push(`GitHub Actions cost scan stopped on HTTP 403 PERMISSION_DENIED (${slug} jobs); ensure COST_REPORT_PAT grants Actions: Read-only`);
+          return { attempted: true, ok: false, complete: false, stoppedOn403: true, records, warnings };
+        }
+        if (jobsList.notFound && attempt === 1 && maxAttempt === 1) {
+          jobsList = await fetchPagedList(
+            (page) => `${baseApi}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${run.id}/jobs?per_page=100&page=${page}`,
+            'jobs',
+            `${slug} run ${run.id} jobs`,
+          );
+          if (jobsList.stop403) {
+            warnings.push(`GitHub Actions cost scan stopped on HTTP 403 PERMISSION_DENIED (${slug} jobs); ensure COST_REPORT_PAT grants Actions: Read-only`);
+            return { attempted: true, ok: false, complete: false, stoppedOn403: true, records, warnings };
+          }
+        }
+        const attemptJobs = [];
+        for (const job of jobsList.items) {
+          if (!job?.id || seenJobIds.has(String(job.id))) continue;
+          seenJobIds.add(String(job.id));
+          attemptJobs.push(job);
+        }
+
+        // In 2-job privilege-separated workflows (Layer 2 `generate-tests`, Layer 4 `implement-fix`,
+        // Layer 5 `implement-prototype`), Job 1 uploads its usage JSON bundle and delegates `Record AI cost`
+        // to Job 2 (`verify-and-publish`) in the same attempt.
+        const isTwoJobProducer = (j) =>
+          /\b(?:generate-tests|implement-fix|implement-prototype)\b/i.test(String(j?.name ?? '')) ||
+          (Array.isArray(j?.steps) && j.steps.some((s) => /^Upload (?:candidate|fix|prototype) bundle$/i.test(String(s?.name ?? ''))));
+        const hasExecutedProducerInMonth = attemptJobs.some((j) => {
+          if (j?.status !== 'completed' || j?.conclusion === 'skipped' || !isTwoJobProducer(j)) return false;
+          const engSkip = Array.isArray(j?.steps) && j.steps.some(
+            (s) => /(?:Fetch|Clone)\s+repo-autopilot/i.test(String(s?.name ?? '')) && (s?.conclusion === 'skipped' || s?.conclusion === 'failure'),
+          );
+          if (engSkip) return false;
+          const jTs = String(j.completed_at || j.started_at || run.updated_at || run.created_at || '');
+          return !/^\d{4}-\d{2}/.test(jTs) || jTs.slice(0, 7) === month;
+        });
+        let verifierRecordedForProducer = false;
+
+        for (const job of attemptJobs) {
+          if (job?.status !== 'completed' || job?.conclusion === 'skipped' || !Array.isArray(job?.steps)) continue;
+          const engineStepSkipped = job.steps.some(
+            (s) => /(?:Fetch|Clone)\s+repo-autopilot/i.test(String(s?.name ?? '')) && (s?.conclusion === 'skipped' || s?.conclusion === 'failure'),
+          );
+          const anyCostStep = job.steps.find((s) => /Record AI cost/i.test(String(s?.name ?? '')));
+          if (!anyCostStep) {
+            if (isTwoJobProducer(job)) continue;
+            if (!engineStepSkipped) {
+              const jobTs = String(job.completed_at || job.started_at || run.updated_at || run.created_at || '');
+              if (!/^\d{4}-\d{2}/.test(jobTs) || jobTs.slice(0, 7) === month) {
+                complete = false;
+                warnings.push(`GitHub Actions cost scan found executed job without Record AI cost step (${slug} run ${run.id} job ${job.id})`);
+              }
+            }
+            continue;
+          }
+          const bundleDownloadFailed = job.steps.some(
+            (s) => /^Download (?:candidate|fix|prototype) bundle$/i.test(String(s?.name ?? '')) && s?.conclusion !== 'success',
+          );
+          const rawTs = anyCostStep.completed_at || anyCostStep.started_at || job.completed_at || job.started_at || run.updated_at || run.created_at || '';
+          const authoritativeTs = typeof rawTs === 'string' && /^\d{4}-\d{2}/.test(rawTs) ? rawTs : `${month}-01T00:00:00Z`;
+          // Attribute each attempt to the calendar month in which its `Record AI cost` step actually ran.
+          if (authoritativeTs.slice(0, 7) !== month) continue;
+          if (anyCostStep.conclusion !== 'success') {
+            if (!engineStepSkipped || hasExecutedProducerInMonth) {
+              complete = false;
+              warnings.push(`GitHub Actions cost scan found non-successful Record AI cost step (${anyCostStep.conclusion ?? 'unknown'}) (${slug} run ${run.id} job ${job.id})`);
+            }
+            continue;
+          }
+          if (bundleDownloadFailed && hasExecutedProducerInMonth) {
+            complete = false;
+            warnings.push(`GitHub Actions cost scan detected failed bundle download before Record AI cost (${slug} run ${run.id} job ${job.id})`);
+          }
+
+          const logUrl = `${baseApi}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/jobs/${job.id}/logs`;
+          const logRes = await safeFetch(logUrl, `${slug} job ${job.id} logs`, { asJson: false });
+          if (logRes.stop403) {
+            warnings.push(`GitHub Actions job-log cost scan stopped on HTTP 403 PERMISSION_DENIED (${slug}); ensure COST_REPORT_PAT grants Actions: Read-only`);
+            return { attempted: true, ok: false, complete: false, stoppedOn403: true, records, warnings };
+          }
+          if (!logRes.ok) continue;
+          const jobAttempt = Number.isInteger(job?.run_attempt) && job.run_attempt > 0 ? job.run_attempt : attempt;
+          const parsed = parseEmbeddedCostRecordsFromText(
+            logRes.data,
+            {
+              repository: slug,
+              runId: String(run.id),
+              runAttempt: String(jobAttempt),
+              timestamp: authoritativeTs,
+            },
+            { authoritativeMeta: true, allowHtmlComments: false },
+          );
+          if (parsed.length === 0 && (!engineStepSkipped || hasExecutedProducerInMonth)) {
+            complete = false;
+            warnings.push(`GitHub Actions cost scan found no valid cost-tracker record in completed Record AI cost step (${slug} run ${run.id} job ${job.id})`);
+            continue;
+          }
+          if (parsed.length > 0 && !bundleDownloadFailed) verifierRecordedForProducer = true;
+          records.push(...parsed);
+        }
+        if (hasExecutedProducerInMonth && !verifierRecordedForProducer) {
+          complete = false;
+          warnings.push(`GitHub Actions cost scan missing verify-and-publish cost record for executed producer job (${slug} run ${run.id} attempt ${attempt})`);
+        }
+      }
+    }
+  }
+  return { attempted: true, ok: complete, complete, stoppedOn403: false, records, warnings };
+}
+
+/**
  * Normalize a webhook `GET /summary` response into an aggregate. Accepts either raw `records`
  * (aggregated locally) or pre-aggregated totals:
  * `{ month, anthropic_usd, openai_usd, by_repo: { repo: { anthropic_usd, openai_usd } | number }, by_layer: {...} }`.
@@ -192,6 +714,13 @@ export async function fetchMonthlyCostData({
   recordsJsonPath = null,
   webhookSummaryUrl = '',
   webhookToken = '',
+  discoverGitHubActions = false,
+  discoverRepos = [],
+  githubActionsToken = '',
+  apiBaseUrl = DEFAULT_API_BASE_URL,
+  pricingPath = DEFAULT_PRICING_PATH,
+  pricingData = null,
+  now = new Date(),
   fetchImpl = globalThis.fetch,
   readFileImpl = readFile,
   timeoutMs = 15000,
@@ -218,6 +747,8 @@ export async function fetchMonthlyCostData({
   const aggregates = [];
   const url = typeof webhookSummaryUrl === 'string' ? webhookSummaryUrl.trim() : '';
   const collector = { configured: !!url, attempted: false, ok: false, status: null, error: null };
+  let githubDiscoveryAttempted = false;
+  let githubDiscoveryComplete = false;
   if (url && !skipWebhook) {
     collector.attempted = true;
     try {
@@ -242,12 +773,61 @@ export async function fetchMonthlyCostData({
     }
   } else if (url && skipWebhook) {
     warnings.push('dry run: cost collector webhook not queried');
+  } else if (!url && discoverGitHubActions && !skipWebhook) {
+    const cleanDiscoverRepos = parseRepoList(discoverRepos).filter((r) => r.includes('/'));
+    if (!githubActionsToken) {
+      githubDiscoveryAttempted = true;
+      githubDiscoveryComplete = false;
+      warnings.push('COST_REPORT_PAT is not configured; GitHub Actions cost discovery skipped and telemetry marked incomplete');
+      sources.push('GitHub Actions job logs (incomplete)');
+    } else if (cleanDiscoverRepos.length === 0) {
+      githubDiscoveryAttempted = true;
+      githubDiscoveryComplete = false;
+      warnings.push('no tracked repositories configured for GitHub Actions cost discovery; telemetry marked incomplete');
+      sources.push('GitHub Actions job logs (incomplete)');
+    } else {
+      const ghScan = await collectGitHubActionsCosts({
+        repos: cleanDiscoverRepos,
+        month,
+        token: githubActionsToken,
+        apiBaseUrl,
+        fetchImpl,
+      });
+      githubDiscoveryAttempted = ghScan.attempted;
+      githubDiscoveryComplete = ghScan.attempted && ghScan.complete === true;
+      warnings.push(...ghScan.warnings);
+      if (ghScan.attempted && ghScan.records.length > 0) {
+        rawRecords = rawRecords.concat(ghScan.records);
+      }
+      if (githubDiscoveryComplete) {
+        sources.push('GitHub Actions job logs');
+      } else if (ghScan.attempted) {
+        sources.push('GitHub Actions job logs (incomplete)');
+      }
+    }
+  }
+
+  const loadedPricing = pricingData ?? await loadPricing(pricingPath).catch(() => null);
+  if (loadedPricing) {
+    const freshness = checkPricingFreshness(loadedPricing, { now });
+    if (freshness.validDate && freshness.stale) {
+      warnings.push(`config/pricing.json updated_at (${loadedPricing.updated_at}) is ${freshness.ageDays} days old; review provider token pricing`);
+    }
+  }
+
+  const deduped = deduplicateRawCostRecords(rawRecords);
+  if (deduped.duplicatesRemoved > 0) {
+    warnings.push(`${deduped.duplicatesRemoved} duplicate run cost record(s) deduplicated`);
+  }
+  const unpricedModels = extractUnpricedModels(deduped.records);
+  if (unpricedModels.length > 0) {
+    warnings.push(`unpriced model(s) encountered (counted as $0): ${unpricedModels.join(', ')}`);
   }
 
   const records = [];
   let otherMonth = 0;
   let invalid = 0;
-  for (const r of rawRecords) {
+  for (const r of deduped.records) {
     const n = normalizeCostRecord(r);
     if (!n) invalid++;
     else if (n.month && n.month !== month) otherMonth++;
@@ -256,7 +836,18 @@ export async function fetchMonthlyCostData({
   if (invalid) warnings.push(`${invalid} malformed cost record(s) ignored`);
   if (otherMonth) warnings.push(`${otherMonth} record(s) outside ${month} ignored`);
 
-  return { month, records, aggregates, sources, collector, warnings };
+  return {
+    month,
+    records,
+    aggregates,
+    sources,
+    collector,
+    githubDiscoveryOk: githubDiscoveryComplete,
+    githubDiscoveryAttempted,
+    githubDiscoveryComplete,
+    unpricedModels,
+    warnings,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -281,11 +872,11 @@ const finalizeMap = (map) =>
 export const UTILIZATION_ACTIONS = Object.freeze([
   {
     id: 'layer5-pm-ideation',
-    title: 'Layer 5 `pm-ideation` — themed deep run (`gpt-6.2-astra`, reasoning `xhigh`)',
+    title: 'Layer 5 `pm-ideation` — themed deep run (`gpt-6.3-astra`, reasoning `xhigh`)',
     providers: ['openai'],
     minUsd: 0.5,
     maxUsd: 1.5,
-    detail: 'Offense-first: themed product backlog review (primary spend is OpenAI `gpt-6.2-astra` `xhigh`; the read-only Claude explorer uses `continue-on-error` if Anthropic credit is low).',
+    detail: 'Offense-first: themed product backlog review (primary spend is OpenAI `gpt-6.3-astra` `xhigh`; the read-only Claude explorer uses `continue-on-error` if Anthropic credit is low).',
     command: (repo) => `gh workflow run ai-qa-schedules.yml -R ${repo} -f layer=pm-ideation -f focus="onboarding & first-minute value"`,
   },
   {
@@ -308,7 +899,7 @@ export const UTILIZATION_ACTIONS = Object.freeze([
   },
   {
     id: 'deep-audit',
-    title: '`deep-audit` — PR review / Layer 3 sweep with the deep-audit models (`opus` + `gpt-6.2-astra` `xhigh`)',
+    title: '`deep-audit` — PR review / Layer 3 sweep with the deep-audit models (`fable`/`opus` + `gpt-6.3-astra` `xhigh`)',
     providers: ['anthropic', 'openai'],
     minUsd: 1.5,
     maxUsd: 3.5,
@@ -611,6 +1202,9 @@ export async function runMonthlyCostReport(options = {}) {
     records = null,
     webhookSummaryUrl = env?.COST_WEBHOOK_URL ?? '',
     webhookToken = env?.COST_WEBHOOK_TOKEN ?? '',
+    discoverGitHubActions = false,
+    discoverRepos = [],
+    githubActionsToken = env?.COST_REPORT_PAT || env?.GITHUB_ACTIONS_READ_TOKEN || '',
     flagshipRepos = [],
     repository = env?.GITHUB_REPOSITORY ?? '',
     token = env?.GITHUB_TOKEN || env?.GH_TOKEN || '',
@@ -626,12 +1220,30 @@ export async function runMonthlyCostReport(options = {}) {
   const at = now();
   const month = assertMonth(monthInput && String(monthInput).trim() ? String(monthInput).trim() : currentUtcMonth(at));
 
-  const data = await fetchMonthlyCostData({ month, records, recordsJsonPath, webhookSummaryUrl, webhookToken, fetchImpl, readFileImpl, skipWebhook: dryRun });
+  const effectiveDiscoverRepos = discoverRepos.length > 0 ? discoverRepos : flagshipRepos;
+  const data = await fetchMonthlyCostData({
+    month,
+    records,
+    recordsJsonPath,
+    webhookSummaryUrl,
+    webhookToken,
+    discoverGitHubActions,
+    discoverRepos: effectiveDiscoverRepos,
+    githubActionsToken,
+    apiBaseUrl,
+    now: at,
+    fetchImpl,
+    readFileImpl,
+    skipWebhook: dryRun,
+  });
   for (const w of data.warnings) logger.warn?.(`::warning::monthly-cost-report: ${w}`);
-  // Spend is known only from a successful collector read, or (collector unconfigured / skipped in
-  // dry-run) from local records actually supplied. No telemetry at all is "unknown", never "$0".
+  // Spend is known only from a successful collector read, a COMPLETE GitHub Actions log scan, or local records
+  // (when neither collector nor an incomplete GitHub scan failed). Any incomplete scan marks spendUnknown=true.
   const hasLocalRecords = Array.isArray(records) || data.sources.some((s) => s.startsWith('records file'));
-  const spendKnown = data.collector.configured && data.collector.attempted ? data.collector.ok : hasLocalRecords;
+  const githubScanIncomplete = data.githubDiscoveryAttempted === true && data.githubDiscoveryComplete !== true;
+  const spendKnown = data.collector.configured && data.collector.attempted
+    ? data.collector.ok
+    : (!githubScanIncomplete && (hasLocalRecords || data.githubDiscoveryComplete === true));
   const report = computeCreditBalanceAndMenu({
     month,
     records: data.records,
@@ -639,7 +1251,7 @@ export async function runMonthlyCostReport(options = {}) {
     budgets: { anthropic: parseBudget(anthropicBudgetUsd, DEFAULT_BUDGET_USD, '--anthropic-budget-usd'), openai: parseBudget(openaiBudgetUsd, DEFAULT_BUDGET_USD, '--openai-budget-usd') },
     flagshipRepos,
     now: at,
-    spendUnknown: data.collector.attempted && !data.collector.ok,
+    spendUnknown: (data.collector.attempted && !data.collector.ok) || githubScanIncomplete,
     spendKnown,
   });
   const { title, body } = formatMonthlyReportIssue(report, { collector: data.collector, sources: data.sources, warnings: data.warnings, generatedAt: at });
@@ -677,6 +1289,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       'records-json': { type: 'string' },
       'webhook-summary-url': { type: 'string' },
       'flagship-repos': { type: 'string' },
+      'tracked-repos': { type: 'string' },
+      'discover-github': { type: 'boolean', default: false },
       repo: { type: 'string' },
       'summary-path': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
@@ -691,6 +1305,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     recordsJsonPath: values['records-json'] || null,
     webhookSummaryUrl: values['webhook-summary-url'] || env.COST_WEBHOOK_URL || '',
     webhookToken: env.COST_WEBHOOK_TOKEN || '',
+    discoverGitHubActions: values['discover-github'],
+    discoverRepos: parseRepoList(values['tracked-repos'] ?? env.AUTOPILOT_TRACKED_REPOS ?? values['flagship-repos'] ?? ''),
     flagshipRepos: parseRepoList(values['flagship-repos'] ?? ''),
     repository: values.repo || env.GITHUB_REPOSITORY || '',
     summaryPath: values['summary-path'] ?? (env.GITHUB_STEP_SUMMARY || null),

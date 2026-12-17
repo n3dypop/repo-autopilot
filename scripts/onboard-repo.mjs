@@ -754,29 +754,47 @@ const DEFAULT_TIER_SCHEDULES = Object.freeze({
   B: { layer2: '0 18 * * 1', layer3: '0 19 * * 0', ux: '0 20 1 * *', pm: '0 21 1 * *', crons: ['0 19 * * 0'] },
 });
 
-/** Deterministic 5-minute cron slot (0..55) derived from `owner/repo` so multi-repo schedules do not burst at `:00`. */
+/** Deterministic 1-minute cron slot (0..59) derived from `owner/repo` so multi-repo schedules do not burst at `:00`. */
 export function computeRepoCronMinute(repo) {
   const clean = String(repo ?? '').trim().toLowerCase();
   if (!clean) return 0;
   const digest = createHash('sha256').update(clean).digest();
-  return (digest[0] % 12) * 5;
+  return digest[0] % 60;
 }
 
-export function buildTierSchedules(tier, { staggerMinute = 0 } = {}) {
+/**
+ * Deterministic 180-slot cron offset (`staggerMinute`: `0..59`, `hourOffset`: `0..2`) derived from `owner/repo`.
+ * `hourOffset` is capped at `2` so base hours `18..21` shift at most to `20..23` UTC (never wrapping across UTC midnight).
+ */
+export function computeRepoCronOffset(repo) {
+  const clean = String(repo ?? '').trim().toLowerCase();
+  if (!clean) return { staggerMinute: 0, hourOffset: 0 };
+  const digest = createHash('sha256').update(clean).digest();
+  return {
+    staggerMinute: digest[0] % 60,
+    hourOffset: digest[1] % 3,
+  };
+}
+
+export function buildTierSchedules(tier, { staggerMinute = 0, hourOffset = 0 } = {}) {
   const base = DEFAULT_TIER_SCHEDULES[tier];
   if (!base) throw new Error(`Invalid tier "${tier}" (expected S, A or B)`);
   const min = Number(staggerMinute);
   if (!Number.isInteger(min) || min < 0 || min > 59) {
     throw new Error(`staggerMinute must be an integer 0..59 (got ${JSON.stringify(staggerMinute)})`);
   }
-  if (min === 0) return base;
-  const withMin = (cron) => cron.replace(/^0\s+/, `${min} `);
+  const hrOff = Number(hourOffset);
+  if (!Number.isInteger(hrOff) || hrOff < 0 || hrOff > 2) {
+    throw new Error(`hourOffset must be an integer 0..2 (got ${JSON.stringify(hourOffset)})`);
+  }
+  if (min === 0 && hrOff === 0) return base;
+  const shiftCron = (cron) => cron.replace(/^0\s+(\d{1,2})\s+/, (_m, h) => `${min} ${Number(h) + hrOff} `);
   return {
-    layer2: withMin(base.layer2),
-    layer3: withMin(base.layer3),
-    ux: withMin(base.ux),
-    pm: withMin(base.pm),
-    crons: base.crons.map(withMin),
+    layer2: shiftCron(base.layer2),
+    layer3: shiftCron(base.layer3),
+    ux: shiftCron(base.ux),
+    pm: shiftCron(base.pm),
+    crons: base.crons.map(shiftCron),
   };
 }
 
@@ -792,6 +810,7 @@ export function renderCallerWorkflows({
   activeSchedules = undefined,
   allowMutableRef = false,
   staggerMinute = 0,
+  hourOffset = 0,
 }) {
   const cleanEngineRepo = parseGitHubRepoSlug(engineRepo);
   const cleanRef = assertSafeRefName(engineRef, 'engine-ref');
@@ -892,7 +911,7 @@ ${secretLines}
 ${secretLines}
 `;
 
-  const sched = buildTierSchedules(tier, { staggerMinute });
+  const sched = buildTierSchedules(tier, { staggerMinute, hourOffset });
   const cronLines = sched.crons.map((c) => `    - cron: '${c}'`).join('\n');
   const scheduleBlock = useActiveSchedules
     ? `  schedule:\n${cronLines}`
@@ -1189,7 +1208,7 @@ export function detectExistingRolloutState(files = {}) {
   const schedules = String(files?.['.github/workflows/ai-qa-schedules.yml'] ?? '');
   const exists = Boolean(events.trim() || schedules.trim());
   if (!exists) {
-    return { exists: false, eventsActive: false, schedulesActive: false, isActive: false, cronFound: false, staggerMinute: 0 };
+    return { exists: false, eventsActive: false, schedulesActive: false, isActive: false, cronFound: false, staggerMinute: 0, hourOffset: 0 };
   }
 
   const uncommentedEvents = events.replace(/^\s*#.*$/gm, '');
@@ -1211,14 +1230,121 @@ export function detectExistingRolloutState(files = {}) {
     }
   }
 
-  const schedulesActive = /^\s*schedule:\s*$/m.test(uncommentedSchedules);
-  const isActive = eventsActive && schedulesActive;
+  const hasActiveScheduleHeader = /^\s*['"]?schedule['"]?\s*:[ \t]*\r?$/m.test(uncommentedSchedules) && /^\s*schedule:\s*$/m.test(uncommentedSchedules);
+  const countRawCronKeys = (src) => (src.match(/(?:^|[\s\-[{,])['"]?cron['"]?\s*:/gm) ?? []).length;
+  const parseCronTuples = (src) =>
+    [...src.matchAll(/(?:^|\s)-\s+cron:\s*['"](\d{1,2})\s+(\d{1,2})\s+([^'"]+)['"]/gm)].map((m) => ({
+      min: Number(m[1]),
+      hr: Number(m[2]),
+      tail: m[3].trim().replace(/\s+/g, ' '),
+      expr: `${Number(m[1])} ${Number(m[2])} ${m[3].trim().replace(/\s+/g, ' ')}`,
+    }));
 
-  const cronMatch = schedules.match(/cron:\s*['"](\d{1,2})\s+\d{1,2}\s+/);
-  const cronFound = Boolean(cronMatch);
-  const parsedMin = cronMatch ? Number(cronMatch[1]) : 0;
-  const staggerMinute = Number.isInteger(parsedMin) && parsedMin >= 0 && parsedMin <= 59 ? parsedMin : 0;
-  return { exists, eventsActive, schedulesActive, isActive, cronFound, staggerMinute };
+  const activeCrons = parseCronTuples(uncommentedSchedules);
+  const commentedCrons = !hasActiveScheduleHeader ? parseCronTuples(schedules) : [];
+  const candidateCrons = hasActiveScheduleHeader ? activeCrons : commentedCrons;
+  const expectedRawCronCount = hasActiveScheduleHeader ? countRawCronKeys(uncommentedSchedules) : countRawCronKeys(schedules);
+
+  const JOB_SCHEDULE_SPECS = new Map([
+    ['nightly-tests', { baseHour: 18, allowedTails: new Set(['* * *', '* * 1,3,5', '* * 1']) }],
+    ['weekly-audit', { baseHour: 19, allowedTails: new Set(['* * 0']) }],
+    ['ux-friction', { baseHour: 20, allowedTails: new Set(['1,15 * *', '1 * *']) }],
+    ['pm-ideation', { baseHour: 21, allowedTails: new Set(['1 * *']) }],
+  ]);
+
+  let cronConsistent =
+    candidateCrons.length >= 1 &&
+    candidateCrons.length <= 4 &&
+    candidateCrons.length === expectedRawCronCount &&
+    new Set(candidateCrons.map((c) => c.expr)).size === candidateCrons.length;
+  if (/^\s*['"]schedule['"]\s*:/m.test(uncommentedSchedules)) cronConsistent = false;
+
+  // Extract the `jobs:` section and require EXACTLY the 4 managed jobs (`nightly-tests`, `weekly-audit`,
+  // `ux-friction`, `pm-ideation`) with zero extra jobs, zero quoted job keys, and zero non-canonical
+  // schedule references (`event_name == 'schedule'`, bracket notation `['schedule']`, etc.).
+  const jobsSectionMatch = uncommentedSchedules.match(/^jobs:[ \t]*\r?\n([\s\S]*)$/m);
+  const jobBlocks = new Map();
+  if (!jobsSectionMatch) {
+    cronConsistent = false;
+  } else {
+    const jobsBody = jobsSectionMatch[1];
+    const anyTwoSpaceKeys = jobsBody.match(/^[ \t]{2}[^\s#][^:\r\n]*:[ \t]*\r?$/gm) ?? [];
+    const headerMatches = [...jobsBody.matchAll(/^[ \t]{2}([A-Za-z0-9_-]+):[ \t]*\r?$/gm)];
+    if (anyTwoSpaceKeys.length !== JOB_SCHEDULE_SPECS.size || headerMatches.length !== JOB_SCHEDULE_SPECS.size) {
+      cronConsistent = false;
+    }
+    for (let i = 0; i < headerMatches.length; i++) {
+      const name = headerMatches[i][1];
+      if (jobBlocks.has(name) || !JOB_SCHEDULE_SPECS.has(name)) cronConsistent = false;
+      const start = headerMatches[i].index;
+      const end = i + 1 < headerMatches.length ? headerMatches[i + 1].index : jobsBody.length;
+      jobBlocks.set(name, jobsBody.slice(start, end));
+    }
+  }
+
+  const jobClauses = [];
+  const canonicalClauseRe = /github\.event\.schedule\s*==\s*['"](\d{1,2})\s+(\d{1,2})\s+([^'"]+)['"]/g;
+  for (const [jobName, block] of jobBlocks.entries()) {
+    const spec = JOB_SCHEDULE_SPECS.get(jobName);
+    if (!spec) {
+      cronConsistent = false;
+      continue;
+    }
+    const validMatches = [...block.matchAll(canonicalClauseRe)];
+    if (validMatches.length !== 1) {
+      cronConsistent = false;
+      continue;
+    }
+    const strippedBlock = block.replace(canonicalClauseRe, '');
+    if (/schedule/i.test(strippedBlock)) {
+      cronConsistent = false;
+      continue;
+    }
+    const jm = validMatches[0];
+    const min = Number(jm[1]);
+    const hr = Number(jm[2]);
+    const tail = jm[3].trim().replace(/\s+/g, ' ');
+    if (!spec.allowedTails.has(tail)) cronConsistent = false;
+    jobClauses.push({
+      jobName,
+      baseHour: spec.baseHour,
+      min,
+      hr,
+      hrOff: hr - spec.baseHour,
+      tail,
+      expr: `${min} ${hr} ${tail}`,
+    });
+  }
+  if (jobClauses.length !== JOB_SCHEDULE_SPECS.size) cronConsistent = false;
+
+  for (const c of candidateCrons) {
+    if (!Number.isInteger(c.min) || c.min < 0 || c.min > 59 || !Number.isInteger(c.hr) || c.hr < 0 || c.hr > 23) {
+      cronConsistent = false;
+    }
+  }
+  const uniqueCronMins = new Set(candidateCrons.map((c) => c.min));
+  if (uniqueCronMins.size !== 1) cronConsistent = false;
+
+  for (const jc of jobClauses) {
+    if (!Number.isInteger(jc.min) || jc.min < 0 || jc.min > 59 || !Number.isInteger(jc.hrOff) || jc.hrOff < 0 || jc.hrOff > 2) {
+      cronConsistent = false;
+    }
+  }
+  if (jobClauses.length > 0) {
+    const uniqueJobMins = new Set(jobClauses.map((j) => j.min));
+    const uniqueJobHrOffs = new Set(jobClauses.map((j) => j.hrOff));
+    if (uniqueJobMins.size !== 1 || uniqueJobHrOffs.size !== 1) cronConsistent = false;
+    if (uniqueCronMins.size === 1 && [...uniqueCronMins][0] !== [...uniqueJobMins][0]) cronConsistent = false;
+    const jobExprSet = new Set(jobClauses.map((j) => j.expr));
+    if (candidateCrons.some((c) => !jobExprSet.has(c.expr))) cronConsistent = false;
+  }
+
+  const schedulesActive = hasActiveScheduleHeader && cronConsistent;
+  const isActive = eventsActive && schedulesActive;
+  const cronFound = cronConsistent && candidateCrons.length > 0;
+  const staggerMinute = cronFound ? candidateCrons[0].min : 0;
+  const hourOffset = cronFound && jobClauses.length > 0 ? jobClauses[0].hrOff : 0;
+  return { exists, eventsActive, schedulesActive, isActive, cronFound, cronConsistent, staggerMinute, hourOffset };
 }
 
 async function readExistingRemoteContracts(repo, configBranch, { execImpl }) {
@@ -1495,13 +1621,11 @@ export async function provisionRepoSettings({
     workflowPrOk = false;
   });
 
-  const secretListRaw = await execImpl('gh', ['secret', 'list', '--repo', cleanRepo]).catch(() => '');
-  const configuredSecrets = secretListRaw
-    .split(/\r?\n/)
-    .map((l) => l.trim().split(/\s+/)[0])
-    .filter(Boolean);
-  const requiredNames = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', ...(privateEngine ? ['AUTOPILOT_PAT'] : [])];
-  const missingSecrets = requiredNames.filter((n) => !configuredSecrets.includes(n));
+  const { configuredSecrets, missingSecrets } = await listRepoVisibleSecrets(cleanRepo, {
+    privateEngine,
+    tolerateRepoListFailure: true,
+    execImpl,
+  });
 
   return {
     dryRun: false,
@@ -1511,6 +1635,59 @@ export async function provisionRepoSettings({
     configuredSecrets,
     missingSecrets,
   };
+}
+
+/**
+ * List repository-level and repository-visible organization-level Actions secret names (paginated).
+ * Shared across `onboard-repo.mjs` (`setup`) and `rollout-repo.mjs` (`verify` / `activate`).
+ * Rethrows HTTP 403 / PERMISSION_DENIED errors immediately per AGENTS.md §3.
+ */
+export async function listRepoVisibleSecrets(repo, {
+  privateEngine = false,
+  tolerateRepoListFailure = false,
+  execImpl = defaultExec,
+} = {}) {
+  const cleanRepo = parseGitHubRepoSlug(repo);
+  let secretListRaw = '';
+  try {
+    secretListRaw = await execImpl('gh', ['secret', 'list', '--repo', cleanRepo]);
+  } catch (err) {
+    if (/\b403\b|PERMISSION_DENIED/i.test(String(err?.message ?? ''))) throw err;
+    if (!tolerateRepoListFailure) throw err;
+  }
+  const configuredSet = new Set(
+    String(secretListRaw ?? '')
+      .split(/\r?\n/)
+      .map((l) => l.trim().split(/\s+/)[0])
+      .filter(Boolean),
+  );
+  const requiredNames = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', ...(privateEngine ? ['AUTOPILOT_PAT'] : [])];
+  let missingSecrets = requiredNames.filter((n) => !configuredSet.has(n));
+  if (missingSecrets.length > 0) {
+    try {
+      const orgSecretNames = [];
+      let seenOrgCount = 0;
+      for (let page = 1; page <= 20; page++) {
+        const orgRaw = await execImpl('gh', ['api', `repos/${cleanRepo}/actions/organization-secrets?per_page=100&page=${page}`]);
+        const parsed = parseJsonSafe(orgRaw);
+        const batch = Array.isArray(parsed?.secrets) ? parsed.secrets : [];
+        for (const s of batch) {
+          if (typeof s?.name === 'string' && s.name.trim()) orgSecretNames.push(s.name.trim());
+        }
+        seenOrgCount += batch.length;
+        const total = Number(parsed?.total_count);
+        if (!batch.length || (Number.isInteger(total) ? seenOrgCount >= total : batch.length < 100)) break;
+      }
+      // GitHub Actions exposes only the alphabetically first 100 organization secrets when >100 are shared
+      // with a repository (repository-level secrets always remain accessible).
+      const accessibleOrgSecrets = [...new Set(orgSecretNames)].sort().slice(0, 100);
+      for (const name of accessibleOrgSecrets) configuredSet.add(name);
+      missingSecrets = requiredNames.filter((n) => !configuredSet.has(n));
+    } catch (err) {
+      if (/\b403\b|PERMISSION_DENIED/i.test(String(err?.message ?? ''))) throw err;
+    }
+  }
+  return { configuredSecrets: [...configuredSet], missingSecrets };
 }
 
 /**
@@ -1879,9 +2056,13 @@ export async function onboardRepo(options = {}) {
   const useActiveEvents = autoPreserve ? existingRollout.eventsActive : Boolean(activeTriggers);
   const useActiveSchedules = autoPreserve ? existingRollout.schedulesActive : Boolean(activeTriggers);
   const useActive = useActiveEvents && useActiveSchedules;
+  const computedOffset = stagger ? computeRepoCronOffset(repo) : { staggerMinute: 0, hourOffset: 0 };
   const staggerMinute = stagger
-    ? (existingRollout.cronFound ? existingRollout.staggerMinute : computeRepoCronMinute(repo))
+    ? (existingRollout.cronFound ? existingRollout.staggerMinute : computedOffset.staggerMinute)
     : existingRollout.staggerMinute;
+  const hourOffset = stagger
+    ? (existingRollout.cronFound ? existingRollout.hourOffset : computedOffset.hourOffset)
+    : existingRollout.hourOffset;
   const { eventsYml, schedulesYml } = renderCallerWorkflows({
     engineRepo: engine.engineRepo,
     engineRef: engine.engineRef,
@@ -1894,6 +2075,7 @@ export async function onboardRepo(options = {}) {
     activeSchedules: useActiveSchedules,
     allowMutableRef,
     staggerMinute,
+    hourOffset,
   });
 
   if (exportDir) {
@@ -1976,6 +2158,7 @@ export async function onboardRepo(options = {}) {
     eventsActive: useActiveEvents,
     schedulesActive: useActiveSchedules,
     staggerMinute,
+    hourOffset,
     prUrl: prResult?.prUrl ?? null,
     deletedLegacyPaths: prResult?.deletedPaths ?? [],
     missingSecrets: settingsResult?.missingSecrets ?? [],
@@ -2017,7 +2200,7 @@ Options:
   --sync-config-only          Only publish engineering.md & product.md to remote config branch (skip PR)
   --active                    Enable full PR & cron schedule triggers immediately (default: safe-rollout)
   --safe-rollout              Keep automatic PR/cron triggers gated until secrets are verified (default)
-  --stagger                   Deterministically stagger cron minute (0..55) per repository slug
+  --stagger                   Deterministically stagger cron minute (0..59) & hour offset (0..2) per repo slug
   --protect-config            Create/verify Admin-only Branch Ruleset on refs/heads/<config-branch>
   --flagless                  Default product.md to feature_flag_mechanism: none
   --no-discussions            Skip enabling GitHub Discussions

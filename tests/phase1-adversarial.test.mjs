@@ -165,7 +165,7 @@ test('passes the scheduled PM and UX modes from the caller to the tier resolver'
   const tiers = JSON.parse(await readFile(new URL('../config/tiers.json', import.meta.url), 'utf8'));
   const pmCfg = resolveTierConfig(tiers, 'S', 'layer5', { mode: pmMode });
   const uxCfg = resolveTierConfig(tiers, 'S', 'layer5', { mode: uxMode });
-  assert.deepEqual([pmCfg.schedule, pmCfg.openai.model, pmCfg.openai.reasoningEffort], ['monthly', 'gpt-6.2-astra', 'xhigh']);
+  assert.deepEqual([pmCfg.schedule, pmCfg.openai.model, pmCfg.openai.reasoningEffort], ['monthly', 'gpt-6.3-astra', 'xhigh']);
   assert.deepEqual([uxCfg.schedule, uxCfg.openai.model, uxCfg.openai.reasoningEffort], ['biweekly', 'gpt-6.2-sol', 'high']);
 });
 

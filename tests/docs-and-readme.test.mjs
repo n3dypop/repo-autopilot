@@ -21,7 +21,7 @@ const PRICING = JSON.parse(await read('config/pricing.json'));
 const WORKFLOW_FILES = (await readdir(WORKFLOW_DIR)).filter((f) => /\.ya?ml$/.test(f)).sort();
 const WORKFLOWS = Object.fromEntries(await Promise.all(WORKFLOW_FILES.map(async (f) => [f, await readFile(path.join(WORKFLOW_DIR, f), 'utf8')])));
 
-const REQUIRED_SECRETS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'COST_WEBHOOK_URL', 'COST_WEBHOOK_TOKEN', 'AUTOPILOT_PAT'];
+const REQUIRED_SECRETS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'COST_WEBHOOK_URL', 'COST_WEBHOOK_TOKEN', 'AUTOPILOT_PAT', 'COST_REPORT_PAT'];
 const REQUIRED_LABELS = ['deep-audit', 'ai-nightly-tests', 'ai-weekly-audit', 'ai-fix', 'ai-prototype', 'ai-cost-report', 'ai-doc-sync'];
 
 /** Fenced code block that directly follows `<!-- marker -->`. */

@@ -131,7 +131,7 @@ describe('schema, prompts & workflow', () => {
     assert.match(publishPart, /git apply --whitespace=nowarn \/tmp\/ai-work\/bundle\/candidate\.patch/);
     assert.match(publishPart, /--manifest-in \/tmp\/ai-work\/bundle\/touched-manifest\.json/);
     assert.match(publishPart, /run-layer4-verify\.mjs --phase verify/);
-    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.330'/);
+    assert.match(yml, /CLAUDE_CODE_VERSION: '2\.1\.346'/);
     assert.match(yml, /npm install -g "@anthropic-ai\/claude-code@\$\{CLAUDE_CODE_VERSION\}"/);
     assert.match(yml, /group: layer4-fix-\$\{\{ github\.repository \}\}-\$\{\{ github\.event\.issue\.number \|\| github\.event\.pull_request\.number \|\| github\.ref \}\}\n\s+cancel-in-progress: true/);
     assert.match(yml, /\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)/);
@@ -267,7 +267,7 @@ describe('verdict & runLayer4Verify', () => {
     assert.equal(r.approved, true);
     assert.equal(call.schemaName, 'layer4_verify');
     assert.equal(call.schema.properties.approved.type, 'boolean');
-    assert.equal(call.model, 'gpt-6.2-astra');
+    assert.equal(call.model, 'gpt-6.3-astra');
     assert.ok(!('temperature' in call) && !('top_p' in call));
     assert.match(call.input, /untrusted/);
     assert.match(call.input, /return a \+ b/);
